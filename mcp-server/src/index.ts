@@ -81,7 +81,7 @@ server.tool(
 
 server.tool(
   "read_console",
-  "Read recent console output from a live Minecraft server. This is the ONLY way to see server console logs — they are not available on the filesystem. Use the normal Read tool for files instead.",
+  "Read recent console output from a live Minecraft server. This is the ONLY way to see server console logs — they are not available on the filesystem. Use your local file or shell tools for files instead.",
   {
     server: z.string().describe("Server ID (get this from list_servers)"),
     lines: z.number().optional().describe("Number of lines to return (default 50)"),
@@ -93,7 +93,7 @@ server.tool(
 
 server.tool(
   "send_command",
-  "Execute a command on a live Minecraft server (e.g. tps, say, give, tp). This is the ONLY way to run server commands. Do NOT use this for file operations — use the normal Read/Write tools on the mounted drive instead.",
+  "Execute a command on a live Minecraft server (e.g. tps, say, give, tp). This is the ONLY way to run server commands. Do NOT use this for file operations — use your local file or shell tools on the mounted drive instead.",
   {
     server: z.string().describe("Server ID (get this from list_servers)"),
     command: z.string().describe("Command to execute (without leading /)"),
@@ -105,7 +105,7 @@ server.tool(
 server.tool(
   "send_command_as",
   "Execute a command AS a specific online player (the player is the command sender, not the console). Use this when a command's behavior depends on the sender being a player — e.g. plugin commands that check sender.hasPermission(), `sender instanceof Player`, or that act on the sender's location/inventory. This replaces Skript's `make player(x) execute command` with proper output capture. " +
-    "IMPORTANT: only console output is captured. Messages the command sends directly to the player's chat (player.sendMessage / message expressions in Skript) are NOT visible to McClaude — output may come back empty even when the command worked. Per CLAUDE.md, do not run active interactions on real players unless the user has explicitly authorized that player.",
+    "IMPORTANT: only console output is captured. Messages the command sends directly to the player's chat (player.sendMessage / message expressions in Skript) are NOT visible to McClaude — output may come back empty even when the command worked. Do not run active interactions on real players unless the user has explicitly authorized that player. See the mounted server's CLAUDE.md or AGENTS.md for guidance.",
   {
     server: z.string().describe("Server ID (get this from list_servers)"),
     player: z.string().describe("Exact name of an ONLINE player to run the command as. Errors if the player is offline."),

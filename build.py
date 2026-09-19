@@ -16,11 +16,11 @@ MCP_DIR = ROOT / "mcp-server"
 CLIENT_DIR = ROOT / "user-client"
 DIST_DIR = ROOT / "dist"
 
-MODULES = ["crypto", "config", "api", "drive", "tui"]
+MODULES = ["crypto", "config", "installer", "api", "drive", "tui"]
 
 HEADER = '''#!/usr/bin/env python3
 """
-McClaude — Let Claude Code develop Minecraft plugins on a live server.
+McClaude — Let Claude Code or Codex develop Minecraft plugins on a live server.
 
 Single-file portable script. Run with: py mcclaude.py
 Requirements: pip install -r requirements.txt
@@ -72,7 +72,7 @@ def read_module(name: str) -> str:
         # Skip imports that reference the mcclaude package (will be in same file)
         stripped = line.lstrip()
         # Skip cross-module imports (everything is in one file when built)
-        local_modules = ("api", "config", "crypto", "drive", "tui")
+        local_modules = tuple(MODULES)
         is_local = (
             stripped.startswith("from mcclaude.") or stripped.startswith("import mcclaude.")
             or any(stripped.startswith(f"from {m} import") for m in local_modules)
@@ -170,7 +170,8 @@ def build():
         "cryptography>=41.0.0\n"
         "wsgidav>=4.3.0\n"
         "cheroot>=10.0.0\n"
-        "pywin32>=306\n",
+        "pywin32>=306\n"
+        "tomlkit>=0.13.0,<1\n",
         encoding="utf-8",
     )
 

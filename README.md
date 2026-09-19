@@ -1,10 +1,10 @@
 # McClaude
 
-Let Claude Code develop on a live Minecraft server.
+Let Claude Code or Codex develop on a live Minecraft server.
 
-McClaude bridges Claude Code and a running Minecraft server so Claude can read the console, run commands, and edit plugin files like Skript scripts in real time, without ever leaving the IDE.
+McClaude bridges Claude Code or Codex and a running Minecraft server so your agent can read the console, run commands, and edit plugin files like Skript scripts in real time, without ever leaving the IDE. Install the integration in either agent or both, then use whichever you prefer.
 
-## What Claude can do
+## What your agent can do
 
 | Tool | Purpose |
 |------|---------|
@@ -23,7 +23,7 @@ McClaude bridges Claude Code and a running Minecraft server so Claude can read t
 | `skript_eval` | Run Skript effect(s) — single (`code`) or batch (`codes` array, local variables persist across the batch). Validates no unquoted newlines before sending. Captures `send`/`broadcast` output directly (Skript only) |
 | `search_skript_syntax` | Query SkriptHub for Skript syntax (no server needed) |
 
-In addition to these tools, the user client mounts the server's filesystem as a Windows drive, so Claude reads and edits plugin files (`.sk`, `.yml`, etc.) using its normal Read/Write tools. Each server's mounted root has a virtual `CLAUDE.md` that describes the installed plugins (Skript, skript-reflect, skript-gui, Citizens, PlaceholderAPI, TAB, FancyHolograms, LuckPerms, Vault, etc.) and how to work with them.
+In addition to these tools, the user client mounts the server's filesystem as a Windows drive, so your agent reads and edits plugin files (`.sk`, `.yml`, etc.) using local file or shell tools. The drive root and each server's mounted root expose virtual, read-only `CLAUDE.md` and `AGENTS.md` files with equivalent guidance. Server instructions describe installed plugins (Skript, skript-reflect, skript-gui, Citizens, PlaceholderAPI, TAB, FancyHolograms, LuckPerms, Vault, etc.) and how to work with them. These generated files take precedence over same-named remote files at those roots; the remote files are not modified.
 
 ## Prerequisites
 
@@ -64,7 +64,18 @@ pip install -r requirements.txt
 python mcclaude.py
 ```
 
-The TUI walks through setup (server URL + token), installs the MCP server into Claude Code's config, and offers a Mount button to map the live server filesystem to a Windows drive (default `M:\`).
+The TUI walks through setup (server URL + token) and lets you select **Claude Code**, **Codex**, or **both**. It installs one shared MCP bundle and registers it with each selected agent:
+
+- Claude Code: user-level `mcpServers.mcclaude` in `~/.claude.json`.
+- Codex: user-level `mcp_servers.mcclaude` in `$CODEX_HOME/config.toml`, defaulting to `~/.codex/config.toml`. This supports the native CLI and IDE extension using that Codex home; the Codex CLI does not have to be installed to write the configuration.
+
+Other agents' registrations and unrelated settings are preserved. Both registrations contain the server token, so treat those configuration files as private. Installation results are shown separately; if one fails, correct its configuration/dependencies and retry with **Repair MCP**.
+
+**Settings** remembers your selection. Press **Save & Install** to apply it; checking a box alone does not install anything. Saving settings, repairing, and accepting MCP updates applies to the selected agents. The **Codex configuration folder** defaults to the inherited `CODEX_HOME` or `~/.codex`, and can be changed to match the Codex client you use. IDEs such as Air may set their own private `CODEX_HOME`; choose your normal `~/.codex` for a standalone Codex client. The chosen folder is remembered, and installation confirms the configuration file written. Older McClaude configurations default to Claude Code. Unchecking an agent does not uninstall its existing registration; it stops updating that agent's configuration. Remove the `mcclaude` entry in that agent if you want to uninstall it. **Reset** resets McClaude's local settings, not agent registrations.
+
+Restart the selected agents after installation or updates. Use **Mount** to map the live server filesystem to `M:\`, then open `M:\<server-name>` as your agent's working folder so its server instructions are discovered. Keep McClaude running while editing. If you start from the drive root, read the target server's instruction file before working there.
+
+For Codex, use native Windows execution and allow the mounted server folder under your chosen permissions. If tools connect but files are inaccessible, check whether the Codex execution environment can see the mounted drive; registering MCP does not grant filesystem access. WSL/remote hosts require their own mount and configuration and are not covered by this Windows client. For scripted `codex exec` runs on the non-Git mounted folder, use `--skip-git-repo-check`.
 
 To rebuild the bundle yourself: `python build.py` from the repo root.
 
@@ -72,7 +83,7 @@ To rebuild the bundle yourself: `python build.py` from the repo root.
 
 ```
                               +--------------------------+
-Claude Code (IDE) --stdio---> |     MCP Server (TS)      |
+Claude Code / Codex --stdio-> |     MCP Server (TS)      |
                               |  read_console,           |
                               |  send_command,           |
                               |  skript_eval, etc.       |
@@ -100,7 +111,7 @@ Everything between the user client / MCP server and the Minecraft plugin is end-
 |--------|----------|------|
 | `minecraft-plugin/` | Java 21 (Paper 1.21+) | Plugin that runs on the MC server. Captures console, executes commands, serves files, evaluates Skript |
 | `intermediate-server/` | TypeScript / Node.js | Stateless blind relay. Routes encrypted RPC requests between clients and plugins |
-| `mcp-server/` | TypeScript / Node.js | MCP server that exposes tools to Claude Code over stdio |
+| `mcp-server/` | TypeScript / Node.js | MCP server that exposes tools to Claude Code and Codex over stdio |
 | `user-client/` | Python (Textual TUI) | Setup TUI + WebDAV provider that mounts the server filesystem as a Windows drive |
 | `build.py` | Python | Bundles everything into a single portable `dist/mcclaude.py` |
 
@@ -125,6 +136,10 @@ cd intermediate-server && npm install && npm run dev
 
 # Bundle the user client
 python build.py
+
+# Install client dependencies and run its tests (Windows)
+pip install -r dist/requirements.txt
+python -m unittest discover -s tests -v
 ```
 
 ## A note on AI assistance

@@ -85,7 +85,7 @@ public class McClaudePlugin extends JavaPlugin {
                 "Keep it random or hard to guess — simple tokens like \"test\" could collide with others"));
         cfg.set("server-token", token);
 
-        cfg.setComments("server-name", List.of("Display name shown in the drive and Claude Code"));
+        cfg.setComments("server-name", List.of("Display name shown in the drive and coding agents"));
         cfg.set("server-name", name);
 
         cfg.setComments("allowed-paths", List.of(

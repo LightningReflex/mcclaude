@@ -7,20 +7,20 @@ Replaces the old CLI. Launch with: python -m mcclaude.tui
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import threading
 import time
-from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal
-from textual.widgets import Header, Footer, Static, Button, Input, Label, DataTable
+from textual.widgets import Header, Footer, Static, Button, Input, Label, DataTable, Checkbox
+from rich.markup import escape
 from textual.screen import Screen, ModalScreen
 from textual import work
 
 from api import McclaudeAPI, ApiError
-from config import load_config, save_config, CONFIG_DIR, CONFIG_FILE
+from config import load_config, save_config, CONFIG_FILE
+from installer import AGENT_NAMES, selected_agents, install_mcp_server, _get_mcp_js_path, _find_mcp_source, codex_config_path
 from drive import McclaudeDAVProvider, DAV_PORT, _win_mount, _win_unmount, _ensure_webclient_running
 from wsgidav.wsgidav_app import WsgiDAVApp
 from cheroot.wsgi import Server as CherootServer
@@ -28,63 +28,30 @@ from cheroot.wsgi import Server as CherootServer
 
 # ── MCP Server Installation ────────────────────────────────────────
 
-def _get_mcp_js_path() -> Path:
-    """Path where the MCP server JS lives."""
-    return CONFIG_DIR / "mcp-server.js"
+def _installation_status(results: dict) -> str:
+    return " | ".join(
+        f"[{'green' if result['ok'] else 'red'}]{AGENT_NAMES[agent]}: "
+        f"{escape(result['message'])}[/{'green' if result['ok'] else 'red'}]"
+        for agent, result in results.items()
+    )
 
 
-def _find_mcp_source() -> Path | None:
-    """Find the MCP server source during development."""
-    # Monorepo layout
-    dev_path = Path(__file__).resolve().parent.parent.parent / "mcp-server" / "dist" / "index.js"
-    if dev_path.exists():
-        return dev_path
-    # Bundled (embedded in this file as _MCP_SERVER_JS)
-    return None
+def _checked_agents(screen: Screen) -> list[str]:
+    return [agent for agent in AGENT_NAMES if screen.query_one(f"#{agent}-check", Checkbox).value]
 
 
-def install_mcp_server(token: str, api_url: str) -> str:
-    """Install MCP server into Claude Code config. Returns status message."""
-    js_path = _get_mcp_js_path()
+def _install_from_config(cfg: dict) -> dict:
+    options = {"codex_home": cfg["codex_home"]} if cfg.get("codex_home") else {}
+    return install_mcp_server(cfg["token"], cfg["api_url"], selected_agents(cfg), **options)
 
-    # Copy JS from dev source if available
-    source = _find_mcp_source()
-    if source:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        js_path.write_bytes(source.read_bytes())
-    elif hasattr(install_mcp_server, "_embedded_js"):
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        # write_bytes (not write_text) so Windows doesn't translate \n -> \r\n,
-        # which would make the hash check think we're always out of date.
-        js_path.write_bytes(install_mcp_server._embedded_js.encode("utf-8"))
-    elif not js_path.exists():
-        return "MCP server JS not found"
 
-    # Update ~/.claude.json
-    claude_path = Path.home() / ".claude.json"
-    try:
-        if claude_path.exists():
-            config = json.loads(claude_path.read_text(encoding="utf-8"))
-        else:
-            config = {}
-
-        if "mcpServers" not in config:
-            config["mcpServers"] = {}
-
-        config["mcpServers"]["mcclaude"] = {
-            "type": "stdio",
-            "command": "node",
-            "args": [str(js_path)],
-            "env": {
-                "MCCLAUDE_URL": api_url,
-                "MCCLAUDE_TOKEN": token,
-            },
-        }
-
-        claude_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        return f"Installed at {js_path}"
-    except Exception as e:
-        return f"Failed: {e}"
+def _notify_installation(app: App, results: dict) -> None:
+    for agent, result in results.items():
+        message = result["message"]
+        if result.get("config_path"):
+            message += "\n" + result["config_path"]
+        app.notify(escape(message), title=AGENT_NAMES[agent],
+                   severity="information" if result["ok"] else "error", timeout=15)
 
 
 # ── Setup Screen ───────────────────────────────────────────────────
@@ -97,6 +64,8 @@ class SetupScreen(Screen):
     #setup-box {
         width: 64;
         height: auto;
+        max-height: 100%;
+        overflow-y: auto;
         border: solid $accent;
         padding: 2 4;
         background: $surface;
@@ -110,12 +79,19 @@ class SetupScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
+        cfg = load_config()
         with Container(id="setup-box"):
             yield Static("[b]McClaude[/b]", id="setup-title")
             yield Label("Server URL", classes="setup-label")
             yield Input(value="http://localhost:3000", id="url-input", classes="setup-input")
             yield Label("Token (from plugins/McClaude/config.yml)", classes="setup-label")
             yield Input(placeholder="paste token here", id="token-input", classes="setup-input")
+            yield Label("Install integration in", classes="setup-label")
+            for agent, name in AGENT_NAMES.items():
+                yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
+            yield Label("Codex configuration folder", classes="setup-label")
+            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="setup-input")
+            yield Static("[dim]Select your agents, then press Connect to install.[/dim]")
             with Horizontal(id="setup-buttons"):
                 yield Button("Connect", classes="btn-primary",id="connect-btn")
                 yield Button("Quit", classes="btn-quit",id="quit-btn")
@@ -132,9 +108,14 @@ class SetupScreen(Screen):
         url = self.query_one("#url-input", Input).value.strip()
         token = self.query_one("#token-input", Input).value.strip()
         status = self.query_one("#setup-status", Static)
+        agents = _checked_agents(self)
 
         if not url or not token:
             self.app.call_from_thread(status.update, "[red]Both fields are required[/red]")
+            return
+
+        if not agents:
+            self.app.call_from_thread(status.update, "[red]Select at least one agent[/red]")
             return
 
         self.app.call_from_thread(status.update, "Connecting...")
@@ -151,10 +132,17 @@ class SetupScreen(Screen):
 
         self.app.call_from_thread(status.update, f"Found {len(servers)} server(s). Installing MCP...")
 
-        msg = install_mcp_server(token, url)
-        save_config({"api_url": url, "token": token})
+        cfg = load_config()
+        cfg.update({"api_url": url, "token": token, "agents": agents,
+                    "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
+        results = _install_from_config(cfg)
+        save_config(cfg)
 
-        self.app.call_from_thread(status.update, f"[green]Ready! {len(servers)} server(s). MCP: {msg}[/green]")
+        self.app.call_from_thread(status.update, _installation_status(results))
+        self.app.call_from_thread(_notify_installation, self.app, results)
+        self.app.call_from_thread(status.scroll_visible)
+        if not all(result["ok"] for result in results.values()):
+            return
         time.sleep(1.5)
         def go_main():
             try:
@@ -175,7 +163,7 @@ class MainScreen(Screen):
     #server-table { height: 1fr; margin: 1 2; }
     .btn-row { height: auto; margin: 0 1; padding: 0 0 1 0; }
     .btn-row Button { width: 1fr; margin: 0 1; }
-    #status { dock: bottom; height: 1; background: $surface; padding: 0 2; }
+    #status { dock: bottom; height: auto; min-height: 1; background: $surface; padding: 0 2; }
     """
 
     _mounted: bool = False
@@ -394,15 +382,13 @@ class MainScreen(Screen):
             return
         status = self.query_one("#status", Static)
         self.app.call_from_thread(status.update, "Reinstalling MCP server...")
-        msg = install_mcp_server(cfg["token"], cfg["api_url"])
-        self.app.call_from_thread(status.update, f"[green]MCP: {msg}[/green]")
+        results = _install_from_config(cfg)
+        self.app.call_from_thread(status.update, _installation_status(results))
+        self.app.call_from_thread(_notify_installation, self.app, results)
 
     def check_mcp_update(self) -> None:
         """Check if installed MCP server JS is outdated vs what we have."""
         js_path = _get_mcp_js_path()
-        if not js_path.exists():
-            return
-
         # Get the source JS (dev or embedded)
         source = _find_mcp_source()
         if source:
@@ -412,15 +398,16 @@ class MainScreen(Screen):
         else:
             return
 
-        installed_hash = hashlib.md5(js_path.read_bytes()).hexdigest()
+        installed_hash = hashlib.md5(js_path.read_bytes()).hexdigest() if js_path.exists() else None
 
         if source_hash != installed_hash:
             def handle_update(confirmed: bool) -> None:
                 if confirmed:
                     cfg = load_config()
                     if cfg:
-                        msg = install_mcp_server(cfg["token"], cfg["api_url"])
-                        self._set_status(f"[green]MCP updated. Restart Claude Code to use new tools.[/green]")
+                        results = _install_from_config(cfg)
+                        self.query_one("#status", Static).update(_installation_status(results))
+                        _notify_installation(self.app, results)
                     else:
                         self._set_status("[red]No config — run setup first[/red]")
             self.app.push_screen(UpdateModal(), handle_update)
@@ -436,6 +423,8 @@ class SettingsScreen(Screen):
     #settings-box {
         width: 64;
         height: auto;
+        max-height: 100%;
+        overflow-y: auto;
         border: solid $accent;
         padding: 2 4;
         background: $surface;
@@ -455,8 +444,14 @@ class SettingsScreen(Screen):
             yield Input(value=cfg.get("api_url", "http://localhost:3000"), id="url-input", classes="settings-input")
             yield Label("Token", classes="settings-label")
             yield Input(value=cfg.get("token", ""), id="token-input", classes="settings-input")
+            yield Label("Install/update integration in", classes="settings-label")
+            for agent, name in AGENT_NAMES.items():
+                yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
+            yield Label("Codex configuration folder", classes="settings-label")
+            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="settings-input")
+            yield Static("[dim]Unchecking stops config updates; existing integrations stay installed.[/dim]")
             with Horizontal(id="settings-buttons"):
-                yield Button("Save", classes="btn-primary",id="save-btn")
+                yield Button("Save & Install", classes="btn-primary",id="save-btn")
                 yield Button("Back", id="back-btn")
             yield Static("", id="settings-status")
 
@@ -466,9 +461,19 @@ class SettingsScreen(Screen):
         elif event.button.id == "save-btn":
             url = self.query_one("#url-input", Input).value.strip()
             token = self.query_one("#token-input", Input).value.strip()
-            save_config({"api_url": url, "token": token})
-            install_mcp_server(token, url)
-            self.query_one("#settings-status", Static).update("[green]Saved![/green]")
+            agents = _checked_agents(self)
+            status = self.query_one("#settings-status", Static)
+            if not url or not token or not agents:
+                status.update("[red]Enter URL and token and select at least one agent[/red]")
+                return
+            cfg = load_config()
+            cfg.update({"api_url": url, "token": token, "agents": agents,
+                        "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
+            save_config(cfg)
+            results = _install_from_config(cfg)
+            status.update(_installation_status(results))
+            _notify_installation(self.app, results)
+            status.scroll_visible()
 
 
 # ── App ────────────────────────────────────────────────────────────
@@ -494,7 +499,8 @@ class UpdateModal(ModalScreen[bool]):
         with Container(id="update-dialog"):
             yield Static("[b]MCP Server Update Available[/b]")
             yield Static("A newer version of the MCP server is available. Update now to get the latest tools and fixes.")
-            yield Static("[dim]You'll need to restart Claude Code after updating.[/dim]")
+            names = ", ".join(AGENT_NAMES[agent] for agent in selected_agents(load_config()))
+            yield Static(f"[dim]Restart {names} after updating.[/dim]")
             with Horizontal(id="update-buttons"):
                 yield Button("Update", classes="btn-primary", id="confirm-update")
                 yield Button("Skip", id="cancel-update")

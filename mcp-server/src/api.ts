@@ -7,7 +7,7 @@ try {
   const __dirname = dirname(__filename);
   config({ path: resolve(__dirname, "..", ".env"), quiet: true });
 } catch {
-  // No dotenv — env vars come from Claude Code's config
+  // No dotenv — env vars come from the coding agent's MCP configuration
 }
 
 import { createHash } from "crypto";
