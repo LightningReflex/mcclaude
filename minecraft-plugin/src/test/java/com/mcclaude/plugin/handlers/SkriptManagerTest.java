@@ -674,6 +674,31 @@ class SkriptManagerTest {
     }
 
     @Test
+    void directoryMoveFailsClosedWhenStationaryJunctionMetadataCannotBeRead() throws Exception {
+        assumeTrue(temp.getFileSystem().getSeparator().equals("\\"));
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path source = Files.createDirectory(world.resolve("source"));
+        Path junction = world.resolve("junction");
+        createWindowsJunction(junction, world.resolve("missing"));
+        try {
+            var access = fileAccess(world, List.of(""), List.of(), null);
+            assertDoesNotThrow(() -> access.preflightRename("source", "new/moved"));
+
+            var denied = new AccessDeniedException(junction.toString());
+            IOException failure = assertThrows(IOException.class, () ->
+                    access.preflightRename("source", "new/moved", path -> {
+                        assertEquals(junction, path);
+                        throw denied;
+                    }));
+            assertSame(denied, failure.getCause());
+            assertTrue(Files.isDirectory(source));
+            assertFalse(Files.exists(world.resolve("new")));
+        } finally {
+            Files.delete(junction);
+        }
+    }
+
+    @Test
     void directoryMoveAllowsUnrelatedBrokenLinkAndAcyclicStationaryActivation() throws Exception {
         Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
         Path source = Files.createDirectory(world.resolve("source"));
@@ -976,11 +1001,15 @@ class SkriptManagerTest {
                 throw e;
             }
             // Junctions exercise canonicalization on Windows even without symlink privileges.
-            Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J", link.toString(), target.toString())
-                    .redirectErrorStream(true).start();
-            String output = new String(process.getInputStream().readAllBytes());
-            assertEquals(0, process.waitFor(), output);
+            createWindowsJunction(link, target);
         }
+    }
+
+    private static void createWindowsJunction(Path link, Path target) throws Exception {
+        Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J", link.toString(), target.toString())
+                .redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes());
+        assertEquals(0, process.waitFor(), output);
     }
 
     private static SkriptManager manager(FakeRuntime runtime) {

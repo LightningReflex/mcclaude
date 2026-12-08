@@ -35,6 +35,17 @@ final class FileAccess {
         void check(Entry entry) throws IOException;
     }
 
+    @FunctionalInterface
+    interface JunctionTarget {
+        Path read(Path path) throws IOException;
+    }
+
+    private static final class JunctionInspectionException extends IOException {
+        JunctionInspectionException(Path path, IOException cause) {
+            super("Cannot inspect the directory reparse point for " + path, cause);
+        }
+    }
+
     private final Path world;
     private final List<Path> allowed;
     private final boolean unrestricted;
@@ -154,6 +165,10 @@ final class FileAccess {
     }
 
     Rename preflightRename(String from, String to) throws IOException {
+        return preflightRename(from, to, WindowsJunction::target);
+    }
+
+    Rename preflightRename(String from, String to, JunctionTarget junctionTarget) throws IOException {
         Entry source = entry(requestPath(from));
         requireMutable(source);
         Entry destination = entry(requestPath(to));
@@ -165,7 +180,7 @@ final class FileAccess {
         if (movingTree && destination.canonical().startsWith(source.canonical())) {
             throw new FileSystemException(from, to, "Cannot move a directory into itself");
         }
-        DirectoryMove move = movingTree ? new DirectoryMove(source.canonical(), destination.canonical()) : null;
+        DirectoryMove move = movingTree ? new DirectoryMove(source.canonical(), destination.canonical(), junctionTarget) : null;
         Map<Path, Path> directoryLinks = new HashMap<>();
         walk(source, child -> {
             requireMutable(child);
@@ -294,15 +309,29 @@ final class FileAccess {
                 requirePublicConfigPath(target);
                 return target;
             }
+        } catch (JunctionInspectionException e) {
+            throw e;
         } catch (IOException ignored) {
             // A stationary entry that still cannot be resolved contributes no traversal edge.
         }
         return null;
     }
 
-    record DirectoryMove(Path source, Path destination, Set<Path> newParents) {
+    record DirectoryMove(Path source, Path destination, Set<Path> newParents, JunctionTarget junctionTarget) {
         DirectoryMove(Path source, Path destination) throws IOException {
-            this(source, destination, missingParents(destination));
+            this(source, destination, WindowsJunction::target);
+        }
+
+        DirectoryMove(Path source, Path destination, JunctionTarget junctionTarget) throws IOException {
+            this(source, destination, missingParents(destination), junctionTarget);
+        }
+
+        private Path inspectJunction(Path path) throws JunctionInspectionException {
+            try {
+                return junctionTarget.read(path);
+            } catch (IOException e) {
+                throw new JunctionInspectionException(path, e);
+            }
         }
 
         private static Set<Path> missingParents(Path destination) throws IOException {
@@ -364,7 +393,7 @@ final class FileAccess {
                 Path physical = physicalPath(candidate);
                 BasicFileAttributes attrs = Files.readAttributes(physical, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 Path nested = attrs.isSymbolicLink() ? Files.readSymbolicLink(physical)
-                        : isDirectoryReparsePoint(attrs) ? WindowsJunction.target(physical) : null;
+                        : isDirectoryReparsePoint(attrs) ? inspectJunction(physical) : null;
                 if (nested != null) {
                     if (++followedLinks > 40) {
                         throw new FileSystemLoopException(candidate.toString());

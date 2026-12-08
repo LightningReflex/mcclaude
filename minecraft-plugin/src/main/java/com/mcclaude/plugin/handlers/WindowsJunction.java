@@ -8,6 +8,7 @@ import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.win32.StdCallLibrary;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -21,6 +22,7 @@ final class WindowsJunction {
     private static final int GET_REPARSE_POINT = 0x000900A8;
     private static final int MOUNT_POINT_TAG = 0xA0000003;
     private static final int MAX_REPARSE_DATA = 16 * 1024;
+    private static final int REPARSE_HEADER_LENGTH = 8;
     private static final int MOUNT_POINT_PATH_OFFSET = 16;
     private static final long INVALID_HANDLE = Native.POINTER_SIZE == 4 ? 0xFFFFFFFFL : -1L;
     private static final String NT_PREFIX = "\\??\\";
@@ -50,25 +52,40 @@ final class WindowsJunction {
             if (!kernel.DeviceIoControl(handle, GET_REPARSE_POINT, null, 0, buffer, MAX_REPARSE_DATA, returned, null)) {
                 throw new IOException("Cannot read the reparse point for " + path);
             }
-            if (returned.getValue() < MOUNT_POINT_PATH_OFFSET || buffer.getInt(0) != MOUNT_POINT_TAG) {
+            int size = returned.getValue();
+            if (size < REPARSE_HEADER_LENGTH || size > MAX_REPARSE_DATA) {
+                throw new IOException("Invalid reparse data for " + path);
+            }
+            int end = REPARSE_HEADER_LENGTH + Short.toUnsignedInt(buffer.getShort(4));
+            if (end > size) {
+                throw new IOException("Invalid reparse data for " + path);
+            }
+            if (buffer.getInt(0) != MOUNT_POINT_TAG) {
                 return null;
+            }
+            if (end < MOUNT_POINT_PATH_OFFSET) {
+                throw new IOException("Invalid junction data for " + path);
             }
             int offset = MOUNT_POINT_PATH_OFFSET + Short.toUnsignedInt(buffer.getShort(8));
             int length = Short.toUnsignedInt(buffer.getShort(10));
-            if (length % 2 != 0 || offset + length > returned.getValue()) {
+            if (length == 0 || (offset | length) % 2 != 0 || offset + length > end) {
                 throw new IOException("Invalid junction target for " + path);
             }
-            String stored = new String(buffer.getByteArray(offset, length), StandardCharsets.UTF_16LE);
+            String stored = StandardCharsets.UTF_16LE.newDecoder()
+                    .decode(ByteBuffer.wrap(buffer.getByteArray(offset, length))).toString();
             if (!stored.startsWith(NT_PREFIX)) {
-                return null;
+                throw new IOException("Unsupported junction target for " + path);
             }
             String name = stored.substring(NT_PREFIX.length());
             try {
                 Path target = Path.of(name.regionMatches(true, 0, "UNC\\", 0, 4) ? "\\\\" + name.substring(4) : name);
+                if (!target.isAbsolute()) {
+                    throw new IOException("Unsupported junction target for " + path);
+                }
                 // Junctions store native absolute paths. NTFS does not traverse "." or ".." in these targets.
-                return target.isAbsolute() && target.equals(target.normalize()) ? target : null;
+                return target.equals(target.normalize()) ? target : null;
             } catch (InvalidPathException e) {
-                return null;
+                throw new IOException("Invalid junction target for " + path, e);
             }
         } finally {
             kernel.CloseHandle(handle);
