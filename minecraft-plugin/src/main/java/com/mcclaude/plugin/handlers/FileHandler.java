@@ -71,13 +71,10 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String validationError = validatePath(path);
-                if (validationError != null) {
-                    client.sendError(id, validationError);
+                File file = resolveFile(path, false, id, client);
+                if (file == null) {
                     return;
                 }
-
-                File file = resolveFile(path);
                 if (!file.exists()) {
                     client.sendError(id, "File does not exist: " + path);
                     return;
@@ -128,13 +125,10 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String validationError = validatePath(path);
-                if (validationError != null) {
-                    client.sendError(id, validationError);
+                File file = resolveFile(path, true, id, client);
+                if (file == null) {
                     return;
                 }
-
-                File file = resolveFile(path);
 
                 // Check blocked files
                 if (isBlockedFile(file.getName())) {
@@ -200,13 +194,10 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String validationError = validatePath(path);
-                if (validationError != null) {
-                    client.sendError(id, validationError);
+                File dir = resolveFile(path, true, id, client);
+                if (dir == null) {
                     return;
                 }
-
-                File dir = resolveFile(path);
                 if (dir.exists()) {
                     client.sendError(id, "Path already exists: " + path);
                     return;
@@ -282,22 +273,20 @@ public class FileHandler {
         });
     }
 
-    private String validatePath(String path) {
+    private File resolveFile(String path, boolean writable, String id, WebSocketClient client) {
         try {
-            resolveFile(path);
-            return null;
+            FileAccess access = fileAccess();
+            return (writable ? access.mountWritePath(path) : access.mountPath(path)).toFile();
         } catch (IOException | IllegalArgumentException e) {
-            return "Path denied by McClaude file access policy";
+            client.sendError(id, "Path denied by McClaude file access policy");
+            return null;
         }
-    }
-
-    private File resolveFile(String path) throws IOException {
-        return fileAccess().mountPath(path).toFile();
     }
 
     private FileAccess fileAccess() throws IOException {
         return new FileAccess(plugin.getServer().getWorldContainer().toPath(),
-                plugin.getAllowedPaths(), plugin.getBlockedFiles(), plugin.getExternalSkriptRoot());
+                plugin.getAllowedPaths(), plugin.getBlockedFiles(), plugin.getExternalSkriptRoot(),
+                plugin.getConfigurationPath());
     }
 
     private boolean isBlockedFile(String fileName) {

@@ -153,7 +153,7 @@ public final class SkriptTools {
         SkriptFiles files;
         try {
             FileAccess access = new FileAccess(server, plugin.getAllowedPaths(), plugin.getBlockedFiles(),
-                    plugin.getExternalSkriptRoot());
+                    plugin.getExternalSkriptRoot(), plugin.getConfigurationPath());
             files = new SkriptFiles(runtime.scriptsRoot(), access);
             if (!files.mayList(Path.of(""))) {
                 return unavailable("skript_access_denied");

@@ -37,7 +37,9 @@ The four script-management tools require Skript **2.17.2**. All five tools take 
 - `get_server_capabilities` returns the detected and supported Skript versions, availability and reason codes for each tool, and the active Skript operation while one is in progress.
 - `list_skripts` reports filesystem state and physical relative paths, whether the script is live, whether Skript's disabled index contains it, and how the two views differ. Skript may omit disabled files from its index or retain entries for removed files. An active script whose file was deleted appears as `runtime_only` with `filesystem.state: "missing"` and `runtime.loaded: true`. Source lives on the mounted drive.
 - A load response can verify that the loader future completed and that Skript registered the exact script from the request. The clean-load outcome is `unknown` when the public API lacks complete diagnostics, or `failed` when the loader reports a failure. Diagnostics include severity, message, and line number when supplied by Skript. Mutation responses report whether the filename changed and whether the final state is known.
-- The runtime tools honor `allowed-paths` and `blocked-files`. Only a literal empty allowlist entry grants unrestricted paths. To authorize an external scripts root, give the server JVM `-Dmcclaude.skript.external-root=/absolute/canonical/scripts/root` before `-jar`. It must be the exact target of `plugins/Skript/scripts`. Both surfaces reject descendant links in that external alias. Mounted directory rename and delete check descendants before touching the tree and protect an external alias and its ancestors.
+- `runtime_state_changed` records a difference between the runtime snapshots even when `changed` is null because McClaude cannot attribute that difference to the request. `last_observed_load.generation_verified` distinguishes a path-level attempt from an outcome tied to an exact live script generation. Reload returns `path_conflict` if both the enabled and disabled names are authorized regular script files.
+- The runtime tools honor `allowed-paths` and `blocked-files`. Only a literal empty allowlist entry grants unrestricted paths. Both the mount and the Skript tools reject descendant links in an external scripts alias. Mounted directory rename and delete check descendants before touching the tree and protect an external alias and its ancestors.
+- The Windows mount rejects path components that end in a period or space, along with DOS device names and alternate-stream syntax. Mounted directory rename checks internal relative links against the tree's proposed location.
 - Mutations require a filesystem provider with secure directory handles. Standard Windows Java offers authorized listing. Loads also need a private JVM temp directory outside the server and scripts trees. Move scripts out of disabled directories or resolve duplicate enabled and disabled names on the mount before retrying.
 - The tools wait for Skript's startup completion notification. An aborted batch can leave readiness unknown. McClaude attached after startup began cannot attest the original load and requires a server restart to observe it.
 - The accepted call has a 20-second response deadline. `skript_operation_pending` means the request is still in progress and its final state is unverified. It retains the exclusive lane through settlement, including across reconnect or McClaude re-enable. Capabilities and busy replies expose whether the active operation is overdue. A permanently stalled native load requires a server process restart to recover. A call that expires before dispatch is skipped.
@@ -72,6 +74,17 @@ cd minecraft-plugin
 ```
 
 Drop `build/libs/McClaude.jar` into your server's `plugins/` folder. On first start it generates `plugins/McClaude/config.yml`. Set the `server-url`, `server-name`, and a fresh `server-token` (any UUID).
+
+The generated configuration disables external Skript roots by default.
+
+```yaml
+skript:
+  external-root: ''
+```
+
+If `plugins/Skript/scripts` points outside the server directory, set `skript.external-root` to its exact absolute, canonical directory. McClaude checks this setting at startup and on `/mcclaude reload`. A missing, empty, invalid, or nonmatching setting leaves the external alias inaccessible. Use this setting in place of the former JVM property.
+
+The mounted drive hides McClaude's own `config.yml` and blocks reads, writes, renames, and deletion of that file. It also prevents deleting or renaming its containing directories. Edit the configuration, including its server token, on the server.
 
 ### 3. Run the user client
 
@@ -165,7 +178,7 @@ For the real Skript runtime smoke test, build the plugin and fixture with
 in both TypeScript projects. From the repository root, run
 `python tests/smoke_skript_runtime.py --paper /path/to/paper.jar --skript /path/to/Skript-2.17.2.jar --accept-eula`.
 The runner starts an isolated server and relay and prints the directory containing their logs.
-Use `--case unapproved` or `--case excluded` to check denial of the external root and the mount's path policy.
+Use `--case unapproved`, `--case mismatched`, or `--case excluded` to check denial for an empty setting, a different canonical root, or the mount's path policy.
 Use `--startup-case failed` or `--startup-case late` to check failure and late plugin attachment.
 
 ## A note on AI assistance

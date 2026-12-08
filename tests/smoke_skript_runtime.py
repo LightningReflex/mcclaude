@@ -182,6 +182,25 @@ def check(mcp, fixture, scripts, args, work, env):
     def mount(operation, **data):
         return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
 
+    config = work / "server" / "plugins/McClaude/config.yml"
+    original_config = config.read_bytes()
+    ordinary = "plugins/McClaude/notes.txt"
+    assert mount("file_write", path=ordinary, content="ordinary plugin file")["result"]["success"]
+    listing = mount("file_list", path="plugins/McClaude")
+    assert {entry["name"] for entry in listing["result"]["entries"]} == {"notes.txt"}, listing
+    assert mount("file_read", path=ordinary)["result"]["size"] == len("ordinary plugin file")
+    secret = "plugins/McClaude/config.yml"
+    assert mount("file_read", path=secret).get("error")
+    assert mount("file_write", path=secret, content="must be denied").get("error")
+    assert mount("file_delete", path=secret).get("error")
+    assert mount("file_rename", **{"from": secret, "to": "exposed.yml"}).get("error")
+    assert mount("file_rename", **{"from": ordinary, "to": secret}).get("error")
+    assert mount("file_delete", path="plugins/McClaude").get("error")
+    assert mount("file_rename", **{"from": "plugins/McClaude", "to": "plugins/Moved"}).get("error")
+    assert mount("file_rename", **{"from": ordinary, "to": "plugins/McClaude/moved.txt"})["result"]["success"]
+    assert mount("file_delete", path="plugins/McClaude/moved.txt")["result"]["success"]
+    assert config.read_bytes() == original_config
+
     mount_dir = f"{ALIAS.as_posix()}/directory"
     listed = mount("file_list", path=mount_dir)
     assert {entry["name"] for entry in listed["result"]["entries"]} == {"good.txt"}, listed
@@ -192,7 +211,24 @@ def check(mcp, fixture, scripts, args, work, env):
     assert mount("file_delete", path="plugins/Skript").get("error")
     assert mount("file_rename", **{"from": "plugins", "to": "moved-plugins"}).get("error")
     assert (work / "server" / ALIAS).is_dir()
-    if os.name != "nt":
+    if os.name == "nt":
+        for prefix, root in (("", work / "server"), (f"{ALIAS.as_posix()}/", scripts)):
+            write(root / "rename-source.txt", "a disposable fixture")
+            for spelling in ("gate-reserved.txt.", "GATE-RESERVED.TXT...", "gate-reserved.txt. "):
+                assert mount("file_write", path=prefix + spelling, content="must remain absent").get("error")
+                assert mount("file_rename", **{"from": prefix + "rename-source.txt", "to": prefix + spelling}).get("error")
+            assert mount("file_mkdir", path=prefix + "gate-reserved-dir.").get("error")
+            assert mount("file_write", path=prefix + "gate-reserved-dir./child.txt", content="denied").get("error")
+            assert (root / "rename-source.txt").is_file()
+            assert not (root / "gate-reserved.txt").exists()
+            assert not (root / "gate-reserved-dir").exists()
+    else:
+        tree = work / "server" / "mount-tree"
+        write(tree / "target.txt", "linked mount fixture")
+        (tree / "relative.txt").symlink_to("target.txt")
+        moved = mount("file_rename", **{"from": "mount-tree", "to": "mount-moved"})
+        assert moved.get("result", {}).get("success"), moved
+        assert (work / "server" / "mount-moved" / "relative.txt").read_text() == "linked mount fixture"
         back = work / "server" / "in-world"
         write(back / "secret.txt", "must not be accessible through the alias")
         (scripts / "back").symlink_to(back, target_is_directory=True)
@@ -224,6 +260,11 @@ def check(mcp, fixture, scripts, args, work, env):
     disabled = mcp.tool("disable_skript", path="off.sk")
     assert disabled["script"]["runtime"] == {"loaded": False, "disabled_indexed": True}, disabled
 
+    write(scripts / "conflicting.sk", SCRIPT)
+    write(scripts / "-conflicting.sk", SCRIPT)
+    pair = mcp.tool("reload_skript", path="conflicting.sk", error="path_conflict")
+    assert pair["script"]["filesystem"]["state"] == "conflict" and not pair["changed"], pair
+
     write(scripts / "broken.sk", "on join:\n    this is an invalid effect\n")
     failed = mcp.tool("reload_skript", path="broken.sk", error="load_failed")
     assert failed["script"]["runtime"]["loaded"] and failed["load_outcome"] == "failed", failed
@@ -237,6 +278,16 @@ def check(mcp, fixture, scripts, args, work, env):
         assert partial["loader_completed"] and partial["registration_verified"], partial
         assert partial["load_outcome"] == "unknown", partial
         assert partial["script"]["last_observed_load"]["status"] == "unknown", partial
+
+    write(scripts / "load-callback-exception.sk", SCRIPT)
+    failed_callback = mcp.tool("reload_skript", path="load-callback-exception.sk", error="load_failed")
+    assert (fixture / "load-callback-exception").exists(), failed_callback
+    assert failed_callback["runtime_state_changed"] and failed_callback["script"]["runtime"]["loaded"], failed_callback
+    assert not failed_callback["loader_completed"], failed_callback
+    observation = failed_callback["script"]["last_observed_load"]
+    assert observation["status"] == "failed", failed_callback
+    assert observation["generation_verified"] == failed_callback["registration_verified"], failed_callback
+    assert failed_callback["changed"] is (True if failed_callback["registration_verified"] else None), failed_callback
 
     write(scripts / "wait.sk", SCRIPT)
     assert mcp.tool("reload_skript", path="wait.sk")["registration_verified"]
@@ -285,7 +336,7 @@ def main():
     parser.add_argument("--java", default="java")
     parser.add_argument("--node", default="node")
     parser.add_argument("--mcp-entry", type=Path, default=ROOT / "mcp-server/dist/index.js")
-    parser.add_argument("--case", choices=("authorized", "unapproved", "excluded"), default="authorized")
+    parser.add_argument("--case", choices=("authorized", "unapproved", "mismatched", "excluded"), default="authorized")
     parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
     parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
@@ -317,9 +368,11 @@ def main():
           .replace("check for new version: true", "check for new version: false")
           .replace("script loader thread size: 0", "script loader thread size: 1"))
     allowed = "world" if args.case == "excluded" else ""
+    external_root = "" if args.case == "unapproved" else str(work if args.case == "mismatched" else scripts)
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
-          "blocked-files: ['blocked.sk', '-protected.sk']\nmax-file-size-kb: 1024\n")
+          f"skript:\n  external-root: {json.dumps(external_root)}\n"
+          "blocked-files: ['blocked.sk', '-protected.sk', 'gate-reserved.txt', 'gate-reserved-dir']\nmax-file-size-kb: 1024\n")
     jars = ROOT / "minecraft-plugin/build/libs"
     for jar in (args.skript, jars / "SkriptSmokeHooks.jar"):
         shutil.copyfile(jar, server / "plugins" / jar.name)
@@ -336,7 +389,8 @@ def main():
     java_temp = work / "java-temp"
     java_temp.mkdir()
     java.append(f"-Djava.io.tmpdir={java_temp}")
-    if args.case != "unapproved":
+    if args.case == "mismatched":
+        # A stale launch option must never override the configured boundary.
         java.append(f"-Dmcclaude.skript.external-root={scripts}")
     java += ["-jar", str(args.paper.resolve()), "--nogui"]
     print(f"Smoke artifacts in {work}", flush=True)

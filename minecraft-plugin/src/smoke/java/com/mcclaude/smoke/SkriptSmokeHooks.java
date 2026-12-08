@@ -44,6 +44,12 @@ public final class SkriptSmokeHooks extends JavaPlugin {
                 throw new IllegalStateException("mcclaude smoke async init exception");
             }
         });
+        ScriptLoader.eventRegistry().register(ScriptLoader.ScriptLoadEvent.class, (parser, script) -> {
+            if (script.getConfig().getFileName().endsWith("load-callback-exception.sk")) {
+                mark("load-callback-exception");
+                throw new IllegalStateException("mcclaude smoke load callback exception");
+            }
+        });
         Bukkit.getScheduler().runTaskTimer(this, this::control, 1L, 1L);
     }
 

@@ -306,11 +306,11 @@ class SkriptManagerTest {
         Path world = Files.createDirectory(temp.resolve("world"));
         for (String invalid : List.of(".", "./", ".//.", "plugins/..", "./plugins/../.",
                 "plugins\\..\\.", "a/b/../..", "a/../allowed", "../world", "/", "  ")) {
-            FileAccess access = new FileAccess(world, List.of(invalid), List.of(), null);
+            FileAccess access = fileAccess(world, List.of(invalid), List.of(), null);
             assertThrows(AccessDeniedException.class, () -> access.mountPath("daily.sk"), invalid);
             assertThrows(AccessDeniedException.class, () -> access.mountPath("/"), invalid);
         }
-        FileAccess all = new FileAccess(world, List.of("", "plugins/.."), List.of(), null);
+        FileAccess all = fileAccess(world, List.of("", "plugins/.."), List.of(), null);
         assertEquals(world.resolve("daily.sk"), all.mountPath("daily.sk"));
     }
 
@@ -319,13 +319,13 @@ class SkriptManagerTest {
         Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
         Path good = write("world/group/good.sk");
         Path secret = write("world/group/blocked.sk");
-        FileAccess access = new FileAccess(world, List.of(""), List.of("blocked.sk"), null);
+        FileAccess access = fileAccess(world, List.of(""), List.of("blocked.sk"), null);
         assertEquals(List.of(good), access.visibleChildren("group"));
         assertThrows(AccessDeniedException.class, () -> access.deletionPlan("group"));
         assertThrows(AccessDeniedException.class, () -> access.preflightRename("group", "other"));
         assertTrue(Files.exists(good));
         assertTrue(Files.exists(secret));
-        FileAccess limited = new FileAccess(world, List.of("group", "other/good.sk"), List.of(), null);
+        FileAccess limited = fileAccess(world, List.of("group", "other/good.sk"), List.of(), null);
         assertThrows(AccessDeniedException.class, () -> limited.preflightRename("group", "other"));
         Path open = write("world/open/regular.sk");
         assertEquals(List.of(open, open.getParent()), access.deletionPlan("open"));
@@ -343,7 +343,7 @@ class SkriptManagerTest {
         Path back = external.resolve("back");
         linkDirectory(back, internal);
         try {
-            FileAccess access = new FileAccess(world, List.of(""), List.of(), external.toString());
+            FileAccess access = new FileAccess(world, List.of(""), List.of(), external, temp.resolve("config.yml"));
             assertTrue(access.visibleChildren("plugins/Skript/scripts").isEmpty());
             assertThrows(AccessDeniedException.class, () -> access.mountPath("plugins/Skript/scripts/back"));
             for (String protectedPath : List.of("", "plugins", "plugins/Skript", "plugins/Skript/scripts")) {
@@ -354,6 +354,75 @@ class SkriptManagerTest {
             Files.delete(back);
             Files.delete(alias);
         }
+    }
+
+    @Test
+    void configuredExternalAliasCannotBecomeAFile() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path world = Files.createDirectory(temp.resolve("world"));
+        Path external = Files.createDirectory(temp.resolve("external")).toRealPath();
+        Path alias = Files.createDirectories(world.resolve("plugins/Skript")).resolve("scripts");
+        linkDirectory(alias, external);
+        FileAccess access = fileAccess(world, List.of(""), List.of(), external);
+        assertEquals(external, access.mountPath("plugins/Skript/scripts"));
+
+        Files.delete(external);
+        Files.writeString(external, "an ordinary file");
+        assertThrows(AccessDeniedException.class, () -> access.mountPath("plugins/Skript/scripts"));
+        Files.delete(alias);
+    }
+
+    @Test
+    void mountProtectsOnlyMcClaudeConfigurationAndAncestorChanges() throws Exception {
+        Path config = write("world/plugins/McClaude/config.yml");
+        Path ordinary = write("world/plugins/McClaude/notes.txt");
+        Path otherConfig = write("world/plugins/Other/config.yml");
+        Path world = temp.resolve("world").toRealPath();
+        Path hardLink = Files.createLink(world.resolve("config-copy.yml"), config);
+        FileAccess access = fileAccess(world, List.of(""), List.of(), null);
+
+        assertEquals(List.of(ordinary), access.visibleChildren("plugins/McClaude"));
+        for (String secret : List.of("plugins/McClaude/config.yml", "config-copy.yml")) {
+            assertThrows(AccessDeniedException.class, () -> access.mountPath(secret), secret);
+            assertThrows(AccessDeniedException.class, () -> access.mountWritePath(secret), secret);
+            assertThrows(AccessDeniedException.class, () -> access.deletionPlan(secret), secret);
+            assertThrows(AccessDeniedException.class, () -> access.preflightRename(secret, "moved"), secret);
+            assertThrows(AccessDeniedException.class, () -> access.preflightRename("plugins/McClaude/notes.txt", secret),
+                    secret);
+        }
+        for (String ancestor : List.of("", "plugins", "plugins/McClaude")) {
+            assertThrows(AccessDeniedException.class, () -> access.mountWritePath(ancestor), ancestor);
+            assertThrows(AccessDeniedException.class, () -> access.deletionPlan(ancestor), ancestor);
+            assertThrows(AccessDeniedException.class, () -> access.preflightRename(ancestor, "moved"), ancestor);
+            assertThrows(AccessDeniedException.class, () -> access.preflightRename("plugins/Other", ancestor), ancestor);
+        }
+        assertEquals(ordinary, access.mountWritePath("plugins/McClaude/notes.txt"));
+        assertEquals(List.of(ordinary), access.deletionPlan("plugins/McClaude/notes.txt"));
+        assertEquals(world.resolve("plugins/McClaude/moved.txt"),
+                access.preflightRename("plugins/McClaude/notes.txt", "plugins/McClaude/moved.txt").destination());
+        assertEquals(otherConfig, access.mountPath("plugins/Other/config.yml"));
+        assertEquals(List.of(otherConfig, otherConfig.getParent()), access.deletionPlan("plugins/Other"));
+        assertTrue(Files.isSameFile(config, hardLink));
+    }
+
+    @Test
+    void mountProtectsAConfigLinkAndItsCanonicalTargetIncludingAfterARename() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path credentials = write("world/credentials/private.yml");
+        Path visible = write("world/working/credentials/private.yml");
+        Path world = temp.resolve("world").toRealPath();
+        Path config = Files.createDirectories(world.resolve("plugins/McClaude")).resolve("config.yml");
+        Files.createSymbolicLink(config, credentials);
+        Path tree = Files.createDirectory(world.resolve("working/tree"));
+        Files.createSymbolicLink(tree.resolve("link.yml"), Path.of("../credentials/private.yml"));
+        FileAccess access = fileAccess(world, List.of(""), List.of(), null);
+
+        assertThrows(AccessDeniedException.class, () -> access.mountPath("plugins/McClaude/config.yml"));
+        assertThrows(AccessDeniedException.class, () -> access.mountPath("credentials/private.yml"));
+        assertThrows(AccessDeniedException.class, () -> access.deletionPlan("credentials"));
+        assertThrows(AccessDeniedException.class, () -> access.preflightRename("credentials", "relocated"));
+        assertEquals(visible, access.mountPath("working/tree/link.yml").toRealPath());
+        assertThrows(AccessDeniedException.class, () -> access.preflightRename("working/tree", "tree"));
     }
 
     @Test
@@ -395,6 +464,114 @@ class SkriptManagerTest {
         } finally {
             Files.delete(occupied);
         }
+    }
+
+    @Test
+    void reloadRejectsTwoAuthorizedRegularNamesBeforeCallingTheLoader() throws Exception {
+        write("daily.sk");
+        write("-daily.sk");
+        FakeRuntime runtime = new FakeRuntime(temp);
+        SkriptManager manager = manager(runtime);
+        JsonObject reload = manager.mutate(RELOAD, "daily.sk").join();
+        assertEquals("path_conflict", code(reload));
+        assertEquals("conflict", field(reload.getAsJsonObject("script"), "drift"));
+        assertTrue(runtime.calls.isEmpty());
+
+        var access = fileAccess(temp, List.of(""), List.of("-daily.sk"), null);
+        var authorized = new SkriptFiles(temp, access);
+        assertTrue(manager.mutate(authorized, RELOAD, "daily.sk").join().get("success").getAsBoolean());
+    }
+
+    @Test
+    void failedLoadRecordsAnUnattributedRegistryChangeAndAttempt() throws Exception {
+        write("daily.sk");
+        FakeRuntime runtime = new FakeRuntime(temp);
+        runtime.failBeforeLoadCallback = true;
+        var manager = manager(runtime);
+        JsonObject result = manager.mutate(RELOAD, "daily.sk").join();
+        assertEquals("load_failed", code(result));
+        assertFalse(result.get("registration_verified").getAsBoolean());
+        assertTrue(result.get("state_known").getAsBoolean());
+        assertTrue(result.get("runtime_state_changed").getAsBoolean());
+        assertTrue(result.get("changed").isJsonNull());
+        JsonObject script = result.getAsJsonObject("script");
+        assertTrue(script.getAsJsonObject("runtime").get("loaded").getAsBoolean());
+        assertEquals("failed", observed(script));
+        assertFalse(script.getAsJsonObject("last_observed_load").get("generation_verified").getAsBoolean());
+        assertEquals(script.get("last_observed_load"), script(manager.list(), "daily.sk").get("last_observed_load"));
+
+        runtime.failBeforeLoadCallback = false;
+        JsonObject retried = manager.mutate(RELOAD, "daily.sk").join();
+        assertTrue(retried.get("changed").getAsBoolean());
+        assertTrue(retried.get("registration_verified").getAsBoolean());
+        assertTrue(retried.getAsJsonObject("script").getAsJsonObject("last_observed_load")
+                .get("generation_verified").getAsBoolean());
+    }
+
+    @Test
+    void windowsMountDeniesAmbiguousAbsentDestinationsInsideAndOutsideTheAlias() throws Exception {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"));
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path external = Files.createDirectory(temp.resolve("external")).toRealPath();
+        Path alias = Files.createDirectories(world.resolve("plugins/Skript")).resolve("scripts");
+        linkDirectory(alias, external);
+        try {
+            Path source = write("world/source.txt");
+            Path externalSource = write("external/source.txt");
+            var access = fileAccess(world, List.of(""), List.of("reserved.txt", "locked"), external);
+            for (String base : List.of("", "plugins/Skript/scripts/")) {
+                for (String name : List.of("reserved.txt", "reserved.txt.", "RESERVED.TXT...", "reserved.txt ",
+                        "reserved.txt. ", "locked./child.txt", "locked /child.txt", ".. /other.txt",
+                        "NUL.txt", "COM¹.txt", "LPT2 .txt", "folder/reserved.txt:stream", "C:relative.txt")) {
+                    String target = base + name;
+                    assertThrows(AccessDeniedException.class, () -> access.mountWritePath(target), target);
+                    assertThrows(AccessDeniedException.class, () -> access.preflightRename(base + "source.txt", target), target);
+                }
+                assertDoesNotThrow(() -> access.mountWritePath(base + "normal.name.txt"));
+            }
+            assertTrue(Files.isRegularFile(source));
+            assertTrue(Files.isRegularFile(externalSource));
+            for (Path parent : List.of(world, external)) {
+                assertFalse(Files.exists(parent.resolve("reserved.txt")));
+                assertFalse(Files.exists(parent.resolve("locked")));
+            }
+        } finally {
+            Files.delete(alias);
+        }
+    }
+
+    @Test
+    void posixRenameResolvesAuthorizedInTreeLinksAtTheirProspectiveLocations() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        write("world/tree/target.txt");
+        Path nested = Files.createDirectory(world.resolve("tree/nested"));
+        Files.createSymbolicLink(nested.resolve("direct.txt"), Path.of("../target.txt"));
+        Files.createSymbolicLink(world.resolve("tree/chain.txt"), Path.of("nested/direct.txt"));
+        Files.createSymbolicLink(world.resolve("tree/directory"), Path.of("nested"));
+        Files.createSymbolicLink(world.resolve("tree/parent.txt"), Path.of("directory/../target.txt"));
+        var access = fileAccess(world, List.of("tree", "moved"), List.of(), null);
+        FileAccess.Rename rename = access.preflightRename("tree", "moved");
+        Files.move(rename.source(), rename.destination());
+        Path prospectiveTarget = world.resolve("moved/target.txt");
+        for (String link : List.of("nested/direct.txt", "chain.txt", "parent.txt")) {
+            assertEquals(prospectiveTarget, world.resolve("moved").resolve(link).toRealPath());
+        }
+    }
+
+    @Test
+    void posixRenameRejectsALinkThatWouldEscapeOnlyAfterMoving() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path existing = write("world/inside.txt");
+        write("inside.txt");
+        Path world = existing.getParent().toRealPath();
+        Path source = Files.createDirectories(world.resolve("nested/tree"));
+        Files.createSymbolicLink(source.resolve("relative.txt"), Path.of("../../inside.txt"));
+        var access = fileAccess(world, List.of(""), List.of(), null);
+        assertEquals(existing, access.mountPath("nested/tree/relative.txt").toRealPath());
+        assertThrows(AccessDeniedException.class, () -> access.preflightRename("nested/tree", "moved"));
+        assertFalse(Files.exists(world.resolve("moved")));
+        assertTrue(Files.exists(source));
     }
 
     @Test
@@ -484,18 +661,18 @@ class SkriptManagerTest {
             write("repository/blocked.sk");
             write("repository/excluded/other.sk");
             String mount = "plugins/Skript/scripts";
-            FileAccess denied = new FileAccess(world, List.of(""), List.of(), null);
+            FileAccess denied = fileAccess(world, List.of(""), List.of(), null);
             assertThrows(AccessDeniedException.class, () -> denied.mountPath(mount + "/public.sk"));
             assertThrows(AccessDeniedException.class, () -> new SkriptFiles(root, denied));
-            FileAccess access = new FileAccess(world, List.of(mount + "/public.sk", mount + "/blocked.sk"),
-                    List.of("blocked.sk"), external.toString());
+            FileAccess access = fileAccess(world, List.of(mount + "/public.sk", mount + "/blocked.sk"),
+                    List.of("blocked.sk"), external);
             var scripts = new SkriptFiles(root, access);
             assertEquals(external.resolve("public.sk"), access.mountPath(mount + "/public.sk"));
             assertEquals(List.of(Path.of("public.sk")), scripts.list());
             assertThrows(AccessDeniedException.class, () -> access.mountPath(mount + "/blocked.sk"));
             assertThrows(AccessDeniedException.class, () -> scripts.require(Path.of("blocked.sk")));
             assertThrows(AccessDeniedException.class, () -> scripts.move(Path.of("public.sk"), Path.of("-public.sk"), () -> fail()));
-            FileAccess wrongTarget = new FileAccess(world, List.of(""), List.of(), external.getParent().toString());
+            FileAccess wrongTarget = fileAccess(world, List.of(""), List.of(), external.getParent());
             assertThrows(AccessDeniedException.class, () -> new SkriptFiles(root, wrongTarget));
         } finally {
             Files.delete(root);
@@ -509,9 +686,9 @@ class SkriptManagerTest {
         Path alias = world.resolve("alias");
         linkDirectory(alias, target);
         try {
-            FileAccess access = new FileAccess(world, List.of(""), List.of(), null);
+            FileAccess access = fileAccess(world, List.of(""), List.of(), null);
             assertEquals(alias, access.mountPath("alias"));
-            FileAccess limited = new FileAccess(world, List.of("alias"), List.of(), null);
+            FileAccess limited = fileAccess(world, List.of("alias"), List.of(), null);
             assertThrows(AccessDeniedException.class, () -> limited.mountPath("alias"));
         } finally {
             Files.delete(alias);
@@ -616,6 +793,11 @@ class SkriptManagerTest {
                 limited.getAsJsonObject("per_tool").getAsJsonObject("reload_skript"), "unavailable_reason"));
     }
 
+    private static FileAccess fileAccess(Path world, List<String> allowed, List<String> blocked, Path external)
+            throws IOException {
+        return new FileAccess(world, allowed, blocked, external, world.resolve("plugins/McClaude/config.yml"));
+    }
+
     private Path write(String relative) throws IOException {
         Path path = temp.resolve(relative);
         Files.createDirectories(path.getParent());
@@ -682,6 +864,7 @@ class SkriptManagerTest {
         Path lastLoad;
         boolean failUnload;
         boolean failLoadSetup;
+        boolean failBeforeLoadCallback;
         boolean failSnapshotAfterUnload;
         boolean unloading;
         boolean reportWrongIdentity;
@@ -728,6 +911,11 @@ class SkriptManagerTest {
             return loading.thenApply(result -> {
                 if (previous != null) {
                     loaded.remove(file);
+                }
+                if (failBeforeLoadCallback) {
+                    loaded.put(file, new Object());
+                    return new Load(0, false, null, previous != null,
+                            List.of(new Diagnostic("error", "A preceding global load callback failed", null)));
                 }
                 Object identity = null;
                 if (result.reportedFiles() == 1) {

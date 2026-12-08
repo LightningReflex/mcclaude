@@ -4,6 +4,10 @@ import com.mcclaude.plugin.handlers.SkriptTools;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -15,7 +19,7 @@ public class McClaudePlugin extends JavaPlugin {
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
     private final ReentrantLock fileLock = new ReentrantLock();
-    private String externalSkriptRoot;
+    private volatile Path externalSkriptRoot;
     private String serverUrl;
     private String serverToken;
     private String displayName;
@@ -46,7 +50,6 @@ public class McClaudePlugin extends JavaPlugin {
         generateConfigIfMissing();
         loadConfiguration();
 
-        externalSkriptRoot = System.getProperty("mcclaude.skript.external-root");
         if (skriptTools == null) {
             skriptTools = new SkriptTools(this);
         }
@@ -76,12 +79,16 @@ public class McClaudePlugin extends JavaPlugin {
         return fileLock;
     }
 
-    public String getExternalSkriptRoot() {
+    public Path getExternalSkriptRoot() {
         return externalSkriptRoot;
     }
 
+    public Path getConfigurationPath() {
+        return getDataFolder().toPath().resolve("config.yml");
+    }
+
     private void generateConfigIfMissing() {
-        File configFile = new File(getDataFolder(), "config.yml");
+        File configFile = getConfigurationPath().toFile();
         if (configFile.exists()) {
             return;
         }
@@ -121,6 +128,10 @@ public class McClaudePlugin extends JavaPlugin {
         cfg.setComments("blocked-commands", List.of("Commands that cannot be executed remotely (e.g. stop, op)"));
         cfg.set("blocked-commands", List.of());
 
+        cfg.set("skript.external-root", "");
+        cfg.setComments("skript.external-root", List.of(
+                "Exact absolute, canonical target of plugins/Skript/scripts. Leave empty to disable external access."));
+
         cfg.setComments("reconnect-delay-seconds", List.of(
                 "",
                 " Advanced",
@@ -133,7 +144,7 @@ public class McClaudePlugin extends JavaPlugin {
 
         saveConfig();
 
-        getLogger().info("Generated new config with token: " + token);
+        getLogger().info("Generated new config with a server token in config.yml");
         getLogger().info("Server name: " + name);
     }
 
@@ -155,13 +166,14 @@ public class McClaudePlugin extends JavaPlugin {
         blockedCommands = getConfig().getStringList("blocked-commands");
         reconnectDelaySeconds = getConfig().getInt("reconnect-delay-seconds", 10);
         maxFileSizeKb = getConfig().getInt("max-file-size-kb", 102400);
+        externalSkriptRoot = loadExternalSkriptRoot();
 
         // These must be set
         if (serverToken == null || serverToken.isEmpty() || serverToken.equals("your-server-token-here")) {
             serverToken = UUID.randomUUID().toString();
             getConfig().set("server-token", serverToken);
             saveConfig();
-            getLogger().info("Generated new token: " + serverToken);
+            getLogger().info("Generated a new server token in config.yml");
         }
         if (displayName == null || displayName.isEmpty()) {
             displayName = randomName();
@@ -169,6 +181,29 @@ public class McClaudePlugin extends JavaPlugin {
             saveConfig();
             getLogger().info("Generated server name: " + displayName);
         }
+    }
+
+    private Path loadExternalSkriptRoot() {
+        String key = "skript.external-root";
+        Object value = getConfig().get(key, "");
+        if ("".equals(value)) {
+            return null;
+        }
+        if (value instanceof String configured) {
+            try {
+                Path requested = Path.of(configured);
+                if (requested.isAbsolute()) {
+                    Path canonical = requested.toRealPath();
+                    if (requested.equals(canonical) && Files.isDirectory(canonical)) {
+                        return canonical;
+                    }
+                }
+            } catch (IOException | InvalidPathException ignored) {
+                // An invalid or unavailable root grants no access.
+            }
+        }
+        getLogger().warning("skript.external-root must be an absolute, canonical directory. External scripts access is disabled.");
+        return null;
     }
 
     public void reconnect() {

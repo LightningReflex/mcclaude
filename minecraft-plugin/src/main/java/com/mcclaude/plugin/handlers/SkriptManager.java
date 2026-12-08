@@ -23,12 +23,13 @@ import java.util.concurrent.locks.ReentrantLock;
 final class SkriptManager {
     enum Operation { RELOAD, ENABLE, DISABLE }
 
-    private record Observation(Object loaded, String status, Instant at) {}
+    private record Observation(Object generation, boolean generationVerified, String status, Instant at) {}
 
     private static final class Changes {
         volatile boolean renamed;
         volatile boolean rolledBack;
         volatile boolean runtimeChanged;
+        volatile Boolean runtimeStateChanged;
         volatile Boolean unloadCompleted;
         volatile SettledLoad settled;
     }
@@ -88,9 +89,10 @@ final class SkriptManager {
             entry.addProperty("drift", drift);
 
             JsonObject observation = new JsonObject();
-            if (observed != null && isLoadedGeneration(observed)) {
+            if (observed != null && presents(observed)) {
                 observation.addProperty("status", observed.status());
                 observation.addProperty("at", observed.at().toString());
+                observation.addProperty("generation_verified", observed.generationVerified());
             } else {
                 observation.addProperty("status", "unknown");
             }
@@ -98,8 +100,14 @@ final class SkriptManager {
             return entry;
         }
 
-        boolean isLoadedGeneration(Observation observed) {
-            return loaded == observed.loaded();
+        boolean presents(Observation observed) {
+            return !observed.generationVerified() || !multipleLoaded && loaded == observed.generation();
+        }
+
+        boolean differsFrom(State previous) {
+            return loaded != previous.loaded || nameIdentity != previous.nameIdentity
+                    || inPathRegistry != previous.inPathRegistry || multipleLoaded != previous.multipleLoaded
+                    || disabledIndexed != previous.disabledIndexed;
         }
     }
 
@@ -133,7 +141,7 @@ final class SkriptManager {
         files.verifyRoot();
         observations.entrySet().removeIf(observation -> {
             State entry = entries.get(observation.getKey());
-            return entry == null || !entry.isLoadedGeneration(observation.getValue());
+            return entry == null || !entry.presents(observation.getValue());
         });
 
         JsonArray scripts = new JsonArray();
@@ -168,6 +176,10 @@ final class SkriptManager {
         State before = state(files, path, operation == Operation.RELOAD);
         Path disabled = SkriptFiles.disabledName(path);
 
+        if (operation == Operation.RELOAD && before.disk.size() > 1) {
+            return CompletableFuture.completedFuture(result(error("path_conflict",
+                    "Both the enabled and disabled script files are present"), operation, path, before, false, List.of()));
+        }
         if (before.multipleLoaded) {
             return CompletableFuture.completedFuture(result(error("runtime_path_conflict",
                     "Skript registered more than one live script for this path"),
@@ -218,14 +230,14 @@ final class SkriptManager {
                     changes.runtimeChanged |= load.previousUnloaded() || load.identity() != null;
                 }
                 changes.settled = new SettledLoad(load, failure);
-                return finalizeOnServer(files, operation, path, changes, attempt);
+                return finalizeOnServer(files, operation, path, before, changes, attempt);
             }).thenCompose(result -> result);
         } catch (IOException | RuntimeException | LinkageError e) {
-            return CompletableFuture.completedFuture(afterFailure(files, operation, path, changes, e, List.of()));
+            return CompletableFuture.completedFuture(afterFailure(files, operation, path, before, changes, e, List.of()));
         }
     }
 
-    private CompletableFuture<JsonObject> finalizeOnServer(SkriptFiles files, Operation operation, Path path,
+    private CompletableFuture<JsonObject> finalizeOnServer(SkriptFiles files, Operation operation, Path path, State before,
                                                            Changes changes, SkriptOperations.Attempt attempt) {
         var result = new CompletableFuture<JsonObject>();
         attempt.onPause(() -> result.complete(loadResult(
@@ -235,7 +247,7 @@ final class SkriptManager {
             if (!result.isDone()) {
                 serverThread.execute(() -> {
                     if (!result.isDone()) {
-                        result.complete(finishLoad(files, operation, path, changes));
+                        result.complete(finishLoad(files, operation, path, before, changes));
                     }
                 });
             }
@@ -245,21 +257,24 @@ final class SkriptManager {
         return result;
     }
 
-    private JsonObject finishLoad(SkriptFiles files, Operation operation, Path path, Changes changes) {
+    private JsonObject finishLoad(SkriptFiles files, Operation operation, Path path, State before, Changes changes) {
         if (!fileLock.tryLock()) {
             return loadResult(error("filesystem_busy", "The final state could not be read while the mount was active"),
                     operation, path, null, changes, false);
         }
         try {
             State after = state(files, path, operation == Operation.RELOAD);
+            changes.runtimeStateChanged = after.differsFrom(before);
             SkriptRuntime.Load load = changes.settled.load();
             boolean registrationVerified = load != null && load.identity() != null
                     && after.loaded == load.identity() && after.inPathRegistry && after.nameIdentity == load.identity()
                     && !after.multipleLoaded;
             boolean knownFailure = changes.settled.failed();
-            if (registrationVerified || after.loaded == null) {
-                observations.put(path, new Observation(after.loaded, knownFailure ? "failed" : "unknown", Instant.now()));
-            }
+            // A failed attempt can leave a live script even though no callback
+            // identified its generation. Retain the attempt without assigning it
+            // to the script found afterward.
+            observations.put(path, new Observation(registrationVerified ? after.loaded : null,
+                    registrationVerified, knownFailure ? "failed" : "unknown", Instant.now()));
             JsonObject outcome = knownFailure ? error("load_failed", "Skript reported a load failure")
                     : registrationVerified ? success() : error("load_unverified", "The loader's script identity could not be verified");
             return loadResult(outcome, operation, path, after, changes, registrationVerified);
@@ -297,6 +312,7 @@ final class SkriptManager {
             }
             State after = state(files, path, false);
             if (unload.completed() && after.loaded == null) {
+                changes.runtimeStateChanged = after.differsFrom(before);
                 observations.remove(path);
                 return result(success(), Operation.DISABLE, path, after, changes, diagnostics);
             }
@@ -310,17 +326,19 @@ final class SkriptManager {
                             Operation.DISABLE, path, null, changes, diagnostics);
                 }
             }
+            changes.runtimeStateChanged = after.differsFrom(before);
             return result(failure, Operation.DISABLE, path, after, changes, diagnostics);
         } catch (IOException | RuntimeException | LinkageError e) {
-            return afterFailure(files, Operation.DISABLE, path, changes, e, diagnostics);
+            return afterFailure(files, Operation.DISABLE, path, before, changes, e, diagnostics);
         }
     }
 
-    private JsonObject afterFailure(SkriptFiles files, Operation operation, Path path, Changes changes,
+    private JsonObject afterFailure(SkriptFiles files, Operation operation, Path path, State before, Changes changes,
                                     Throwable problem, List<SkriptRuntime.Diagnostic> diagnostics) {
         State after = null;
         try {
             after = state(files, path, operation == Operation.RELOAD);
+            changes.runtimeStateChanged = after.differsFrom(before);
         } catch (IOException | RuntimeException | LinkageError ignored) {
             // Keep the steps already committed and return an explicitly unknown final state.
         }
@@ -341,7 +359,7 @@ final class SkriptManager {
         if (reload ? files.exists(path) : files.visibleFile(path)) {
             entry.disk.add(path);
         }
-        if ((!reload || entry.disk.isEmpty()) && files.visibleFile(disabled)) {
+        if (files.visibleFile(disabled)) {
             entry.disk.add(disabled);
         }
         applyRuntime(files, Map.of(path, entry), path);
@@ -391,10 +409,13 @@ final class SkriptManager {
         result.addProperty("operation", operation.name().toLowerCase(Locale.ROOT));
         result.addProperty("path", SkriptFiles.display(path));
         boolean changed = (changes.renamed && !changes.rolledBack) || changes.runtimeChanged;
-        if (changed || state != null) {
+        if (changed || state != null && !Boolean.TRUE.equals(changes.runtimeStateChanged)) {
             result.addProperty("changed", changed);
         } else {
             result.add("changed", JsonNull.INSTANCE);
+        }
+        if (changes.runtimeStateChanged != null) {
+            result.addProperty("runtime_state_changed", changes.runtimeStateChanged);
         }
         result.addProperty("file_renamed", changes.renamed);
         result.addProperty("file_rename_rolled_back", changes.rolledBack);
