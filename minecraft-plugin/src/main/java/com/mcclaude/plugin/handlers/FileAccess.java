@@ -174,14 +174,11 @@ final class FileAccess {
             requireMutable(target);
             if (isLink(child)) {
                 Path linked = child.canonical();
-                if (Files.isSymbolicLink(child.path())) {
+                if (move != null) {
+                    linked = move.resolveLink(target.canonical().getParent(), target.canonical().getFileName());
+                } else if (Files.isSymbolicLink(child.path())) {
                     Path link = Files.readSymbolicLink(child.path());
-                    linked = move != null
-                            ? move.resolveLink(target.canonical().getParent(), link)
-                            : target.canonical().getParent().resolve(link).toRealPath();
-                } else if (movingTree && linked.startsWith(source.canonical())) {
-                    // A junction's absolute target would stay at its old path.
-                    throw denied();
+                    linked = target.canonical().getParent().resolve(link).toRealPath();
                 }
                 if (!permitted(policyPath(target.logical(), linked))) {
                     throw denied();
@@ -197,7 +194,55 @@ final class FileAccess {
         for (var link : directoryLinks.entrySet()) {
             rejectAncestryCycle(move, directoryLinks, link.getKey(), link.getValue());
         }
+        if (move != null) {
+            rejectCyclesThroughStationaryLinks(move, directoryLinks);
+        }
         return new Rename(source.path(), destination.path());
+    }
+
+    private void rejectCyclesThroughStationaryLinks(DirectoryMove move, Map<Path, Path> links) throws IOException {
+        // A link outside the moved tree can become usable when the destination appears.
+        var pending = new ArrayDeque<Path>();
+        pending.add(world);
+        while (!pending.isEmpty()) {
+            Path directory = pending.removeFirst();
+            try (DirectoryStream<Path> children = Files.newDirectoryStream(directory)) {
+                for (Path child : children) {
+                    if (child.equals(move.source()) || !canTraverse(world.relativize(child))
+                            || privateConfigPaths.stream().anyMatch(child::startsWith)) {
+                        continue;
+                    }
+                    BasicFileAttributes attrs;
+                    try {
+                        attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    } catch (AccessDeniedException | NoSuchFileException ignored) {
+                        continue;
+                    }
+                    if (attrs.isSymbolicLink() || isDirectoryReparsePoint(attrs)) {
+                        Path target = reachableDirectory(move, directory, child, child);
+                        if (target != null && move.isDirectory(target) && !currentlyResolvesTo(child, target)) {
+                            rejectAncestryCycle(move, links, child, target);
+                        }
+                    } else if (attrs.isDirectory()) {
+                        pending.add(child);
+                    }
+                }
+            } catch (AccessDeniedException | NoSuchFileException ignored) {
+                // This directory cannot be traversed from the mount.
+            }
+        }
+    }
+
+    private static boolean currentlyResolvesTo(Path link, Path target) {
+        try {
+            return link.toRealPath().equals(target);
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isDirectoryReparsePoint(BasicFileAttributes attrs) {
+        return WINDOWS && attrs.isOther() && attrs.isDirectory();
     }
 
     private void rejectAncestryCycle(DirectoryMove move, Map<Path, Path> links, Path link, Path target) throws IOException {
@@ -211,6 +256,16 @@ final class FileAccess {
                 throw new FileSystemLoopException(link.toString());
             }
             if (!visited.add(directory)) {
+                continue;
+            }
+            if (move.destination().startsWith(directory) && !move.destination().equals(directory)) {
+                Path added = directory.resolve(directory.relativize(move.destination()).getName(0));
+                if ((added.equals(move.destination()) || move.newParents().contains(added))
+                        && permitted(world.relativize(added))) {
+                    pending.add(added);
+                }
+            }
+            if (move.newParents().contains(directory)) {
                 continue;
             }
             try (DirectoryStream<Path> children = Files.newDirectoryStream(move.physicalPath(directory))) {
@@ -239,13 +294,8 @@ final class FileAccess {
                 requirePublicConfigPath(target);
                 return target;
             }
-        } catch (NoSuchFileException e) {
-            if (Files.isDirectory(physical, LinkOption.NOFOLLOW_LINKS) && !Files.exists(physical)) {
-                // An unresolved junction may become traversable after the move.
-                throw e;
-            }
-        } catch (AccessDeniedException | FileSystemLoopException ignored) {
-            // This entry cannot be traversed as a mounted directory.
+        } catch (IOException ignored) {
+            // A stationary entry that still cannot be resolved contributes no traversal edge.
         }
         return null;
     }
@@ -312,11 +362,13 @@ final class FileAccess {
                 // In the prospective tree, read the corresponding entry from its
                 // current location. Expand a link before interpreting any later "..".
                 Path physical = physicalPath(candidate);
-                if (Files.isSymbolicLink(physical)) {
+                BasicFileAttributes attrs = Files.readAttributes(physical, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                Path nested = attrs.isSymbolicLink() ? Files.readSymbolicLink(physical)
+                        : isDirectoryReparsePoint(attrs) ? WindowsJunction.target(physical) : null;
+                if (nested != null) {
                     if (++followedLinks > 40) {
                         throw new FileSystemLoopException(candidate.toString());
                     }
-                    Path nested = Files.readSymbolicLink(physical);
                     if (nested.isAbsolute()) {
                         current = nested.getRoot();
                     } else if (nested.getRoot() != null) {

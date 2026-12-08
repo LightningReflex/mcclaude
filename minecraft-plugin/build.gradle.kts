@@ -26,6 +26,7 @@ dependencies {
     compileOnly("org.apache.logging.log4j:log4j-core:2.24.3")
     compileOnly("com.github.SkriptLang:Skript:2.17.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("net.java.dev.jna:jna:5.15.0")
     testImplementation("com.google.code.gson:gson:2.11.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

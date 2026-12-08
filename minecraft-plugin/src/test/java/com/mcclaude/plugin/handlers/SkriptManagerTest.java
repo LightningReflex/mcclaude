@@ -631,12 +631,76 @@ class SkriptManagerTest {
         try {
             linkDirectory(link, outside);
             linkDirectory(back, world.resolve("new/parent/moved"));
-            // POSIX resolves the future link. Windows cannot read the target of an unresolved junction.
-            assertThrows(IOException.class, () -> access.preflightRename("source", "new/parent/moved"));
+            assertThrows(FileSystemLoopException.class, () -> access.preflightRename("source", "new/parent/moved"));
             assertFalse(Files.exists(world.resolve("new")));
         } finally {
             Files.deleteIfExists(link);
             Files.deleteIfExists(back);
+        }
+    }
+
+    @Test
+    void linkFreeDirectoryMoveRejectsAnActivatedStationaryAncestryCycle() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path source = Files.createDirectory(world.resolve("source"));
+        Path parent = Files.createDirectory(world.resolve("parent"));
+        Path back = Files.createSymbolicLink(parent.resolve("back"), Path.of("moved/.."));
+        var access = fileAccess(world, List.of(""), List.of(), null);
+
+        assertFalse(Files.exists(back));
+        assertThrows(FileSystemLoopException.class, () -> access.preflightRename("source", "parent/moved"));
+        assertTrue(Files.isDirectory(source));
+        assertFalse(Files.exists(parent.resolve("moved")));
+    }
+
+    @Test
+    void externalDirectoryMoveRejectsAnActivatedStationaryCycleBackInsideTheServer() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path external = Files.createDirectory(temp.resolve("external")).toRealPath();
+        Path source = Files.createDirectory(external.resolve("source"));
+        Path alias = Files.createDirectories(world.resolve("plugins/Skript")).resolve("scripts");
+        linkDirectory(alias, external);
+        Path parent = Files.createDirectory(world.resolve("parent"));
+        Path back = Files.createSymbolicLink(parent.resolve("back"), alias.resolve("moved/../../world/parent"));
+        var access = fileAccess(world, List.of(""), List.of(), external);
+
+        assertFalse(Files.exists(back));
+        assertThrows(FileSystemLoopException.class,
+                () -> access.preflightRename("plugins/Skript/scripts/source", "plugins/Skript/scripts/moved"));
+        assertTrue(Files.isDirectory(source));
+        assertFalse(Files.exists(external.resolve("moved")));
+    }
+
+    @Test
+    void directoryMoveAllowsUnrelatedBrokenLinkAndAcyclicStationaryActivation() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path source = Files.createDirectory(world.resolve("source"));
+        Path outside = Files.createDirectory(world.resolve("outside"));
+        Path link = source.resolve("link");
+        Path broken = outside.resolve("broken");
+        Path stationary = world.resolve("stationary");
+        boolean windows = world.getFileSystem().getSeparator().equals("\\");
+        Path missing = windows ? world.resolve("missing") : write("world/regular").resolve("missing");
+        var access = fileAccess(world, List.of(""), List.of(), null);
+
+        try {
+            linkDirectory(link, outside);
+            linkDirectory(broken, missing);
+            linkDirectory(stationary, world.resolve("new"));
+            assertFalse(Files.exists(stationary));
+            FileAccess.Rename rename = access.preflightRename("source", "new/parent/moved");
+            assertFalse(Files.exists(world.resolve("new")));
+            Files.createDirectories(rename.destination().getParent());
+            Files.move(rename.source(), rename.destination());
+            assertEquals(outside, access.mountPath("stationary/parent/moved/link").toRealPath());
+            assertFalse(Files.exists(broken));
+        } finally {
+            Files.deleteIfExists(stationary);
+            Files.deleteIfExists(broken);
+            Files.deleteIfExists(world.resolve("new/parent/moved/link"));
+            Files.deleteIfExists(link);
         }
     }
 

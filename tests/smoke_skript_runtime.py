@@ -130,6 +130,10 @@ def check_internal_mount(mcp, scripts, server, mount):
     prefix = ALIAS.as_posix()
     outside = server / "link-target"
     write(outside / "linked.sk", SCRIPT)
+    if os.name == "nt":
+        directory_link(outside / "broken", server / "missing")
+    else:
+        (outside / "broken").symlink_to("linked.sk/missing")
     source = scripts / "directory"
     source.mkdir()
     directory_link(source / "link", outside)
@@ -151,7 +155,22 @@ def check_internal_mount(mcp, scripts, server, mount):
     assert result.get("error"), result
     assert cycle.is_dir() and not (parent / "moved").exists()
 
+    if os.name == "nt":
+        (outside / "back").rmdir()
+        directory_link(outside / "back", parent / "moved")
+        result = mount("file_rename", **{"from": f"{prefix}/cycle", "to": f"{prefix}/parent/moved"})
+        assert result.get("error"), result
+        assert cycle.is_dir() and not (parent / "moved").exists()
+
     if os.name != "nt":
+        (server / "plain").mkdir()
+        stationary = server / "stationary"
+        stationary.mkdir()
+        (stationary / "back").symlink_to("moved/..", target_is_directory=True)
+        result = mount("file_rename", **{"from": "plain", "to": "stationary/moved"})
+        assert result.get("error"), result
+        assert (server / "plain").is_dir() and not (stationary / "moved").exists()
+
         tree = server / "old/staging/tree"
         write(tree / "target.txt", "linked mount fixture")
         (tree / "relative.txt").symlink_to("../../staging/tree/target.txt")
