@@ -14,7 +14,6 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
-import java.util.List;
 import java.util.logging.Level;
 
 public class FileHandler {
@@ -28,7 +27,7 @@ public class FileHandler {
     public void handleFileList(String id, JsonObject data, WebSocketClient client) {
         String path = data.has("path") ? data.get("path").getAsString() : "";
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String validationError = validatePath(path);
                 if (validationError != null) {
@@ -85,7 +84,7 @@ public class FileHandler {
     public void handleFileRead(String id, JsonObject data, WebSocketClient client) {
         String path = data.has("path") ? data.get("path").getAsString() : "";
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String validationError = validatePath(path);
                 if (validationError != null) {
@@ -142,7 +141,7 @@ public class FileHandler {
             return;
         }
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String validationError = validatePath(path);
                 if (validationError != null) {
@@ -193,7 +192,7 @@ public class FileHandler {
     public void handleFileDelete(String id, JsonObject data, WebSocketClient client) {
         String path = data.has("path") ? data.get("path").getAsString() : "";
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String validationError = validatePath(path);
                 if (validationError != null) {
@@ -201,7 +200,7 @@ public class FileHandler {
                     return;
                 }
 
-                File file = resolveFile(path);
+                File file = resolveFile(path, true);
                 if (!file.exists()) {
                     client.sendError(id, "File does not exist: " + path);
                     return;
@@ -239,7 +238,7 @@ public class FileHandler {
     public void handleMkdir(String id, JsonObject data, WebSocketClient client) {
         String path = data.has("path") ? data.get("path").getAsString() : "";
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String validationError = validatePath(path);
                 if (validationError != null) {
@@ -275,7 +274,7 @@ public class FileHandler {
         String from = data.has("from") ? data.get("from").getAsString() : "";
         String to = data.has("to") ? data.get("to").getAsString() : "";
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        runFileTask(() -> {
             try {
                 String fromError = validatePath(from);
                 if (fromError != null) {
@@ -288,8 +287,8 @@ public class FileHandler {
                     return;
                 }
 
-                File srcFile = resolveFile(from);
-                File destFile = resolveFile(to);
+                File srcFile = resolveFile(from, true);
+                File destFile = resolveFile(to, true);
 
                 if (!srcFile.exists()) {
                     client.sendError(id, "Source does not exist: " + from);
@@ -325,97 +324,60 @@ public class FileHandler {
         });
     }
 
-    /**
-     * Validates that a path is under one of the allowed paths and not blocked.
-     * Returns null if valid, or an error message if invalid.
-     */
+    private void runFileTask(Runnable action) {
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            var lock = plugin.getFileLock();
+            lock.lock();
+            try {
+                action.run();
+            } finally {
+                lock.unlock();
+            }
+        });
+    }
+
     private String validatePath(String path) {
-        if (path == null) {
-            path = ".";
-        }
-        if (path.isEmpty() || path.equals("/") || path.equals(".")) {
-            // Root path — check if allowed-paths includes "" (allow all)
-            List<String> allowedPaths = plugin.getAllowedPaths();
-            for (String ap : allowedPaths) {
-                if (ap.isEmpty()) return null; // "" means allow everything
-            }
-            return "Root path not allowed. Allowed: " + allowedPaths;
-        }
-
-        // Prevent path traversal attacks
-        if (path.contains("..")) {
-            return "Path traversal not allowed (contains '..')";
-        }
-
         try {
-            File file = resolveFile(path);
-            String canonicalPath = file.getCanonicalPath();
-            File serverDir = plugin.getServer().getWorldContainer().getCanonicalFile();
-            String serverPath = serverDir.getCanonicalPath();
-
-            // Check that the canonical path is actually under the server directory
-            if (!canonicalPath.startsWith(serverPath)) {
-                return "Path is outside the server directory";
-            }
-
-            // Get the relative path from the server directory
-            String relativePath = canonicalPath.substring(serverPath.length());
-            // Normalize separators
-            relativePath = relativePath.replace('\\', '/');
-            if (relativePath.startsWith("/")) {
-                relativePath = relativePath.substring(1);
-            }
-
-            // Check against allowed paths
-            List<String> allowedPaths = plugin.getAllowedPaths();
-            boolean allowed = false;
-            for (String allowedPath : allowedPaths) {
-                String normalizedAllowed = allowedPath.replace('\\', '/');
-                if (normalizedAllowed.endsWith("/")) {
-                    normalizedAllowed = normalizedAllowed.substring(0, normalizedAllowed.length() - 1);
-                }
-                if (relativePath.startsWith(normalizedAllowed)) {
-                    allowed = true;
-                    break;
-                }
-            }
-
-            if (!allowed) {
-                return "Path '" + path + "' is not under any allowed path. Allowed: " + allowedPaths;
-            }
-
+            resolveFile(path);
             return null;
-
-        } catch (IOException e) {
-            return "Error validating path: " + e.getMessage();
+        } catch (IOException | IllegalArgumentException e) {
+            return "Path denied by McClaude file access policy";
         }
     }
 
-    /**
-     * Resolves a relative path against the server directory.
-     */
-    public File resolveFilePublic(String path) {
-        return resolveFile(path);
+    private File resolveFile(String path) throws IOException {
+        return resolveFile(path, false);
     }
 
-    private File resolveFile(String path) {
-        File serverDir = plugin.getServer().getWorldContainer();
-        return new File(serverDir, path);
+    private File resolveFile(String path, boolean changesDirectoryEntry) throws IOException {
+        FileAccess access = new FileAccess(plugin.getServer().getWorldContainer().toPath(),
+                plugin.getAllowedPaths(), plugin.getBlockedFiles(), plugin.getExternalSkriptRoot());
+        Path file = access.mountPath(path);
+        if (changesDirectoryEntry && access.protectedAnchor(file)) {
+            throw FileAccess.denied();
+        }
+        return file.toFile();
     }
 
     /**
      * Checks if a filename is in the blocked files list.
      */
-    private boolean deleteRecursive(File file) {
-        if (file.isDirectory()) {
+    private boolean deleteRecursive(File file) throws IOException {
+        Path path = file.toPath();
+        Path parent = path.getParent();
+        boolean link = Files.isSymbolicLink(path) || parent != null && !path.toRealPath().equals(
+                parent.toRealPath().resolve(path.getFileName()));
+        if (file.isDirectory() && !link) {
             File[] children = file.listFiles();
             if (children != null) {
                 for (File child : children) {
-                    deleteRecursive(child);
+                    if (!deleteRecursive(child)) {
+                        return false;
+                    }
                 }
             }
         }
-        return file.delete();
+        return Files.deleteIfExists(path);
     }
 
     private boolean isBlockedFile(String fileName) {

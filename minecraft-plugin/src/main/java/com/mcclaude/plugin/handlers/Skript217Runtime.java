@@ -11,23 +11,70 @@ import org.skriptlang.skript.lang.script.Script;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 
-final class Skript217Runtime implements SkriptRuntime {
+final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
     private final Skript skript;
+    private final SkriptStartup startup;
+    private final AtomicReference<ScriptLoader.ScriptLoadEvent> activeListener = new AtomicReference<>();
+    private Path carrier;
 
     Skript217Runtime(Plugin plugin) {
         skript = (Skript) plugin;
+        startup = new SkriptStartup();
+    }
+
+    String startupUnavailableReason() {
+        return startup.unavailableReason();
+    }
+
+    boolean prepareCarrier(Path serverDirectory, SkriptFiles scripts) throws IOException {
+        if (carrier != null) {
+            return !carrier.startsWith(scripts.root()) && !carrier.startsWith(serverDirectory.toRealPath());
+        }
+        Path temp = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
+        if (temp.startsWith(serverDirectory.toRealPath()) || temp.startsWith(scripts.root())
+                || !temp.getRoot().equals(scriptsRoot().toAbsolutePath().getRoot())) {
+            return false;
+        }
+        Path directory = Files.createTempDirectory(temp, "mcclaude-skript-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        try {
+            carrier = Files.writeString(directory.resolve("carrier.sk"), "# McClaude load carrier\n");
+        } catch (IOException e) {
+            Files.deleteIfExists(directory);
+            throw e;
+        }
+        return true;
+    }
+
+    @Override
+    public void close() {
+        startup.close();
+        ScriptLoader.ScriptLoadEvent listener = activeListener.getAndSet(null);
+        if (listener != null) {
+            ScriptLoader.eventRegistry().unregister(listener);
+        }
+        if (carrier != null) {
+            try {
+                Files.deleteIfExists(carrier);
+                Files.deleteIfExists(carrier.getParent());
+            } catch (IOException e) {
+                skript.getLogger().log(Level.FINE, "Could not remove the McClaude load carrier", e);
+            }
+            carrier = null;
+        }
     }
 
     @Override
@@ -38,86 +85,102 @@ final class Skript217Runtime implements SkriptRuntime {
     @Override
     public Snapshot snapshot() {
         List<RegisteredScript> loaded = new ArrayList<>();
+        Set<Script> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Script script : ScriptLoader.getLoadedScripts()) {
+            addRegistration(loaded, seen, script);
+            // Skript's path-sorted set can retain an earlier Script when a concurrent load
+            // overwrites the name index. Preserve both identities for reconciliation.
+            addRegistration(loaded, seen, ScriptLoader.getLoadedScriptFromName(script.getConfig().getFileName()));
+        }
+        Set<Path> disabled = ScriptLoader.getDisabledScripts().stream().map(File::toPath).collect(Collectors.toSet());
+        return new Snapshot(loaded, disabled);
+    }
+
+    private static void addRegistration(List<RegisteredScript> loaded, Set<Script> seen, Script script) {
+        if (script != null && seen.add(script)) {
             Config config = script.getConfig();
             File file = config.getFile();
             if (file != null) {
                 loaded.add(new RegisteredScript(file.toPath(), config.getFileName(), script));
             }
         }
-        Set<Path> disabled = ScriptLoader.getDisabledScripts().stream().map(File::toPath).collect(Collectors.toSet());
-        return new Snapshot(loaded, disabled);
     }
 
     @Override
-    public CompletableFuture<Load> load(Path file, Object previous) throws IOException {
+    public CompletableFuture<Load> load(SkriptFiles files, Path path, Object previous) throws IOException {
         LoadLog log = new LoadLog();
-        SkriptFiles scripts = new SkriptFiles(scriptsRoot());
-        String loaderName = scripts.loaderRelativeName(file);
+        Path file = files.root().resolve(path);
+        String carrierName = scriptsRoot().toAbsolutePath().relativize(carrier).toString();
+        Config source;
+        boolean previousUnloaded = false;
+        AtomicReference<Script> loadedIdentity = new AtomicReference<>();
         CompletableFuture<ScriptLoader.ScriptInfo> loading;
-        // Config reads and the unload half of reload happen on the caller before the future is returned.
         try (RetainingLogHandler initial = new RetainingLogHandler().start()) {
             try {
-                if (scripts.loaderNeedsPathCorrection(file, loaderName)) {
-                    loading = loadThroughLinkedRoot(file, (Script) previous, log, scripts, loaderName);
-                } else {
-                    loading = previous == null ? ScriptLoader.loadScripts(file.toFile(), log)
-                            : ScriptLoader.reloadScript((Script) previous, log);
+                // Skript's path overload reopens the input and can load a directory. Feed it
+                // a private, regular carrier, then use the public pre-init event to supply the
+                // Config built from the already-verified directory-relative source.
+                source = files.read(path, input -> new Config(input, path.toString(), file.toFile(), true, false, ":"));
+                if (previous != null) {
+                    if (ScriptLoader.unloadScript((Script) previous).files != 1) {
+                        log.error("Skript did not confirm the unload before reloading");
+                        return CompletableFuture.completedFuture(new Load(0, false, null, false, log.diagnostics()));
+                    }
+                    previousUnloaded = true;
                 }
+                loading = loadConfig(source, carrierName, log, loadedIdentity);
             } catch (RuntimeException e) {
                 loading = CompletableFuture.failedFuture(e);
             } finally {
                 log.collect(initial);
             }
         }
+        boolean unloaded = previousUnloaded;
         return loading.handle((info, error) -> {
+            Script loaded = loadedIdentity.get();
             if (error != null) {
                 log.error("Skript's loader raised " + error.getClass().getSimpleName());
-            } else if (info.files == 1) {
-                for (Script script : ScriptLoader.getLoadedScripts()) {
-                    if (file.toFile().equals(script.getConfig().getFile()) && script.getStructures().size() < info.structures) {
-                        log.error("Skript discarded one or more structures during loading");
-                        break;
-                    }
-                }
+            } else if (loaded != null && loaded.getStructures().size() < info.structures) {
+                log.error("Skript discarded one or more structures during loading");
             }
-            return new Load(info == null ? 0 : info.files, error == null, log.diagnostics());
+            Object identity = loaded != null && ScriptLoader.getLoadedScriptFromName(path.toString()) == loaded ? loaded : null;
+            return new Load(info == null ? 0 : info.files, error == null, identity, unloaded, log.diagnostics());
         });
     }
 
-    private CompletableFuture<ScriptLoader.ScriptInfo> loadThroughLinkedRoot(
-            Path file, Script previous, LoadLog log, SkriptFiles scripts, String loaderName) {
-        // The 2.17.2 loader can register a path outside the actual root on Unix. Use the
-        // public pre-init event to correct this one Config before Skript starts parsing it.
-        if (previous != null && ScriptLoader.unloadScript(previous).files != 1) {
-            log.error("Skript did not confirm the unload before reloading");
-            return CompletableFuture.completedFuture(new ScriptLoader.ScriptInfo());
-        }
-
+    private CompletableFuture<ScriptLoader.ScriptInfo> loadConfig(Config source, String carrierName,
+            LoadLog log, AtomicReference<Script> identity) {
         Thread callingThread = Thread.currentThread();
-        ScriptLoader.ScriptPreInitEvent fix = configs -> {
-            if (Thread.currentThread() != callingThread || configs.size() != 1
-                    || !loaderName.equals(configs.iterator().next().getFileName())) {
-                return;
-            }
-            try {
-                Path relative = scripts.root().relativize(file);
-                Path source = scripts.regularFile(relative);
-                Config corrected = new Config(Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS),
-                        relative.toString(), source.toFile(), true, false, ":");
+        ScriptLoader.ScriptPreInitEvent replace = configs -> {
+            if (Thread.currentThread() == callingThread && configs.size() == 1
+                    && carrierName.equals(configs.iterator().next().getFileName())) {
                 configs.clear();
-                configs.add(corrected);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+                configs.add(source);
+            }
+        };
+        ScriptLoader.ScriptLoadEvent loaded = (parser, script) -> {
+            if (script.getConfig() == source) {
+                identity.set(script);
             }
         };
         var registry = ScriptLoader.eventRegistry();
-        registry.register(fix);
+        registry.register(replace);
+        activeListener.set(loaded);
+        registry.register(loaded);
         try {
-            // The Set overload supplies a mutable collection to ScriptPreInitEvent.
-            return ScriptLoader.loadScripts(Set.of(file.toFile()), log);
+            return ScriptLoader.loadScripts(Set.of(carrier.toFile()), log)
+                    .whenComplete((result, error) -> clearListener(loaded));
+        } catch (RuntimeException | LinkageError e) {
+            clearListener(loaded);
+            throw e;
         } finally {
-            registry.unregister(fix);
+            registry.unregister(replace);
+        }
+    }
+
+    private void clearListener(ScriptLoader.ScriptLoadEvent listener) {
+        if (activeListener.compareAndSet(listener, null)) {
+            ScriptLoader.eventRegistry().unregister(listener);
         }
     }
 

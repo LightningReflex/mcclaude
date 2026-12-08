@@ -7,12 +7,15 @@ import java.io.File;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
 public class McClaudePlugin extends JavaPlugin {
 
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
+    private final ReentrantLock fileLock = new ReentrantLock();
+    private String externalSkriptRoot;
     private String serverUrl;
     private String serverToken;
     private String displayName;
@@ -43,6 +46,7 @@ public class McClaudePlugin extends JavaPlugin {
         generateConfigIfMissing();
         loadConfiguration();
 
+        externalSkriptRoot = System.getProperty("mcclaude.skript.external-root");
         skriptTools = new SkriptTools(this);
         webSocketClient = new WebSocketClient(this, skriptTools);
         webSocketClient.connect();
@@ -60,7 +64,18 @@ public class McClaudePlugin extends JavaPlugin {
             webSocketClient.disconnect();
             webSocketClient = null;
         }
+        if (skriptTools != null) {
+            skriptTools.close();
+        }
         getLogger().info("McClaude plugin disabled.");
+    }
+
+    public ReentrantLock getFileLock() {
+        return fileLock;
+    }
+
+    public String getExternalSkriptRoot() {
+        return externalSkriptRoot;
     }
 
     private void generateConfigIfMissing() {

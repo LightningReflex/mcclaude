@@ -34,11 +34,13 @@ In addition to these tools, the user client mounts the server's filesystem as a 
 
 The four script-management tools require Skript **2.17.2**. All five tools take a `server` ID from `list_servers`. The three mutation tools also take a `path` relative to the Skript scripts folder, including its `.sk` extension. Use the logical `path` from `list_skripts`, for example `quests/daily.sk` even when its physical filename is `quests/-daily.sk`.
 
-- `get_server_capabilities` returns the detected and supported Skript versions, the available runtime tools, and a reason if they are unavailable.
+- `get_server_capabilities` returns the detected and supported Skript versions, availability and reason codes for each tool, and the active Skript operation while one is in progress.
 - `list_skripts` reports filesystem state and physical relative paths, whether the script is live, whether Skript's disabled index contains it, and how the two views differ. Skript may omit disabled files from its index or retain entries for removed files. An active script whose file was deleted appears as `runtime_only` with `filesystem.state: "missing"` and `runtime.loaded: true`. Source lives on the mounted drive.
-- Load outcomes describe attempts that McClaude observed in this plugin session. A loaded script can have an `unknown` outcome, or a `failed` outcome if Skript registered it after reporting errors. Mutations return the resulting script state and, when available, Skript diagnostics with severity, message, and line number.
-- A linked scripts root is supported. On Windows, Skript 2.17.2 requires the configured and real roots to be on the same volume for loads. Descendant links are excluded, and paths through them are rejected. Move a script out of a disabled directory on the mount before enabling that script individually. If both enabled and disabled filenames exist, resolve the conflict on the mount before retrying.
-- Mutations run in order. A failed parse after enabling can leave an enabled filename and a partly loaded script. If the relay times out while Skript is still loading, check `list_skripts` to see the result before retrying.
+- A load response can verify that the loader future completed and that Skript registered the exact script from the request. The clean-load outcome is `unknown` when the public API lacks complete diagnostics, or `failed` when the loader reports a failure. Diagnostics include severity, message, and line number when supplied by Skript. Mutation responses report whether the filename changed and whether the final state is known.
+- The runtime tools honor `allowed-paths` and `blocked-files`. To authorize an external scripts root, give the server JVM `-Dmcclaude.skript.external-root=/absolute/canonical/scripts/root` before `-jar`. It must be the exact target of `plugins/Skript/scripts`. The usual path policy still governs that mount alias and its contents. Descendant links are excluded.
+- Mutations require a filesystem provider with secure directory handles. Standard Windows Java offers authorized listing. Loads also need a private JVM temp directory outside the server and scripts trees. Move scripts out of disabled directories or resolve duplicate enabled and disabled names on the mount before retrying.
+- Calls made during startup or another Skript operation receive a retryable result. A failed enable can leave the enabled filename and a partly loaded script. If the relay times out while Skript is still loading, check `list_skripts` before retrying.
+- McClaude serializes its mounted file operations with Skript input preparation and renames. Native filesystem writers can still change files independently. Directory-relative operations contain path traversal, and JDK secure rename lacks a portable atomic no-replace option for a competing native process.
 
 ## Prerequisites
 
@@ -156,6 +158,13 @@ python build.py
 pip install -r dist/requirements.txt
 python -m unittest discover -s tests -v
 ```
+
+For the real Skript runtime smoke test, build the plugin and fixture with
+`gradle build skriptSmokeJar` from `minecraft-plugin`, and run `npm run build`
+in both TypeScript projects. From the repository root, run
+`python tests/smoke_skript_runtime.py --paper /path/to/paper.jar --skript /path/to/Skript-2.17.2.jar --accept-eula`.
+The runner starts an isolated server and relay and prints the directory containing their logs.
+Use `--case unapproved` or `--case excluded` to check denial of the external root and the mount's path policy.
 
 ## A note on AI assistance
 

@@ -31,6 +31,13 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+val smoke by sourceSets.creating
+configurations[smoke.compileOnlyConfigurationName].extendsFrom(configurations.compileOnly.get())
+tasks.register<Jar>("skriptSmokeJar") {
+    archiveFileName.set("SkriptSmokeHooks.jar")
+    from(smoke.output)
+}
+
 tasks {
     test {
         useJUnitPlatform()

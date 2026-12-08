@@ -1,0 +1,295 @@
+"""Run the encrypted feature-1 smoke test against disposable Paper and Skript 2.17.2."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+from threading import Thread
+import time
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ALIAS = Path("plugins/Skript/scripts")
+SCRIPT = 'on join:\n    send "smoke fixture"\n'
+TOOLS = {"get_server_capabilities", "list_skripts", "enable_skript", "disable_skript", "reload_skript"}
+
+
+def write(path, content=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(predicate, description, timeout=100):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if value := predicate():
+            return value
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+class Mcp:
+    def __init__(self, process):
+        self.process = process
+        self.responses = Queue()
+        self.request_id = 0
+        self.server = None
+        Thread(target=self._receive, daemon=True).start()
+        self.call("initialize", {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "skript-runtime-smoke", "version": "1"},
+        })
+        self.send("notifications/initialized", notification=True)
+
+    def _receive(self):
+        for line in self.process.stdout:
+            self.responses.put(json.loads(line))
+        self.responses.put({"error": "MCP process closed"})
+
+    def send(self, method, params=None, *, notification=False):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if not notification:
+            self.request_id += 1
+            message["id"] = self.request_id
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+        return message.get("id")
+
+    def collect(self, *requests):
+        responses = {}
+        for _ in requests:
+            message = self.responses.get(timeout=35)
+            assert "error" not in message, message
+            responses[message["id"]] = message["result"]
+        assert responses.keys() == set(requests), responses
+        return responses
+
+    def call(self, method, params=None):
+        request = self.send(method, params)
+        return self.collect(request)[request]
+
+    def send_tool(self, name, **kwargs):
+        return self.send("tools/call", {"name": name, "arguments": {"server": self.server, **kwargs}})
+
+    def tool(self, name, *, error=None, **kwargs):
+        request = self.send_tool(name, **kwargs)
+        result = self.collect(request)[request]
+        assert bool(result.get("isError")) == (error is not None), result
+        structured = result["structuredContent"]
+        if error is not None:
+            assert structured["error"]["code"] == error, structured
+        return structured
+
+
+def mounted_request(args, work, env, server_id, request):
+    probe = work / "mount-probe.mjs"
+    if not probe.exists():
+        crypto = (ROOT / "mcp-server/dist/crypto.js").as_uri()
+        write(probe, f'''
+import {{ createHash }} from "node:crypto";
+import {{ decryptRaw, encryptRaw }} from {json.dumps(crypto)};
+const [server, request] = process.argv.slice(2);
+const token = process.env.MCCLAUDE_TOKEN;
+const res = await fetch(process.env.MCCLAUDE_URL + "/api/servers/" + server + "/rpc", {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/octet-stream", "X-Token-Hash": createHash("sha256").update(token).digest("hex") }},
+  body: encryptRaw(token, Buffer.from(request)),
+}});
+const data = res.ok ? JSON.parse(decryptRaw(token, Buffer.from(await res.arrayBuffer())).toString()) : await res.json();
+console.log(JSON.stringify(data));
+''')
+    return json.loads(subprocess.check_output(
+        [args.node, str(probe), server_id, json.dumps(request)], env=env, text=True, timeout=35,
+    ))
+
+
+def check(mcp, fixture, scripts, args, work, env):
+    def online():
+        result = mcp.call("tools/call", {"name": "list_servers", "arguments": {}})
+        servers = json.loads(result["content"][0]["text"])["servers"]
+        return next((server["id"] for server in servers if server["online"]), None)
+
+    wait_for(lambda: (fixture / "startup-entered").exists(), "async startup to reach the barrier")
+    mcp.server = wait_for(online, "encrypted relay connection", timeout=10)
+    schemas = {tool["name"]: set(tool["inputSchema"].get("required", [])) for tool in mcp.call("tools/list")["tools"]}
+    assert TOOLS <= schemas.keys(), schemas
+    assert all(schemas[name] == ({"server", "path"} if name.split("_")[0] in {"enable", "disable", "reload"}
+                                 else {"server"}) for name in TOOLS), schemas
+
+    def capabilities():
+        return mcp.tool("get_server_capabilities")["skript"]
+
+    assert capabilities()["unavailable_reason"] == "skript_initializing"
+    assert mcp.tool("reload_skript", path="startup.sk", error="skript_initializing")["retryable"]
+    write(fixture / "startup-release")
+    ready = wait_for(lambda: (caps if (caps := capabilities())["unavailable_reason"] != "skript_initializing" else None),
+                     "Skript startup completion", timeout=10)
+    mount_list = mounted_request(args, work, env, mcp.server, {"type": "file_list", "data": {"path": ALIAS.as_posix()}})
+    if args.case != "authorized":
+        assert ready["unavailable_reason"] == "skript_access_denied", ready
+        mcp.tool("list_skripts", error="skript_access_denied")
+        mcp.tool("reload_skript", path="startup.sk", error="skript_access_denied")
+        assert mount_list.get("error"), mount_list
+        return
+
+    assert not mount_list.get("error"), mount_list
+    assert "startup.sk" in {entry["name"] for entry in mount_list["result"]["entries"]}
+    denied = mounted_request(args, work, env, mcp.server,
+                            {"type": "file_read", "data": {"path": f"{ALIAS.as_posix()}/blocked.sk"}})
+    assert denied.get("error"), denied
+    written = mounted_request(args, work, env, mcp.server, {"type": "file_write", "data": {
+        "path": f"{ALIAS.as_posix()}/mount-fixture.txt", "content": "disposable test fixture",
+    }})
+    assert written["result"]["success"] and (scripts / "mount-fixture.txt").is_file(), written
+    (scripts / "orphan.sk").unlink()
+    rows = {row["path"]: row for row in mcp.tool("list_skripts")["scripts"]}
+    assert {"blocked.sk", "escape/escape.sk"}.isdisjoint(rows), rows
+    assert rows["startup.sk"]["drift"] == "in_sync", rows
+    assert rows["orphan.sk"]["filesystem"]["state"] == "missing" and rows["orphan.sk"]["runtime"]["loaded"], rows
+    assert rows["off.sk"]["filesystem"]["state"] == "disabled", rows
+    assert "disabled_indexed" in rows["off.sk"]["runtime"], rows
+
+    if os.name == "nt":
+        for name in ("enable_skript", "disable_skript", "reload_skript"):
+            assert ready["per_tool"][name]["unavailable_reason"] == "skript_secure_directory_unavailable", ready
+            mcp.tool(name, path="off.sk", error="skript_secure_directory_unavailable")
+        assert (scripts / "-off.sk").exists()
+        return
+
+    assert set(ready["tools"]) == TOOLS - {"get_server_capabilities"}, ready
+    mcp.tool("reload_skript", path="blocked.sk", error="skript_access_denied")
+    mcp.tool("disable_skript", path="protected.sk", error="skript_access_denied")
+    assert (scripts / "protected.sk").is_file() and not (scripts / "-protected.sk").exists()
+    mcp.tool("reload_skript", path="escape/escape.sk", error="unsafe_path")
+    mcp.tool("disable_skript", path="orphan.sk")
+    mcp.tool("enable_skript", path="off.sk")
+    disabled = mcp.tool("disable_skript", path="off.sk")
+    assert disabled["script"]["runtime"] == {"loaded": False, "disabled_indexed": True}, disabled
+
+    write(scripts / "broken.sk", "on join:\n    this is an invalid effect\n")
+    failed = mcp.tool("reload_skript", path="broken.sk", error="load_failed")
+    assert failed["script"]["runtime"]["loaded"] and failed["load_outcome"] == "failed", failed
+    assert any(log["severity"] == "error" and log.get("line") == 2 for log in failed["diagnostics"]), failed
+
+    write(scripts / "parser-exception.sk", "mcclaude smoke parser exception\n")
+    write(scripts / "init-exception.sk", SCRIPT)
+    for kind in ("parser-exception", "init-exception"):
+        partial = mcp.tool("reload_skript", path=f"{kind}.sk")
+        assert (fixture / kind).exists(), partial
+        assert partial["loader_completed"] and partial["registration_verified"], partial
+        assert partial["load_outcome"] == "unknown", partial
+        assert partial["script"]["last_observed_load"]["status"] == "unknown", partial
+
+    write(scripts / "wait.sk", "mcclaude smoke reload barrier\n")
+    active = mcp.send_tool("reload_skript", path="wait.sk")
+    wait_for(lambda: (fixture / "reload-entered").exists(), "load to reach its barrier", timeout=10)
+    listing = mcp.send_tool("list_skripts")
+    mutation = mcp.send_tool("disable_skript", path="wait.sk")
+    legacy = mcp.send_tool("get_server_info")
+    capabilities_request = mcp.send_tool("get_server_capabilities")
+    responses = mcp.collect(listing, mutation, legacy, capabilities_request)
+    for request in (listing, mutation):
+        busy = responses[request]["structuredContent"]
+        assert busy["error"]["code"] == "skript_busy" and busy["active_operation"] == "reload_skript", busy
+    assert not responses[legacy].get("isError"), responses
+    assert responses[capabilities_request]["structuredContent"]["skript"]["active_operation"] == "reload_skript"
+    write(fixture / "reload-release")
+    assert mcp.collect(active)[active]["structuredContent"]["registration_verified"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--paper", type=Path, required=True)
+    parser.add_argument("--skript", type=Path, required=True)
+    parser.add_argument("--java", default="java")
+    parser.add_argument("--node", default="node")
+    parser.add_argument("--mcp-entry", type=Path, default=ROOT / "mcp-server/dist/index.js")
+    parser.add_argument("--case", choices=("authorized", "unapproved", "excluded"), default="authorized")
+    parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
+    parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
+    args = parser.parse_args()
+    work = Path(tempfile.mkdtemp(prefix="mcclaude-skript-smoke-", dir=args.log_parent)).resolve()
+    server, scripts = work / "server", work / "external"
+    scripts.mkdir()
+    alias = server / ALIAS
+    alias.parent.mkdir(parents=True)
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(scripts)], check=True)
+    else:
+        alias.symlink_to(scripts, target_is_directory=True)
+        write(work / "outside" / "escape.sk", "# detached fixture")
+        (scripts / "escape").symlink_to(work / "outside", target_is_directory=True)
+    for name in ("orphan", "protected", "blocked", "-off"):
+        write(scripts / f"{name}.sk", SCRIPT)
+    write(scripts / "startup.sk", "mcclaude smoke startup barrier\n")
+
+    server_port, relay_port = free_port(), free_port()
+    token = secrets.token_hex(24)
+    write(server / "eula.txt", "eula=true\n")
+    write(server / "server.properties", f"server-ip=127.0.0.1\nserver-port={server_port}\n"
+          "online-mode=false\nlevel-type=minecraft:normal\nview-distance=3\nsimulation-distance=3\n")
+    with ZipFile(args.skript) as jar:
+        skript_config = jar.read("config.sk").decode("utf-8").replace("\r\n", "\n")
+    assert "script loader thread size: 0" in skript_config
+    write(server / "plugins/Skript/config.sk", skript_config
+          .replace("check for new version: true", "check for new version: false")
+          .replace("script loader thread size: 0", "script loader thread size: 1"))
+    allowed = "world" if args.case == "excluded" else ""
+    write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
+          f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
+          "blocked-files: ['blocked.sk', '-protected.sk']\nmax-file-size-kb: 1024\n")
+    jars = ROOT / "minecraft-plugin/build/libs"
+    for jar in (args.skript, jars / "McClaude.jar", jars / "SkriptSmokeHooks.jar"):
+        shutil.copyfile(jar, server / "plugins" / jar.name)
+    env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}", "MCCLAUDE_TOKEN": token}
+    java = [args.java, "-Xms512M", "-Xmx1G", "-Dterminal.ansi=false", "-Dterminal.jline=false"]
+    if args.case != "unapproved":
+        java.append(f"-Dmcclaude.skript.external-root={scripts}")
+    java += ["-jar", str(args.paper.resolve()), "--nogui"]
+    fixture = server / "plugins/SkriptSmokeHooks"
+    print(f"Smoke artifacts in {work}", flush=True)
+    with (work / "relay.log").open("w") as relay_log, (work / "paper.log").open("w") as paper_log, \
+            (work / "mcp.log").open("w") as mcp_log:
+        relay = subprocess.Popen([args.node, str(ROOT / "intermediate-server/dist/index.js")],
+                                 stdout=relay_log, stderr=subprocess.STDOUT, env=env)
+        paper = subprocess.Popen(java, cwd=server, stdin=subprocess.PIPE, stdout=paper_log, stderr=subprocess.STDOUT, text=True)
+        mcp = None
+        try:
+            mcp = subprocess.Popen([args.node, str(args.mcp_entry.resolve())],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=mcp_log, env=env, text=True, encoding="utf-8")
+            check(Mcp(mcp), fixture, scripts, args, work, env)
+        finally:
+            for phase in ("startup", "reload"):
+                write(fixture / f"{phase}-release")
+            if mcp is not None:
+                mcp.terminate()
+                mcp.wait(timeout=10)
+            if paper.poll() is None:
+                try:
+                    paper.communicate("stop\n", timeout=30)
+                except subprocess.TimeoutExpired:
+                    paper.kill()
+                    paper.wait(timeout=5)
+            relay.terminate()
+            relay.wait(timeout=10)
+    print(f"PASS {os.name} {args.case}: Skript 2.17.2 through Paper, encrypted relay, and MCP")
+
+
+if __name__ == "__main__":
+    main()

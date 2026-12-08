@@ -19,9 +19,7 @@ import okhttp3.WebSocketListener;
 import okio.ByteString;
 import org.bukkit.Bukkit;
 
-import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.Set;
@@ -165,16 +163,10 @@ public class WebSocketClient extends WebSocketListener {
             Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
                 try {
                     byte[] decrypted = crypto.decryptRaw(encrypted);
-                    File file = fileHandler.resolveFilePublic(writePath);
-                    File parentDir = file.getParentFile();
-                    if (parentDir != null && !parentDir.exists()) parentDir.mkdirs();
-                    Files.write(file.toPath(), decrypted);
-
-                    JsonObject result = new JsonObject();
-                    result.addProperty("path", writePath);
-                    result.addProperty("size", decrypted.length);
-                    result.addProperty("success", true);
-                    sendResult(writeId, result);
+                    JsonObject data = new JsonObject();
+                    data.addProperty("path", writePath);
+                    data.addProperty("content_base64", java.util.Base64.getEncoder().encodeToString(decrypted));
+                    fileHandler.handleFileWrite(writeId, data, this);
                 } catch (Exception e) {
                     sendError(writeId, "Binary write failed: " + e.getMessage());
                 }

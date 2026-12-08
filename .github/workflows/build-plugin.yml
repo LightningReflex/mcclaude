@@ -40,8 +40,8 @@ jobs:
           gradle-version: "8.12"
           build-root-directory: minecraft-plugin
 
-      - name: Build shaded jar
-        run: gradle --no-daemon shadowJar
+      - name: Test and build shaded jar
+        run: gradle --no-daemon build
 
       - name: Upload McClaude.jar
         uses: actions/upload-artifact@v4

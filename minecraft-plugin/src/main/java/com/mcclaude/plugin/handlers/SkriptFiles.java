@@ -2,6 +2,7 @@ package com.mcclaude.plugin.handlers;
 
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -16,13 +17,21 @@ import java.util.Locale;
 final class SkriptFiles {
     private final Path configuredRoot;
     private final Path root;
+    private final SecureScriptDirectory directory;
+    private final FileAccess.ScriptScope scope;
 
     SkriptFiles(Path configuredRoot) throws IOException {
+        this(configuredRoot, null);
+    }
+
+    SkriptFiles(Path configuredRoot, FileAccess access) throws IOException {
         this.configuredRoot = configuredRoot.toAbsolutePath().normalize();
         root = this.configuredRoot.toRealPath();
         if (!Files.isDirectory(root)) {
             throw new IOException("Skript's scripts root is not a directory");
         }
+        directory = new SecureScriptDirectory(root);
+        scope = access == null ? null : access.scripts(this.configuredRoot, root);
     }
 
     Path root() {
@@ -42,7 +51,7 @@ final class SkriptFiles {
         try {
             String[] components = input.replace('\\', '/').split("/", -1);
             for (String component : components) {
-                if (ignored(component) || component.stripTrailing().endsWith(".")) {
+                if (ignored(component)) {
                     throw new IllegalArgumentException("Invalid script path component");
                 }
             }
@@ -93,11 +102,13 @@ final class SkriptFiles {
     }
 
     List<Path> list() throws IOException {
+        verifyRoot();
         List<Path> files = new ArrayList<>();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs) throws IOException {
-                if (!directory.equals(root) && (ignored(directory.getFileName().toString()) || !visibleDirect(directory))) {
+                if (!directory.equals(root) && (ignored(directory.getFileName().toString()) || !visibleDirect(directory)
+                        || !mayList(root.relativize(directory)))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 return FileVisitResult.CONTINUE;
@@ -105,7 +116,7 @@ final class SkriptFiles {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                if (attrs.isRegularFile() && isScript(file) && visibleDirect(file)) {
+                if (attrs.isRegularFile() && isScript(file) && visibleDirect(file) && allowed(root.relativize(file))) {
                     files.add(root.relativize(file));
                 }
                 return FileVisitResult.CONTINUE;
@@ -119,7 +130,15 @@ final class SkriptFiles {
                 throw error;
             }
         });
+        verifyRoot();
         return files;
+    }
+
+    void verifyRoot() throws IOException {
+        if (!configuredRoot.toRealPath().equals(root)) {
+            throw new UnsafePath();
+        }
+        directory.verifyRoot();
     }
 
     // Skript can store either canonical files or paths under its configured (symlinked) root.
@@ -151,11 +170,14 @@ final class SkriptFiles {
                 return null;
             }
         }
-        if (!isScript(relative) || (only != null && !key(relative).equals(only))) {
+        if (!isScript(relative) || !allowed(relative) || (only != null && !key(relative).equals(only))) {
             return null;
         }
         try {
-            checkedPath(relative);
+            Path location = checkedPath(relative);
+            if (sourceName == null && Files.isDirectory(location, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
             return relative;
         } catch (UnsafePath e) {
             return null;
@@ -168,7 +190,7 @@ final class SkriptFiles {
             current = current.resolve(component);
             try {
                 Files.readAttributes(current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (!isDirect(current)) {
+                if (!visibleDirect(current)) {
                     throw new UnsafePath();
                 }
             } catch (NoSuchFileException e) {
@@ -196,8 +218,38 @@ final class SkriptFiles {
         return matchingFile(relative) != null;
     }
 
-    void move(Path from, Path to) throws IOException {
-        Files.move(regularFile(from), checkedPath(to));
+    void move(Path from, Path to, Runnable committed) throws IOException {
+        require(from);
+        require(to);
+        verifyRoot();
+        regularFile(from);
+        checkedPath(to);
+        directory.move(from, to, committed);
+    }
+
+    <T> T read(Path relative, SecureScriptDirectory.Reader<T> reader) throws IOException {
+        require(relative);
+        verifyRoot();
+        regularFile(relative);
+        return directory.read(relative, reader);
+    }
+
+    boolean supportsSecureChanges() throws IOException {
+        return directory.supported();
+    }
+
+    boolean mayList(Path relative) {
+        return scope == null || scope.traverse(relative);
+    }
+
+    boolean allowed(Path relative) {
+        return scope == null || scope.contains(relative);
+    }
+
+    void require(Path relative) throws IOException {
+        if (!allowed(relative)) {
+            throw FileAccess.denied();
+        }
     }
 
     Path regularFile(Path relative) throws IOException {
@@ -212,17 +264,6 @@ final class SkriptFiles {
         // Skript 2.17.2 relativizes the canonical source against the configured root.
         // Windows Path.relativize does not support paths on different volumes.
         return configuredRoot.getRoot().equals(root.getRoot());
-    }
-
-    String loaderRelativeName(Path source) throws UnsafePath {
-        if (!source.startsWith(root)) {
-            throw new UnsafePath();
-        }
-        return configuredRoot.relativize(source).toString();
-    }
-
-    boolean loaderNeedsPathCorrection(Path source, String loaderName) throws IOException {
-        return !configuredRoot.resolve(loaderName).toFile().getCanonicalFile().toPath().equals(source);
     }
 
     private static boolean isDirect(Path file) throws IOException {
@@ -245,6 +286,8 @@ final class SkriptFiles {
 
     private static boolean ignored(String name) {
         return name.isBlank() || name.startsWith(".") || name.startsWith("#")
-                || name.startsWith("~") || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0;
+                || name.startsWith("~") || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0
+                || (FileSystems.getDefault().getSeparator().equals("\\")
+                    && (name.endsWith(".") || !name.equals(name.stripTrailing())));
     }
 }

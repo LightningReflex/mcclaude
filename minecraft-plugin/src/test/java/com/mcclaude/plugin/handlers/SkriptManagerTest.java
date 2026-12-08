@@ -5,8 +5,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.DosFileAttributeView;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -20,6 +22,7 @@ import static com.mcclaude.plugin.handlers.SkriptManager.Operation.DISABLE;
 import static com.mcclaude.plugin.handlers.SkriptManager.Operation.ENABLE;
 import static com.mcclaude.plugin.handlers.SkriptManager.Operation.RELOAD;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class SkriptManagerTest {
     @TempDir
@@ -108,7 +111,7 @@ class SkriptManagerTest {
         linkDirectory(linkedRoot, target);
         Path script = write("repo/scripts/quests/orphan.sk");
         var paths = new SkriptFiles(linkedRoot);
-        String recordedName = paths.loaderRelativeName(script.toRealPath());
+        String recordedName = linkedRoot.toAbsolutePath().relativize(script.toRealPath()).toString();
         Path incorrect = temp.resolve("wrong/quests/orphan.sk");
         assertEquals(Path.of("quests/orphan.sk"), paths.runtimePath(incorrect, recordedName, null));
         Files.delete(script);
@@ -120,7 +123,7 @@ class SkriptManagerTest {
     void reportsPartialLoadAsFailedEvenWhenSkriptRegistersIt() throws IOException {
         Path file = write("broken.sk");
         FakeRuntime runtime = new FakeRuntime(temp);
-        runtime.nextLoad = new SkriptRuntime.Load(1, true,
+        runtime.nextLoad = new SkriptRuntime.Load(1, true, null, false,
                 List.of(new SkriptRuntime.Diagnostic("error", "Can't understand this effect", 4)));
         SkriptManager manager = manager(runtime);
 
@@ -135,11 +138,13 @@ class SkriptManagerTest {
 
         runtime.loaded.put(file, new Object());
         assertEquals("unknown", observed(script(manager.list(), "broken.sk")));
-        runtime.nextLoad = new SkriptRuntime.Load(1, true,
+        runtime.nextLoad = new SkriptRuntime.Load(1, true, null, false,
                 List.of(new SkriptRuntime.Diagnostic("warning", "Unreachable code", 3)));
         JsonObject loaded = manager.mutate(RELOAD, "broken.sk").join();
         assertTrue(loaded.get("success").getAsBoolean());
-        assertEquals("succeeded", observed(script(manager.list(), "broken.sk")));
+        assertTrue(loaded.get("registration_verified").getAsBoolean());
+        assertEquals("unknown", field(loaded, "load_outcome"));
+        assertEquals("unknown", observed(script(manager.list(), "broken.sk")));
     }
 
     @Test
@@ -147,7 +152,7 @@ class SkriptManagerTest {
         write("refused.sk");
         write("untouched.sk");
         FakeRuntime runtime = new FakeRuntime(temp);
-        runtime.nextLoad = new SkriptRuntime.Load(0, true, List.of());
+        runtime.nextLoad = new SkriptRuntime.Load(0, true, null, false, List.of());
         SkriptManager manager = manager(runtime);
         assertEquals("load_failed", code(manager.mutate(RELOAD, "refused.sk").join()));
         assertEquals("failed", observed(script(manager.list(), "refused.sk")));
@@ -156,9 +161,10 @@ class SkriptManagerTest {
 
     @Test
     void failedEnableReportsTheFilenameChangeAndPartialRuntimeState() throws IOException {
+        assumeSecureProvider();
         Path disabled = write("-broken.sk");
         FakeRuntime runtime = new FakeRuntime(temp);
-        runtime.nextLoad = new SkriptRuntime.Load(1, true,
+        runtime.nextLoad = new SkriptRuntime.Load(1, true, null, false,
                 List.of(new SkriptRuntime.Diagnostic("error", "Can't understand this effect", 2)));
         JsonObject failed = manager(runtime).mutate(ENABLE, "broken.sk").join();
         assertEquals("load_failed", code(failed));
@@ -172,6 +178,7 @@ class SkriptManagerTest {
 
     @Test
     void togglesFilenameAndSupportsCleaningUpARuntimeOnlyScript() throws IOException {
+        assumeSecureProvider();
         Path disabled = write("quests/-daily.sk");
         Path active = disabled.resolveSibling("daily.sk");
         FakeRuntime runtime = new FakeRuntime(temp);
@@ -210,11 +217,14 @@ class SkriptManagerTest {
         runtime.loaded.put(file, new Object());
         runtime.failUnload = true;
         SkriptManager manager = manager(runtime);
-        JsonObject failed = manager.mutate(DISABLE, "active.sk").join();
-        assertEquals("unload_failed", code(failed));
-        assertFalse(failed.get("changed").getAsBoolean());
-        assertTrue(Files.exists(file));
-        assertFalse(Files.exists(temp.resolve("-active.sk")));
+        if (new SkriptFiles(temp).supportsSecureChanges()) {
+            JsonObject failed = manager.mutate(DISABLE, "active.sk").join();
+            assertEquals("unload_failed", code(failed));
+            assertFalse(failed.get("changed").getAsBoolean());
+            assertTrue(failed.get("file_rename_rolled_back").getAsBoolean());
+            assertTrue(Files.exists(file));
+            assertFalse(Files.exists(temp.resolve("-active.sk")));
+        }
 
         Path conflicting = write("-active.sk");
         assertEquals("path_conflict", code(manager.mutate(DISABLE, "active.sk").join()));
@@ -228,29 +238,151 @@ class SkriptManagerTest {
     }
 
     @Test
-    void serializesConcurrentMutationsUntilLoadCompletes() throws Exception {
+    void rejectsWaitingCallsWithoutReleasingTheActiveLoad() throws Exception {
         Path file = write("pending.sk");
         FakeRuntime runtime = new FakeRuntime(temp);
         var pending = new CompletableFuture<SkriptRuntime.Load>();
         runtime.pendingLoad = pending;
         SkriptManager manager = manager(runtime);
-        SkriptOperationQueue queue = new SkriptOperationQueue(Runnable::run);
-        var reload = queue.submit(() -> mutate(manager, RELOAD, "pending.sk"));
+        SkriptOperations queue = new SkriptOperations(Runnable::run);
+        var reload = queue.submit("reload", () -> mutate(manager, RELOAD, "pending.sk"), name -> fail());
         try (var caller = Executors.newSingleThreadExecutor()) {
-            var disable = caller.submit(() -> queue.submit(() -> mutate(manager, DISABLE, "pending.sk"))).get();
+            var read = caller.submit(() -> queue.submit("list", () -> CompletableFuture.completedFuture("started"),
+                    active -> "busy " + active)).get();
             assertFalse(reload.isDone());
-            assertFalse(disable.isDone());
+            assertEquals("busy reload", read.join());
+            assertEquals("reload", queue.active());
             assertEquals(List.of("load"), runtime.calls);
             assertTrue(Files.exists(file));
 
-            pending.complete(new SkriptRuntime.Load(1, true, List.of()));
+            pending.complete(new SkriptRuntime.Load(1, true, null, false, List.of()));
             assertTrue(reload.join().get("success").getAsBoolean());
-            assertTrue(disable.join().get("success").getAsBoolean());
-            assertEquals(List.of("load", "unload"), runtime.calls);
-            assertTrue(Files.exists(temp.resolve("-pending.sk")));
+            assertNull(queue.active());
         }
-        queue.submit(() -> CompletableFuture.failedFuture(new IllegalStateException("test failure")));
-        assertEquals("next", queue.submit(() -> CompletableFuture.completedFuture("next")).join());
+        queue.submit("failed", () -> CompletableFuture.failedFuture(new IllegalStateException("test failure")), name -> fail());
+        assertEquals("next", queue.submit("next", () -> CompletableFuture.completedFuture("next"), name -> fail()).join());
+    }
+
+    @Test
+    void requiresAnExactExternalRootAndAppliesTheMountPolicyToBothNames() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world"));
+        Path external = Files.createDirectory(temp.resolve("repository")).toRealPath();
+        Path root = Files.createDirectories(world.resolve("plugins/Skript")).resolve("scripts");
+        linkDirectory(root, external);
+        try {
+            write("repository/public.sk");
+            write("repository/blocked.sk");
+            write("repository/excluded/other.sk");
+            String mount = "plugins/Skript/scripts";
+            FileAccess denied = new FileAccess(world, List.of(""), List.of(), null);
+            assertThrows(AccessDeniedException.class, () -> denied.mountPath(mount + "/public.sk"));
+            assertThrows(AccessDeniedException.class, () -> new SkriptFiles(root, denied));
+            FileAccess access = new FileAccess(world, List.of(mount + "/public.sk", mount + "/blocked.sk"),
+                    List.of("blocked.sk"), external.toString());
+            var scripts = new SkriptFiles(root, access);
+            assertEquals(external.resolve("public.sk"), access.mountPath(mount + "/public.sk"));
+            assertEquals(List.of(Path.of("public.sk")), scripts.list());
+            assertThrows(AccessDeniedException.class, () -> access.mountPath(mount + "/blocked.sk"));
+            assertThrows(AccessDeniedException.class, () -> scripts.require(Path.of("blocked.sk")));
+            assertThrows(AccessDeniedException.class, () -> scripts.move(Path.of("public.sk"), Path.of("-public.sk"), () -> fail()));
+            FileAccess wrongTarget = new FileAccess(world, List.of(""), List.of(), external.getParent().toString());
+            assertThrows(AccessDeniedException.class, () -> new SkriptFiles(root, wrongTarget));
+        } finally {
+            Files.delete(root);
+        }
+    }
+
+    @Test
+    void preservesTheMountedPathForAnAllowedInternalAlias() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path target = Files.createDirectory(world.resolve("real"));
+        Path alias = world.resolve("alias");
+        linkDirectory(alias, target);
+        try {
+            FileAccess access = new FileAccess(world, List.of(""), List.of(), null);
+            assertEquals(alias, access.mountPath("alias"));
+            FileAccess limited = new FileAccess(world, List.of("alias"), List.of(), null);
+            assertThrows(AccessDeniedException.class, () -> limited.mountPath("alias"));
+        } finally {
+            Files.delete(alias);
+        }
+    }
+
+    @Test
+    void reportsCommittedRenameEvenWhenLoadingOrReadingFinalStateThrows() throws IOException {
+        assumeSecureProvider();
+        write("-ready.sk");
+        FakeRuntime runtime = new FakeRuntime(temp);
+        runtime.failLoadSetup = true;
+        JsonObject enable = manager(runtime).mutate(ENABLE, "ready.sk").join();
+        assertEquals("io_error", code(enable));
+        assertTrue(enable.get("changed").getAsBoolean());
+        assertTrue(enable.get("file_renamed").getAsBoolean());
+        assertTrue(enable.get("state_known").getAsBoolean());
+        assertEquals("enabled", field(enable.getAsJsonObject("script").getAsJsonObject("filesystem"), "state"));
+
+        Path path = write("live.sk");
+        runtime.loaded.put(path, new Object());
+        runtime.failSnapshotAfterUnload = true;
+        JsonObject disable = manager(runtime).mutate(DISABLE, "live.sk").join();
+        assertEquals("runtime_error", code(disable));
+        assertTrue(disable.get("changed").getAsBoolean());
+        assertTrue(disable.get("file_renamed").getAsBoolean());
+        assertFalse(disable.get("state_known").getAsBoolean());
+        assertTrue(disable.get("script").isJsonNull());
+        assertTrue(Files.exists(path.resolveSibling("-live.sk")));
+    }
+
+    @Test
+    void flagsDistinctRegistryIdentitiesAtTheSamePathAndRejectsAnUnverifiedLoad() throws IOException {
+        Path path = write("same.sk");
+        FakeRuntime runtime = new FakeRuntime(temp);
+        runtime.loaded.put(path, new Object());
+        runtime.extra = new SkriptRuntime.RegisteredScript(path, "same.sk", new Object());
+        var manager = manager(runtime);
+        assertEquals("conflict", field(script(manager.list(), "same.sk"), "drift"));
+        assertEquals("runtime_path_conflict", code(manager.mutate(RELOAD, "same.sk").join()));
+
+        runtime.extra = null;
+        runtime.reportWrongIdentity = true;
+        JsonObject result = manager.mutate(RELOAD, "same.sk").join();
+        assertEquals("load_unverified", code(result));
+        assertFalse(result.get("registration_verified").getAsBoolean());
+        assertEquals("unknown", observed(result.getAsJsonObject("script")));
+    }
+
+    @Test
+    void discoveryAndMutationUseTheSamePlatformComponentPolicy() throws IOException {
+        FakeRuntime runtime = new FakeRuntime(temp);
+        SkriptManager manager = manager(runtime);
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            Path file = write("hidden/daily.sk");
+            Files.getFileAttributeView(file.getParent(), DosFileAttributeView.class).setHidden(true);
+            assertTrue(manager.list().getAsJsonArray("scripts").isEmpty());
+            assertThrows(SkriptFiles.UnsafePath.class, () -> manager.mutate(RELOAD, "hidden/daily.sk"));
+        } else {
+            write("archive./daily.sk");
+            assertEquals("archive./daily.sk", field(script(manager.list(), "archive./daily.sk"), "path"));
+            assertTrue(manager.mutate(RELOAD, "archive./daily.sk").join().get("success").getAsBoolean());
+        }
+    }
+
+    @Test
+    void rejectsRootReplacementAndNeverFollowsALinkDuringSecureReadOrMove() throws Exception {
+        assumeSecureProvider();
+        Path original = Files.createDirectory(temp.resolve("scripts"));
+        Path outside = Files.createDirectory(temp.resolve("outside"));
+        Path secret = write("outside/secret.sk");
+        var secured = new SecureScriptDirectory(original.toRealPath());
+        Files.move(original, temp.resolve("original"));
+        linkDirectory(original, outside);
+        assertThrows(IOException.class, () -> secured.read(Path.of("secret.sk"), source -> fail()));
+        assertThrows(IOException.class, () -> secured.move(Path.of("secret.sk"), Path.of("-secret.sk"), () -> fail()));
+        assertTrue(Files.exists(secret));
+    }
+
+    private void assumeSecureProvider() throws IOException {
+        assumeTrue(new SkriptFiles(temp).supportsSecureChanges());
     }
 
     @Test
@@ -266,6 +398,12 @@ class SkriptManagerTest {
         JsonObject support = SkriptSupport.detect("2.17.2", true).capabilities().getAsJsonObject("skript");
         assertTrue(support.get("available").getAsBoolean());
         assertEquals(4, support.getAsJsonArray("tools").size());
+        JsonObject limited = SkriptSupport.detect("2.17.2", true)
+                .capabilities(Map.of("reload_skript", "skript_root_unsupported"), "list_skripts").getAsJsonObject("skript");
+        assertEquals(3, limited.getAsJsonArray("tools").size());
+        assertEquals("list_skripts", field(limited, "active_operation"));
+        assertEquals("skript_root_unsupported", field(
+                limited.getAsJsonObject("per_tool").getAsJsonObject("reload_skript"), "unavailable_reason"));
     }
 
     private Path write(String relative) throws IOException {
@@ -329,10 +467,15 @@ class SkriptManagerTest {
         final Map<Path, Object> loaded = new HashMap<>();
         final Set<Path> disabled = new HashSet<>();
         final List<String> calls = new ArrayList<>();
-        Load nextLoad = new Load(1, true, List.of());
+        Load nextLoad = new Load(1, true, null, false, List.of());
         CompletableFuture<Load> pendingLoad;
         Path lastLoad;
         boolean failUnload;
+        boolean failLoadSetup;
+        boolean failSnapshotAfterUnload;
+        boolean unloading;
+        boolean reportWrongIdentity;
+        RegisteredScript extra;
 
         FakeRuntime(Path root) {
             this.root = root;
@@ -343,13 +486,23 @@ class SkriptManagerTest {
         }
 
         @Override public Snapshot snapshot() {
-            List<RegisteredScript> scripts = loaded.entrySet().stream()
+            if (unloading && failSnapshotAfterUnload) {
+                throw new IllegalStateException("fixture");
+            }
+            List<RegisteredScript> scripts = new ArrayList<>(loaded.entrySet().stream()
                     .map(entry -> new RegisteredScript(entry.getKey(), null, entry.getValue()))
-                    .toList();
+                    .toList());
+            if (extra != null) {
+                scripts.add(extra);
+            }
             return new Snapshot(scripts, Set.copyOf(disabled));
         }
 
-        @Override public CompletableFuture<Load> load(Path file, Object previous) {
+        @Override public CompletableFuture<Load> load(SkriptFiles files, Path path, Object previous) throws IOException {
+            Path file = files.regularFile(path);
+            if (failLoadSetup) {
+                throw new IOException("fixture");
+            }
             calls.add("load");
             lastLoad = file;
             CompletableFuture<Load> loading = pendingLoad == null ? CompletableFuture.completedFuture(nextLoad) : pendingLoad;
@@ -357,16 +510,20 @@ class SkriptManagerTest {
                 if (previous != null) {
                     loaded.remove(file);
                 }
+                Object identity = null;
                 if (result.reportedFiles() == 1) {
-                    loaded.put(file, new Object());
+                    identity = new Object();
+                    loaded.put(file, identity);
                     disabled.remove(SkriptFiles.disabledName(file));
                 }
-                return result;
+                return new Load(result.reportedFiles(), result.completed(),
+                        reportWrongIdentity ? new Object() : identity, previous != null, result.diagnostics());
             });
         }
 
         @Override public Unload unload(Object previous) {
             calls.add("unload");
+            unloading = true;
             if (!failUnload) {
                 Path file = loaded.entrySet().stream().filter(entry -> entry.getValue() == previous).findFirst().orElseThrow().getKey();
                 loaded.remove(file);
