@@ -26,6 +26,13 @@ def write(path, content=""):
     path.write_text(content, encoding="utf-8")
 
 
+def directory_link(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -119,6 +126,40 @@ console.log(JSON.stringify(data));
     ))
 
 
+def check_internal_mount(mcp, scripts, server, mount):
+    prefix = ALIAS.as_posix()
+    outside = server / "link-target"
+    write(outside / "linked.sk", SCRIPT)
+    source = scripts / "directory"
+    source.mkdir()
+    directory_link(source / "link", outside)
+    listed = mount("file_list", path=f"{prefix}/directory")
+    assert {entry["name"] for entry in listed["result"]["entries"]} == {"link"}, listed
+    result = mount("file_rename", **{"from": f"{prefix}/directory", "to": f"{prefix}/new/moved"})
+    assert result.get("result", {}).get("success"), result
+    read = mount("file_read", path=f"{prefix}/new/moved/link/linked.sk")
+    assert read["result"]["size"] == (outside / "linked.sk").stat().st_size, read
+    assert "new/moved/link/linked.sk" not in {row["path"] for row in mcp.tool("list_skripts")["scripts"]}
+
+    cycle = scripts / "cycle"
+    parent = scripts / "parent"
+    cycle.mkdir()
+    parent.mkdir()
+    directory_link(cycle / "through", outside)
+    directory_link(outside / "back", parent)
+    result = mount("file_rename", **{"from": f"{prefix}/cycle", "to": f"{prefix}/parent/moved"})
+    assert result.get("error"), result
+    assert cycle.is_dir() and not (parent / "moved").exists()
+
+    if os.name != "nt":
+        tree = server / "old/staging/tree"
+        write(tree / "target.txt", "linked mount fixture")
+        (tree / "relative.txt").symlink_to("../../staging/tree/target.txt")
+        result = mount("file_rename", **{"from": "old/staging/tree", "to": "new/staging/tree"})
+        assert result.get("result", {}).get("success"), result
+        assert (server / "new/staging/tree/relative.txt").read_text() == "linked mount fixture"
+
+
 def check(mcp, fixture, scripts, args, work, env):
     def online():
         result = mcp.call("tools/call", {"name": "list_servers", "arguments": {}})
@@ -160,7 +201,15 @@ def check(mcp, fixture, scripts, args, work, env):
         return
     ready = wait_for(lambda: (caps if (caps := capabilities())["unavailable_reason"] != startup_error else None),
                      "Skript startup completion", timeout=10)
-    mount_list = mounted_request(args, work, env, mcp.server, {"type": "file_list", "data": {"path": ALIAS.as_posix()}})
+    def mount(operation, **data):
+        return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
+
+    if args.case == "internal":
+        assert ready["unavailable_reason"] is None, ready
+        check_internal_mount(mcp, scripts, work / "server", mount)
+        return
+
+    mount_list = mount("file_list", path=ALIAS.as_posix())
     if args.case != "authorized":
         assert ready["unavailable_reason"] == "skript_access_denied", ready
         mcp.tool("list_skripts", error="skript_access_denied")
@@ -179,9 +228,6 @@ def check(mcp, fixture, scripts, args, work, env):
     assert written["result"]["success"] and (scripts / "mount-fixture.txt").is_file(), written
     write(scripts / "directory" / "good.txt", "a disposable fixture")
     write(scripts / "directory" / "blocked.sk", "# this fixture must survive")
-    def mount(operation, **data):
-        return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
-
     config = work / "server" / "plugins/McClaude/config.yml"
     original_config = config.read_bytes()
     ordinary = "plugins/McClaude/notes.txt"
@@ -336,20 +382,21 @@ def main():
     parser.add_argument("--java", default="java")
     parser.add_argument("--node", default="node")
     parser.add_argument("--mcp-entry", type=Path, default=ROOT / "mcp-server/dist/index.js")
-    parser.add_argument("--case", choices=("authorized", "unapproved", "mismatched", "excluded"), default="authorized")
+    parser.add_argument("--case", choices=("authorized", "internal", "unapproved", "mismatched", "excluded"),
+                        default="authorized")
     parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
     parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
     args = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix="mcclaude-skript-smoke-", dir=args.log_parent)).resolve()
-    server, scripts = work / "server", work / "external"
-    scripts.mkdir()
+    server = work / "server"
     alias = server / ALIAS
-    alias.parent.mkdir(parents=True)
-    if os.name == "nt":
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(scripts)], check=True)
-    else:
-        alias.symlink_to(scripts, target_is_directory=True)
+    scripts = alias if args.case == "internal" else work / "external"
+    scripts.mkdir(parents=True)
+    if scripts != alias:
+        alias.parent.mkdir(parents=True)
+        directory_link(alias, scripts)
+    if scripts != alias and os.name != "nt":
         write(work / "outside" / "escape.sk", "# detached fixture")
         (scripts / "escape").symlink_to(work / "outside", target_is_directory=True)
     for name in ("orphan", "protected", "blocked", "-off"):
@@ -368,7 +415,7 @@ def main():
           .replace("check for new version: true", "check for new version: false")
           .replace("script loader thread size: 0", "script loader thread size: 1"))
     allowed = "world" if args.case == "excluded" else ""
-    external_root = "" if args.case == "unapproved" else str(work if args.case == "mismatched" else scripts)
+    external_root = "" if args.case in ("internal", "unapproved") else str(work if args.case == "mismatched" else scripts)
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
           f"skript:\n  external-root: {json.dumps(external_root)}\n"

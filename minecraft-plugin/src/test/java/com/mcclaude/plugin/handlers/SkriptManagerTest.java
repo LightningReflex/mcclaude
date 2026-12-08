@@ -6,7 +6,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemLoopException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.DosFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -537,6 +539,104 @@ class SkriptManagerTest {
             }
         } finally {
             Files.delete(alias);
+        }
+    }
+
+    @Test
+    void physicalScriptsDirectoryKeepsOrdinaryMountLinksAndSkipsThemInSkript() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path scripts = Files.createDirectories(world.resolve("plugins/Skript/scripts"));
+        Path source = Files.createDirectory(scripts.resolve("source"));
+        Path target = write("world/shared/daily.sk");
+        linkDirectory(source.resolve("link"), target.getParent());
+        var access = fileAccess(world, List.of(""), List.of(), null);
+        assertEquals(List.of(source.resolve("link")), access.visibleChildren("plugins/Skript/scripts/source"));
+        assertEquals(target, access.mountPath("plugins/Skript/scripts/source/link/daily.sk").toRealPath());
+        assertTrue(new SkriptFiles(scripts, access).list().isEmpty());
+        var restricted = fileAccess(world, List.of("plugins/Skript/scripts"), List.of(), null);
+        assertTrue(restricted.visibleChildren("plugins/Skript/scripts/source").isEmpty());
+        assertThrows(AccessDeniedException.class, () -> restricted.mountPath("plugins/Skript/scripts/source/link/daily.sk"));
+
+        FileAccess.Rename rename = access.preflightRename("plugins/Skript/scripts/source", "plugins/Skript/scripts/moved");
+        Files.move(rename.source(), rename.destination());
+        assertEquals(target, access.mountPath("plugins/Skript/scripts/moved/link/daily.sk").toRealPath());
+        assertTrue(new SkriptFiles(scripts, access).list().isEmpty());
+    }
+
+    @Test
+    void directoryMoveRejectsCyclesThroughAnAncestorAndThroughOtherLinks() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path source = Files.createDirectory(world.resolve("source"));
+        Path parent = Files.createDirectory(world.resolve("parent"));
+        Path outside = Files.createDirectory(world.resolve("outside"));
+        Path link = source.resolve("link");
+        Path back = outside.resolve("back");
+        var access = fileAccess(world, List.of(""), List.of(), null);
+
+        try {
+            linkDirectory(link, parent);
+            assertThrows(FileSystemLoopException.class, () -> access.preflightRename("source", "parent/moved"));
+            Files.delete(link);
+
+            linkDirectory(back, parent);
+            linkDirectory(link, outside);
+            assertThrows(FileSystemLoopException.class, () -> access.preflightRename("source", "parent/moved"));
+            assertTrue(Files.isDirectory(source));
+            assertFalse(Files.exists(parent.resolve("moved")));
+            assertDoesNotThrow(() -> access.preflightRename("source", "moved"));
+        } finally {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(back);
+        }
+    }
+
+    @Test
+    void prospectiveDirectoryMoveModelsOnlyParentsThatWillBeCreated() throws Exception {
+        Path target = write("world/old/staging/tree/target.txt").toRealPath();
+        Path destination = temp.resolve("world").toRealPath().resolve("new/staging/tree");
+        var move = new FileAccess.DirectoryMove(target.getParent(), destination);
+
+        assertEquals(destination.resolve("target.txt"),
+                move.resolveLink(destination, Path.of("../../staging/tree/target.txt")));
+        assertThrows(NoSuchFileException.class,
+                () -> move.resolveLink(destination, Path.of("../../missing/tree/target.txt")));
+        assertFalse(Files.exists(destination.getParent()));
+    }
+
+    @Test
+    void relativeLinkCanCrossParentsCreatedForTheRename() throws Exception {
+        assumeTrue(temp.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path target = write("world/old/staging/tree/target.txt");
+        Path world = temp.resolve("world").toRealPath();
+        Path link = Path.of("../../staging/tree/target.txt");
+        Files.createSymbolicLink(target.resolveSibling("link.txt"), link);
+        var access = fileAccess(world, List.of(""), List.of(), null);
+
+        FileAccess.Rename rename = access.preflightRename("old/staging/tree", "new/staging/tree");
+        assertFalse(Files.exists(world.resolve("new")));
+        Files.createDirectories(rename.destination().getParent());
+        Files.move(rename.source(), rename.destination());
+        assertEquals(rename.destination().resolve("target.txt"), rename.destination().resolve("link.txt").toRealPath());
+    }
+
+    @Test
+    void directoryMoveRejectsCycleThroughAnOutsideLinkThatBecomesValid() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path source = Files.createDirectory(world.resolve("source"));
+        Path outside = Files.createDirectory(world.resolve("outside"));
+        Path link = source.resolve("link");
+        Path back = outside.resolve("back");
+        var access = fileAccess(world, List.of(""), List.of(), null);
+
+        try {
+            linkDirectory(link, outside);
+            linkDirectory(back, world.resolve("new/parent/moved"));
+            // POSIX resolves the future link. Windows cannot read the target of an unresolved junction.
+            assertThrows(IOException.class, () -> access.preflightRename("source", "new/parent/moved"));
+            assertFalse(Files.exists(world.resolve("new")));
+        } finally {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(back);
         }
     }
 

@@ -179,6 +179,7 @@ in both TypeScript projects. From the repository root, run
 `python tests/smoke_skript_runtime.py --paper /path/to/paper.jar --skript /path/to/Skript-2.17.2.jar --accept-eula`.
 The runner starts an isolated server and relay and prints the directory containing their logs.
 Use `--case unapproved`, `--case mismatched`, or `--case excluded` to check denial for an empty setting, a different canonical root, or the mount's path policy.
+Use `--case internal` to check mounted directory moves and link handling with a physical in-server Skript folder.
 Use `--startup-case failed` or `--startup-case late` to check failure and late plugin attachment.
 
 ## A note on AI assistance
