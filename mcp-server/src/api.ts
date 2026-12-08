@@ -153,6 +153,14 @@ export async function skriptEval(server: string, code?: string, codes?: string[]
   return rpc(server, { type: "skript_eval", data });
 }
 
+export async function skriptRuntime(
+  server: string,
+  type: "get_server_capabilities" | "list_skripts" | "reload_skript" | "enable_skript" | "disable_skript",
+  path?: string,
+): Promise<ApiResponse> {
+  return rpc(server, { type, data: path === undefined ? {} : { path } });
+}
+
 // ── GUI Designer ───────────────────────────────────────────────────
 
 export async function guiOpen(server: string, player: string, invType: string | undefined, rows: number | undefined, title: string, slots?: Record<string, unknown>[]): Promise<ApiResponse> {

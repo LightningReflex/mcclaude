@@ -15,15 +15,26 @@ java {
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
+    exclusiveContent {
+        forRepository { maven("https://repo.skriptlang.org/releases") }
+        filter { includeModule("com.github.SkriptLang", "Skript") }
+    }
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT")
     compileOnly("org.apache.logging.log4j:log4j-core:2.24.3")
+    compileOnly("com.github.SkriptLang:Skript:2.17.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("com.google.code.gson:gson:2.11.0")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 tasks {
+    test {
+        useJUnitPlatform()
+    }
     shadowJar {
         archiveFileName.set("McClaude.jar")
         relocate("okhttp3", "com.mcclaude.libs.okhttp3")

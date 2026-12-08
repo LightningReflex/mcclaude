@@ -18,6 +18,7 @@ import {
   guiClose,
   searchSkriptSyntax,
   skriptEval,
+  skriptRuntime,
 } from "./api.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -60,6 +61,33 @@ async function handleApi(
     const message =
       err instanceof Error ? err.message : "Unknown error occurred";
     return errorResult(message);
+  }
+}
+
+async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>) {
+  try {
+    const res = await fn();
+    if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      return {
+        ...textResult(res.data),
+        structuredContent: res.data as Record<string, unknown>,
+        isError: res.data.success === false,
+      };
+    }
+    if (typeof res.data === "object" && res.data !== null && "error" in res.data
+        && typeof res.data.error === "string" && res.data.error.startsWith("Unknown message type: ")) {
+      const data = {
+        success: false,
+        error: {
+          code: "skript_capability_unavailable",
+          message: "The server's McClaude plugin does not implement Skript runtime tools.",
+        },
+      };
+      return { ...textResult(data), structuredContent: data, isError: true as const };
+    }
+    return handleApi(async () => res);
+  } catch (err) {
+    return errorResult(err instanceof Error ? err.message : "The Skript runtime request failed");
   }
 }
 
@@ -226,6 +254,48 @@ server.tool(
 );
 
 // ── Skript tools ───────────────────────────────────────────────────
+
+const serverInput = z.string().describe("Server ID (get this from list_servers)");
+
+server.tool(
+  "get_server_capabilities",
+  "Check whether the server supports McClaude's Skript runtime tools, and see the detected and supported Skript versions.",
+  { server: serverInput },
+  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities")),
+);
+
+server.tool(
+  "list_skripts",
+  "Compare the Skript scripts-folder tree with the live Skript registry. Includes disabled files, load outcomes McClaude observed, and drift such as loaded scripts whose files are missing. Use the mounted drive to read or edit source. Requires Skript 2.17.2.",
+  { server: serverInput },
+  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "list_skripts")),
+);
+
+const scriptInput = {
+  server: serverInput,
+  path: z.string().min(1).describe("Script path relative to Skript's scripts folder, with its .sk extension (e.g. quests/daily.sk). Use the path from list_skripts."),
+};
+
+server.tool(
+  "reload_skript",
+  "Unload and reload an enabled .sk file, or load it if it is only on disk. Returns Skript diagnostics and the resulting live state. Requires Skript 2.17.2.",
+  scriptInput,
+  async ({ server, path }) => handleSkriptRuntime(() => skriptRuntime(server, "reload_skript", path)),
+);
+
+server.tool(
+  "enable_skript",
+  "Enable one script by removing its disabled filename prefix and loading it. Returns Skript diagnostics and the resulting live state. Requires Skript 2.17.2.",
+  scriptInput,
+  async ({ server, path }) => handleSkriptRuntime(() => skriptRuntime(server, "enable_skript", path)),
+);
+
+server.tool(
+  "disable_skript",
+  "Disable one script by adding its disabled filename prefix and unloading it. If the file is missing but the script is still loaded, unload the orphaned script. Requires Skript 2.17.2.",
+  scriptInput,
+  async ({ server, path }) => handleSkriptRuntime(() => skriptRuntime(server, "disable_skript", path)),
+);
 
 server.tool(
   "skript_eval",

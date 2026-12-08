@@ -20,10 +20,25 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 | `gui_read` | Read current design GUI state. Records a snapshot for conflict detection |
 | `gui_set` | Set specific slots (incremental). Detects if player modified since last read — forces re-read before overwriting |
 | `gui_close` | End design session, return final layout for conversion to code |
+| `get_server_capabilities` | Check the selected server's Skript version and runtime-tool availability |
+| `list_skripts` | Compare files in Skript's scripts tree with Skript's live registry |
+| `reload_skript` | Load or reload one enabled script and return its diagnostics |
+| `enable_skript` | Remove a script's disabled filename prefix and load it |
+| `disable_skript` | Add a script's disabled filename prefix and unload it, or unload a missing script |
 | `skript_eval` | Run Skript effect(s) — single (`code`) or batch (`codes` array, local variables persist across the batch). Validates no unquoted newlines before sending. Captures `send`/`broadcast` output directly (Skript only) |
 | `search_skript_syntax` | Query SkriptHub for Skript syntax (no server needed) |
 
 In addition to these tools, the user client mounts the server's filesystem as a Windows drive, so your agent reads and edits plugin files (`.sk`, `.yml`, etc.) using local file or shell tools. The drive root and each server's mounted root expose virtual, read-only `CLAUDE.md` and `AGENTS.md` files with equivalent guidance. Server instructions describe installed plugins (Skript, skript-reflect, skript-gui, Citizens, PlaceholderAPI, TAB, FancyHolograms, LuckPerms, Vault, etc.) and how to work with them. These generated files take precedence over same-named remote files at those roots; the remote files are not modified.
+
+### Skript runtime tools
+
+The four script-management tools require Skript **2.17.2**. All five tools take a `server` ID from `list_servers`. The three mutation tools also take a `path` relative to the Skript scripts folder, including its `.sk` extension. Use the logical `path` from `list_skripts`, for example `quests/daily.sk` even when its physical filename is `quests/-daily.sk`.
+
+- `get_server_capabilities` returns the detected and supported Skript versions, the available runtime tools, and a reason if they are unavailable.
+- `list_skripts` reports filesystem state and physical relative paths, whether the script is live, whether Skript's disabled index contains it, and how the two views differ. Skript may omit disabled files from its index or retain entries for removed files. An active script whose file was deleted appears as `runtime_only` with `filesystem.state: "missing"` and `runtime.loaded: true`. Source lives on the mounted drive.
+- Load outcomes describe attempts that McClaude observed in this plugin session. A loaded script can have an `unknown` outcome, or a `failed` outcome if Skript registered it after reporting errors. Mutations return the resulting script state and, when available, Skript diagnostics with severity, message, and line number.
+- A linked scripts root is supported. On Windows, Skript 2.17.2 requires the configured and real roots to be on the same volume for loads. Descendant links are excluded, and paths through them are rejected. Move a script out of a disabled directory on the mount before enabling that script individually. If both enabled and disabled filenames exist, resolve the conflict on the mount before retrying.
+- Mutations run in order. A failed parse after enabling can leave an enabled filename and a partly loaded script. If the relay times out while Skript is still loading, check `list_skripts` to see the result before retrying.
 
 ## Prerequisites
 

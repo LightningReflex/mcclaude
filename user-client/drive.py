@@ -124,6 +124,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md") -> st
         "- `mcclaude send_command` — execute server commands as console",
         "- `mcclaude send_command_as` — execute a command as a specific online player",
         "- `mcclaude get_server_info` — get live TPS, player count, version",
+        "- `mcclaude get_server_capabilities` — check Skript runtime tool support",
         "- `mcclaude get_player_info` — player details (health, location, inventory, etc.)",
         "- `mcclaude get_open_inventory` — read a player's currently open GUI",
         "- `mcclaude gui_open/gui_read/gui_set/gui_close` — collaborative GUI designer with conflict detection",
@@ -162,6 +163,7 @@ def _tools_list(server_id: str, plugin_names: set) -> str:
         f'- `mcclaude send_command` — execute server commands like tps, say, give as console (server={server_id})',
         f'- `mcclaude send_command_as` — execute a command AS a specific online player (server={server_id}, player=name, command=...). Use when sender identity matters (permissions, `sender instanceof Player`, etc.). Only console output is captured — messages sent directly to the player\'s chat are not visible. Subject to the Player safety rules above.',
         f'- `mcclaude get_server_info` — get live TPS, player count, version (server={server_id})',
+        f'- `mcclaude get_server_capabilities` — check Skript runtime tool support (server={server_id})',
         f'- `mcclaude list_plugins` — list all installed plugins (server={server_id})',
         f'- `mcclaude get_player_info` — get player details: health, location, gamemode, armor, effects (server={server_id}, player=name, inventory=true/false, styled=true/false). Pass `styled=true` to also get `name_styled`/`lore_styled` with `&`-codes.',
         f'- `mcclaude get_open_inventory` — read the GUI/inventory a player currently has open (slots, items, title). Use to verify custom GUIs you built without screenshots (server={server_id}, player=name, styled=true/false). Pass `styled=true` to get `name_styled`/`lore_styled`/`title_styled` with `&`-codes — useful when a GUI uses color meaningfully (red=locked, green=available).',
@@ -171,6 +173,8 @@ def _tools_list(server_id: str, plugin_names: set) -> str:
         f'- `mcclaude gui_close` — end the design session, return final layout for conversion to code (Skript, Java, YAML, etc.).',
     ]
     if "Skript" in plugin_names:
+        tools.append(f'- `mcclaude list_skripts` — compare script files with live Skript state (server={server_id}, requires Skript 2.17.2)')
+        tools.append('- `mcclaude reload_skript`, `enable_skript`, `disable_skript` — manage one script using its scripts-folder-relative `path` from `list_skripts` (requires Skript 2.17.2)')
         tools.append(f'- `mcclaude skript_eval` — execute Skript effect(s) in real-time. Single: code="...", batch: codes=["...", "..."]. Local vars persist within a batch (server={server_id})')
         tools.append('- `mcclaude search_skript_syntax` — search SkriptHub for Skript syntax (no server needed)')
     return "\n".join(tools)
@@ -201,7 +205,7 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
     rec_lines = []
 
     if "Skript" in plugin_names:
-        note_lines.append("- **Skript** is installed — scripts in `plugins/Skript/scripts/` (`.sk` files). After editing, reload only the changed script with `mcclaude send_command` using `sk reload <script>`. Avoid `sk reload all` — it reloads every script unnecessarily and can cause lag and instability. Always check console output after reloading to catch errors.")
+        note_lines.append("- **Skript** is installed. Edit `.sk` files in `plugins/Skript/scripts/` on the mount. Check `mcclaude get_server_capabilities` for script-management support. When available, use `mcclaude reload_skript` for the changed script and review its returned diagnostics.")
         note_lines.append("  - `mcclaude skript_eval` — execute Skript effect(s) in real-time. Pass `code` for a single effect or `codes` (string array) for a batch. Each string must be one effect — no newlines outside quotes (validated before sending). Output from `send`/`broadcast` *issued inside the eval* is captured directly. In batch mode, local variables (`{_var}`) and imports persist across the batch. In single mode, local vars don't persist between separate calls — use global variables (`{var}`) instead.")
         note_lines.append("  - **Don't use `make player(x) execute command \"...\"` for testing commands.** That runs the command in the player's context, so any chat output goes to the player's client, not the eval — `output` comes back empty. Use `mcclaude send_command_as` instead, which captures console output and is subject to the Player safety rules.")
         note_lines.append("  - `mcclaude search_skript_syntax` — search the SkriptHub syntax database for effects, expressions, conditions, and events. Use this to find correct syntax.")
@@ -308,8 +312,8 @@ If your task requires active interaction with a player (e.g. testing a give comm
 ## Workflow
 
 - Edit files directly on this drive, then reload the relevant plugin
-- After any reload, check console output with `mcclaude read_console` for errors
-- Use `mcclaude send_command` with `sk reload <script>` for Skript (not `sk reload all`), `tab reload` for TAB, etc.
+- Review the diagnostics returned by `mcclaude reload_skript` for Skript.
+- For plugins such as TAB, use `mcclaude send_command` with the plugin's reload command and check `mcclaude read_console` for errors.
 {plugin_section}{notes}{recommendations}"""
 
 

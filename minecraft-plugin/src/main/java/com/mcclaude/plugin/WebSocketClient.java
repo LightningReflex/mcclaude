@@ -10,6 +10,7 @@ import com.mcclaude.plugin.handlers.FileHandler;
 import com.mcclaude.plugin.handlers.GuiDesigner;
 import com.mcclaude.plugin.handlers.ServerInfoHandler;
 import com.mcclaude.plugin.handlers.SkriptBridge;
+import com.mcclaude.plugin.handlers.SkriptTools;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -41,6 +42,7 @@ public class WebSocketClient extends WebSocketListener {
     private final FileHandler fileHandler;
     private final ServerInfoHandler serverInfoHandler;
     private final SkriptBridge skriptBridge;
+    private final SkriptTools skriptTools;
     private final GuiDesigner guiDesigner;
 
     private OkHttpClient httpClient;
@@ -54,8 +56,9 @@ public class WebSocketClient extends WebSocketListener {
     private final Set<String> activeRpcIds = ConcurrentHashMap.newKeySet();
     /** Tracks the request ID for an in-flight RPC so sendResult/sendError encrypt the response */
 
-    public WebSocketClient(McClaudePlugin plugin) {
+    public WebSocketClient(McClaudePlugin plugin, SkriptTools skriptTools) {
         this.plugin = plugin;
+        this.skriptTools = skriptTools;
         this.gson = new Gson();
         this.crypto = new CryptoUtil(plugin.getServerToken());
         this.consoleHandler = new ConsoleHandler(plugin, this);
@@ -321,6 +324,9 @@ public class WebSocketClient extends WebSocketListener {
             case "skript_eval":
                 skriptBridge.handleSkriptEval(id, data, this);
                 break;
+            case "get_server_capabilities", "list_skripts", "reload_skript", "enable_skript", "disable_skript":
+                skriptTools.handle(id, type, data, this);
+                break;
             case "gui_open":
                 guiDesigner.handleGuiOpen(id, data, this);
                 break;
@@ -340,63 +346,45 @@ public class WebSocketClient extends WebSocketListener {
     }
 
     public void sendResult(String id, JsonObject result) {
+        JsonObject response = new JsonObject();
+        response.add("result", result);
+        response.add("error", null);
         if (activeRpcIds.remove(id)) {
-            // RPC mode: encrypt entire response and send as stream
-            JsonObject response = new JsonObject();
-            response.add("result", result);
-            response.add("error", null);
-            byte[] encrypted = crypto.encryptRaw(response.toString().getBytes(StandardCharsets.UTF_8));
-
-            JsonObject streamStart = new JsonObject();
-            streamStart.addProperty("id", id);
-            streamStart.addProperty("stream", "start");
-            sendMessage(streamStart);
-
-            sendBinaryFrame(encrypted);
-
-            JsonObject streamEnd = new JsonObject();
-            streamEnd.addProperty("id", id);
-            streamEnd.addProperty("stream", "end");
-            sendMessage(streamEnd);
+            sendRpcResponse(id, response);
             return;
         }
 
         // Normal mode (backward compat)
-        JsonObject response = new JsonObject();
         response.addProperty("id", id);
-        response.add("result", result);
-        response.add("error", null);
         sendMessage(response);
     }
 
     public void sendError(String id, String error) {
+        JsonObject response = new JsonObject();
+        response.add("result", null);
+        response.addProperty("error", error);
         if (activeRpcIds.remove(id)) {
-            // RPC mode: encrypt error response and send as stream
-            JsonObject response = new JsonObject();
-            response.add("result", null);
-            response.addProperty("error", error);
-            byte[] encrypted = crypto.encryptRaw(response.toString().getBytes(StandardCharsets.UTF_8));
-
-            JsonObject streamStart = new JsonObject();
-            streamStart.addProperty("id", id);
-            streamStart.addProperty("stream", "start");
-            sendMessage(streamStart);
-
-            sendBinaryFrame(encrypted);
-
-            JsonObject streamEnd = new JsonObject();
-            streamEnd.addProperty("id", id);
-            streamEnd.addProperty("stream", "end");
-            sendMessage(streamEnd);
+            sendRpcResponse(id, response);
             return;
         }
 
         // Normal mode (backward compat)
-        JsonObject response = new JsonObject();
         response.addProperty("id", id);
-        response.add("result", null);
-        response.addProperty("error", error);
         sendMessage(response);
+    }
+
+    // The relay associates binary frames with the one stream open on this connection.
+    private synchronized void sendRpcResponse(String id, JsonObject response) {
+        byte[] encrypted = crypto.encryptRaw(response.toString().getBytes(StandardCharsets.UTF_8));
+        JsonObject streamStart = new JsonObject();
+        streamStart.addProperty("id", id);
+        streamStart.addProperty("stream", "start");
+        sendMessage(streamStart);
+        sendBinaryFrame(encrypted);
+        JsonObject streamEnd = new JsonObject();
+        streamEnd.addProperty("id", id);
+        streamEnd.addProperty("stream", "end");
+        sendMessage(streamEnd);
     }
 
     /**

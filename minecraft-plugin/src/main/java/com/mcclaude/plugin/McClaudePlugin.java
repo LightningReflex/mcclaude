@@ -1,5 +1,6 @@
 package com.mcclaude.plugin;
 
+import com.mcclaude.plugin.handlers.SkriptTools;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -11,6 +12,7 @@ import java.util.logging.Level;
 public class McClaudePlugin extends JavaPlugin {
 
     private WebSocketClient webSocketClient;
+    private SkriptTools skriptTools;
     private String serverUrl;
     private String serverToken;
     private String displayName;
@@ -41,7 +43,8 @@ public class McClaudePlugin extends JavaPlugin {
         generateConfigIfMissing();
         loadConfiguration();
 
-        webSocketClient = new WebSocketClient(this);
+        skriptTools = new SkriptTools(this);
+        webSocketClient = new WebSocketClient(this, skriptTools);
         webSocketClient.connect();
 
         McClaudeCommand cmd = new McClaudeCommand(this);
@@ -155,7 +158,7 @@ public class McClaudePlugin extends JavaPlugin {
         if (webSocketClient != null) {
             webSocketClient.disconnect();
         }
-        webSocketClient = new WebSocketClient(this);
+        webSocketClient = new WebSocketClient(this, skriptTools);
         webSocketClient.connect();
     }
 

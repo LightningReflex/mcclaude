@@ -52,7 +52,10 @@ class InstructionTests(unittest.TestCase):
         codex = self.resource("/test/AGENTS.md").get_content().read().decode("utf-8")
         self.assertEqual(claude.replace("CLAUDE.md", "AGENTS.md"), codex)
         self.assertIn("Skript", codex)
-        self.assertIn("sk reload <script>", codex)
+        self.assertIn("get_server_capabilities", codex)
+        self.assertIn("list_skripts", codex)
+        self.assertIn("reload_skript", codex)
+        self.assertNotIn("sk reload <script>", codex)
         self.assertIsNone(self.resource("/test/.git"))
 
     def test_nested_remote_instructions_are_not_replaced(self):
