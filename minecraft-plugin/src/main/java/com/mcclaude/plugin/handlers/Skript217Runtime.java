@@ -11,9 +11,7 @@ import org.skriptlang.skript.lang.script.Script;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -48,14 +46,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
                 || !temp.getRoot().equals(scriptsRoot().toAbsolutePath().getRoot())) {
             return false;
         }
-        Path directory = Files.createTempDirectory(temp, "mcclaude-skript-",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        try {
-            carrier = Files.writeString(directory.resolve("carrier.sk"), "# McClaude load carrier\n");
-        } catch (IOException e) {
-            Files.deleteIfExists(directory);
-            throw e;
-        }
+        carrier = SkriptCarrier.prepare(temp);
         return true;
     }
 
@@ -66,15 +57,6 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
         if (listener != null) {
             ScriptLoader.eventRegistry().unregister(listener);
         }
-        if (carrier != null) {
-            try {
-                Files.deleteIfExists(carrier);
-                Files.deleteIfExists(carrier.getParent());
-            } catch (IOException e) {
-                skript.getLogger().log(Level.FINE, "Could not remove the McClaude load carrier", e);
-            }
-            carrier = null;
-        }
     }
 
     @Override
@@ -83,17 +65,20 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
     }
 
     @Override
-    public Snapshot snapshot() {
+    public Snapshot snapshot(Path lookup) {
         List<RegisteredScript> loaded = new ArrayList<>();
         Set<Script> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Script script : ScriptLoader.getLoadedScripts()) {
+        List<Script> pathIdentities = List.copyOf(ScriptLoader.getLoadedScripts());
+        for (Script script : pathIdentities) {
             addRegistration(loaded, seen, script);
             // Skript's path-sorted set can retain an earlier Script when a concurrent load
             // overwrites the name index. Preserve both identities for reconciliation.
             addRegistration(loaded, seen, ScriptLoader.getLoadedScriptFromName(script.getConfig().getFileName()));
         }
+        Script indexed = lookup == null ? null : ScriptLoader.getLoadedScriptFromName(lookup.toString());
+        addRegistration(loaded, seen, indexed);
         Set<Path> disabled = ScriptLoader.getDisabledScripts().stream().map(File::toPath).collect(Collectors.toSet());
-        return new Snapshot(loaded, disabled);
+        return new Snapshot(loaded, disabled, pathIdentities, indexed);
     }
 
     private static void addRegistration(List<RegisteredScript> loaded, Set<Script> seen, Script script) {
@@ -107,7 +92,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
     }
 
     @Override
-    public CompletableFuture<Load> load(SkriptFiles files, Path path, Object previous) throws IOException {
+    public CompletableFuture<Load> load(SkriptFiles files, Path path, Object previous, Runnable unloadedPrevious) throws IOException {
         LoadLog log = new LoadLog();
         Path file = files.root().resolve(path);
         String carrierName = scriptsRoot().toAbsolutePath().relativize(carrier).toString();
@@ -127,6 +112,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
                         return CompletableFuture.completedFuture(new Load(0, false, null, false, log.diagnostics()));
                     }
                     previousUnloaded = true;
+                    unloadedPrevious.run();
                 }
                 loading = loadConfig(source, carrierName, log, loadedIdentity);
             } catch (RuntimeException e) {
@@ -143,8 +129,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
             } else if (loaded != null && loaded.getStructures().size() < info.structures) {
                 log.error("Skript discarded one or more structures during loading");
             }
-            Object identity = loaded != null && ScriptLoader.getLoadedScriptFromName(path.toString()) == loaded ? loaded : null;
-            return new Load(info == null ? 0 : info.files, error == null, identity, unloaded, log.diagnostics());
+            return new Load(info == null ? 0 : info.files, error == null, loaded, unloaded, log.diagnostics());
         });
     }
 

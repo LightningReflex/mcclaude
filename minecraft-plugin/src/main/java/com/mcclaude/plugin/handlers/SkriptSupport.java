@@ -60,6 +60,7 @@ record SkriptSupport(String version, boolean enabled, String unavailableReason) 
             case "skript_not_enabled" -> "Skript is installed but disabled";
             case "unsupported_skript_version" -> "Skript " + version + " is unsupported. These tools require " + SUPPORTED_VERSION;
             case "skript_initializing" -> "Skript is still initializing its scripts. Retry when startup finishes";
+            case "skript_startup_unknown" -> "Skript has not signaled startup completion. The initial batch may still be running or may have failed";
             case "skript_startup_unobserved" -> "McClaude did not observe Skript's async startup. Restart the server to enable these tools";
             case "skript_access_denied" -> "The scripts path is denied by McClaude file access policy";
             case "skript_root_missing" -> "The Skript scripts root is missing";

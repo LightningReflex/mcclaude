@@ -11,7 +11,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.logging.Level;
@@ -29,13 +28,8 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String validationError = validatePath(path);
-                if (validationError != null) {
-                    client.sendError(id, validationError);
-                    return;
-                }
-
-                File dir = resolveFile(path);
+                FileAccess access = fileAccess();
+                File dir = access.mountPath(path).toFile();
                 if (!dir.exists()) {
                     client.sendError(id, "Path does not exist: " + path);
                     return;
@@ -45,29 +39,20 @@ public class FileHandler {
                     return;
                 }
 
-                File[] files = dir.listFiles();
                 JsonObject result = new JsonObject();
                 JsonArray entries = new JsonArray();
-
-                if (files != null) {
-                    // Sort: directories first, then files, both alphabetical
-                    Arrays.sort(files, Comparator
-                            .<File, Boolean>comparing(f -> !f.isDirectory())
-                            .thenComparing(f -> f.getName().toLowerCase()));
-
-                    for (File file : files) {
-                        // Skip blocked files
-                        if (isBlockedFile(file.getName())) {
-                            continue;
-                        }
-
-                        JsonObject entry = new JsonObject();
-                        entry.addProperty("name", file.getName());
-                        entry.addProperty("type", file.isDirectory() ? "directory" : "file");
-                        entry.addProperty("size", file.length());
-                        entry.addProperty("modified", file.lastModified());
-                        entries.add(entry);
-                    }
+                var files = access.visibleChildren(path).stream()
+                        .map(Path::toFile)
+                        .sorted(Comparator.<File, Boolean>comparing(f -> !f.isDirectory())
+                                .thenComparing(File::getName, String.CASE_INSENSITIVE_ORDER))
+                        .toList();
+                for (File file : files) {
+                    JsonObject entry = new JsonObject();
+                    entry.addProperty("name", file.getName());
+                    entry.addProperty("type", file.isDirectory() ? "directory" : "file");
+                    entry.addProperty("size", file.length());
+                    entry.addProperty("modified", file.lastModified());
+                    entries.add(entry);
                 }
 
                 result.add("entries", entries);
@@ -194,33 +179,8 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String validationError = validatePath(path);
-                if (validationError != null) {
-                    client.sendError(id, validationError);
-                    return;
-                }
-
-                File file = resolveFile(path, true);
-                if (!file.exists()) {
-                    client.sendError(id, "File does not exist: " + path);
-                    return;
-                }
-
-                // Check blocked files
-                if (isBlockedFile(file.getName())) {
-                    client.sendError(id, "File is blocked: " + file.getName());
-                    return;
-                }
-
-                boolean deleted;
-                if (file.isDirectory()) {
-                    deleted = deleteRecursive(file);
-                } else {
-                    deleted = file.delete();
-                }
-                if (!deleted) {
-                    client.sendError(id, "Failed to delete file: " + path);
-                    return;
+                for (Path entry : fileAccess().deletionPlan(path)) {
+                    Files.delete(entry);
                 }
 
                 JsonObject result = new JsonObject();
@@ -276,19 +236,9 @@ public class FileHandler {
 
         runFileTask(() -> {
             try {
-                String fromError = validatePath(from);
-                if (fromError != null) {
-                    client.sendError(id, "Source: " + fromError);
-                    return;
-                }
-                String toError = validatePath(to);
-                if (toError != null) {
-                    client.sendError(id, "Destination: " + toError);
-                    return;
-                }
-
-                File srcFile = resolveFile(from, true);
-                File destFile = resolveFile(to, true);
+                FileAccess.Rename rename = fileAccess().preflightRename(from, to);
+                File srcFile = rename.source().toFile();
+                File destFile = rename.destination().toFile();
 
                 if (!srcFile.exists()) {
                     client.sendError(id, "Source does not exist: " + from);
@@ -305,11 +255,7 @@ public class FileHandler {
                     destParent.mkdirs();
                 }
 
-                boolean renamed = srcFile.renameTo(destFile);
-                if (!renamed) {
-                    // renameTo can fail across filesystems, try copy+delete
-                    Files.move(srcFile.toPath(), destFile.toPath());
-                }
+                Files.move(srcFile.toPath(), destFile.toPath());
 
                 JsonObject result = new JsonObject();
                 result.addProperty("from", from);
@@ -346,38 +292,12 @@ public class FileHandler {
     }
 
     private File resolveFile(String path) throws IOException {
-        return resolveFile(path, false);
+        return fileAccess().mountPath(path).toFile();
     }
 
-    private File resolveFile(String path, boolean changesDirectoryEntry) throws IOException {
-        FileAccess access = new FileAccess(plugin.getServer().getWorldContainer().toPath(),
+    private FileAccess fileAccess() throws IOException {
+        return new FileAccess(plugin.getServer().getWorldContainer().toPath(),
                 plugin.getAllowedPaths(), plugin.getBlockedFiles(), plugin.getExternalSkriptRoot());
-        Path file = access.mountPath(path);
-        if (changesDirectoryEntry && access.protectedAnchor(file)) {
-            throw FileAccess.denied();
-        }
-        return file.toFile();
-    }
-
-    /**
-     * Checks if a filename is in the blocked files list.
-     */
-    private boolean deleteRecursive(File file) throws IOException {
-        Path path = file.toPath();
-        Path parent = path.getParent();
-        boolean link = Files.isSymbolicLink(path) || parent != null && !path.toRealPath().equals(
-                parent.toRealPath().resolve(path.getFileName()));
-        if (file.isDirectory() && !link) {
-            File[] children = file.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    if (!deleteRecursive(child)) {
-                        return false;
-                    }
-                }
-            }
-        }
-        return Files.deleteIfExists(path);
     }
 
     private boolean isBlockedFile(String fileName) {

@@ -218,12 +218,19 @@ final class SkriptFiles {
         return matchingFile(relative) != null;
     }
 
+    boolean visibleFile(Path relative) throws IOException {
+        try {
+            return allowed(relative) && exists(relative);
+        } catch (UnsafePath | IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
     void move(Path from, Path to, Runnable committed) throws IOException {
         require(from);
         require(to);
         verifyRoot();
         regularFile(from);
-        checkedPath(to);
         directory.move(from, to, committed);
     }
 
@@ -234,8 +241,12 @@ final class SkriptFiles {
         return directory.read(relative, reader);
     }
 
-    boolean supportsSecureChanges() throws IOException {
-        return directory.supported();
+    boolean supportsSecureChanges() {
+        try {
+            return directory.supported();
+        } catch (IOException | UnsupportedOperationException e) {
+            return false;
+        }
     }
 
     boolean mayList(Path relative) {

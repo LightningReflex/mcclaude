@@ -17,7 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 
-public final class SkriptTools implements AutoCloseable {
+public final class SkriptTools {
     private record Availability(SkriptFiles files, Map<String, String> unavailable) {}
 
     private final McClaudePlugin plugin;
@@ -43,7 +43,7 @@ public final class SkriptTools implements AutoCloseable {
         SkriptSupport support = SkriptSupport.detect(installed == null ? null : installed.getDescription().getVersion(),
                 installed != null && installed.isEnabled());
         if (skriptPlugin != installed || support.unavailableReason() != null) {
-            close();
+            closeRuntime();
             skriptPlugin = installed;
             apiUnavailable = false;
         }
@@ -61,8 +61,11 @@ public final class SkriptTools implements AutoCloseable {
         return apiUnavailable ? new SkriptSupport(support.version(), true, "skript_api_unavailable") : support;
     }
 
-    @Override
-    public void close() {
+    public void pause() {
+        operations.pause();
+    }
+
+    private void closeRuntime() {
         if (runtime != null) {
             runtime.close();
             runtime = null;
@@ -79,10 +82,11 @@ public final class SkriptTools implements AutoCloseable {
             } else {
                 JsonObject snapshot = lastCapabilities.deepCopy();
                 snapshot.getAsJsonObject("skript").addProperty("active_operation", active);
+                snapshot.getAsJsonObject("skript").addProperty("operation_overdue", operations.overdue());
                 response = CompletableFuture.completedFuture(snapshot);
             }
         } else {
-            response = operations.submit(type, () -> run(type, data), SkriptTools::busy);
+            response = operations.submit(type, attempt -> run(type, data, attempt), this::busy, SkriptTools::deadline);
         }
         response.whenComplete((result, failure) -> {
             if (failure != null) {
@@ -93,10 +97,28 @@ public final class SkriptTools implements AutoCloseable {
         });
     }
 
-    private static JsonObject busy(String active) {
+    private JsonObject busy(String active) {
         JsonObject result = SkriptManager.error("skript_busy", "A Skript operation is in progress");
         result.addProperty("active_operation", active);
         result.addProperty("retryable", true);
+        result.addProperty("operation_overdue", operations.overdue());
+        return result;
+    }
+
+    private static JsonObject deadline(SkriptOperations.Deadline deadline) {
+        if (!deadline.started()) {
+            JsonObject result = SkriptManager.error("skript_operation_not_started", "The operation expired before the server could start it");
+            result.addProperty("retryable", true);
+            return result;
+        }
+        JsonObject progress = deadline.attempt().pendingResult();
+        if (progress != null) {
+            return progress;
+        }
+        JsonObject result = SkriptManager.error("skript_operation_pending", "The operation is still in progress");
+        result.addProperty("operation_pending", true);
+        result.addProperty("state_known", false);
+        result.addProperty("registration_verified", false);
         return result;
     }
 
@@ -145,16 +167,12 @@ public final class SkriptTools implements AutoCloseable {
         }
 
         Map<String, String> unavailable = new HashMap<>();
-        try {
-            if (!files.supportsSecureChanges()) {
-                String loading = files.canLoad() ? "skript_secure_directory_unavailable" : "skript_root_unsupported";
-                unavailable.put("disable_skript", "skript_secure_directory_unavailable");
-                unavailable.put("enable_skript", loading);
-                unavailable.put("reload_skript", loading);
-                return new Availability(files, unavailable);
-            }
-        } catch (IOException e) {
-            return unavailable("skript_root_unavailable");
+        if (!files.supportsSecureChanges()) {
+            String loading = files.canLoad() ? "skript_secure_directory_unavailable" : "skript_root_unsupported";
+            unavailable.put("disable_skript", "skript_secure_directory_unavailable");
+            unavailable.put("enable_skript", loading);
+            unavailable.put("reload_skript", loading);
+            return new Availability(files, unavailable);
         }
         String loading = null;
         try {
@@ -181,7 +199,7 @@ public final class SkriptTools implements AutoCloseable {
         return new Availability(null, unavailable);
     }
 
-    private CompletableFuture<JsonObject> run(String type, JsonObject data) {
+    private CompletableFuture<JsonObject> run(String type, JsonObject data, SkriptOperations.Attempt attempt) {
         var lock = plugin.getFileLock();
         if (!lock.tryLock()) {
             return CompletableFuture.completedFuture(SkriptManager.error("filesystem_busy", "A mounted file request is in progress"));
@@ -197,7 +215,7 @@ public final class SkriptTools implements AutoCloseable {
             String reason = availability.unavailable().get(type);
             if (reason != null) {
                 JsonObject result = support.error(reason);
-                if (reason.equals("skript_initializing")) {
+                if (reason.equals("skript_initializing") || reason.equals("skript_startup_unknown")) {
                     result.addProperty("retryable", true);
                 }
                 return CompletableFuture.completedFuture(result);
@@ -214,7 +232,7 @@ public final class SkriptTools implements AutoCloseable {
             JsonElement value = data.get("path");
             String path = value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
                     ? value.getAsString() : null;
-            return manager.mutate(availability.files(), operation, path);
+            return manager.mutate(availability.files(), operation, path, attempt);
         } catch (IOException | IllegalArgumentException e) {
             return CompletableFuture.completedFuture(SkriptManager.failure(e));
         } catch (LinkageError e) {

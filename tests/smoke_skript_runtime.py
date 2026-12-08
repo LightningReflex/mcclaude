@@ -126,6 +126,9 @@ def check(mcp, fixture, scripts, args, work, env):
         return next((server["id"] for server in servers if server["online"]), None)
 
     wait_for(lambda: (fixture / "startup-entered").exists(), "async startup to reach the barrier")
+    if args.startup_case == "late":
+        write(fixture / "attach")
+        wait_for(lambda: (fixture / "attached").exists(), "late McClaude enable", timeout=15)
     mcp.server = wait_for(online, "encrypted relay connection", timeout=10)
     schemas = {tool["name"]: set(tool["inputSchema"].get("required", [])) for tool in mcp.call("tools/list")["tools"]}
     assert TOOLS <= schemas.keys(), schemas
@@ -135,10 +138,27 @@ def check(mcp, fixture, scripts, args, work, env):
     def capabilities():
         return mcp.tool("get_server_capabilities")["skript"]
 
-    assert capabilities()["unavailable_reason"] == "skript_initializing"
-    assert mcp.tool("reload_skript", path="startup.sk", error="skript_initializing")["retryable"]
+    startup_error = "skript_startup_unobserved" if args.startup_case == "late" else "skript_startup_unknown"
+    assert capabilities()["unavailable_reason"] == startup_error
+    blocked_startup = mcp.tool("reload_skript", path="startup.sk", error=startup_error)
+    if args.startup_case != "late":
+        assert blocked_startup["retryable"]
     write(fixture / "startup-release")
-    ready = wait_for(lambda: (caps if (caps := capabilities())["unavailable_reason"] != "skript_initializing" else None),
+    wait_for(lambda: (fixture / "final-entered").exists(), "last script's own load hook", timeout=10)
+    assert capabilities()["unavailable_reason"] == startup_error
+    mcp.tool("reload_skript", path="startup.sk", error=startup_error)
+    if args.startup_case == "late":
+        write(fixture / "restore-async")
+        wait_for(lambda: (fixture / "async-restored").exists(), "async loader settings restored", timeout=10)
+        assert capabilities()["unavailable_reason"] == startup_error
+    write(fixture / "final-release")
+    if args.startup_case == "failed":
+        wait_for(lambda: (fixture / "startup-failed").exists(), "startup fixture to throw", timeout=10)
+    if args.startup_case != "normal":
+        assert capabilities()["unavailable_reason"] == startup_error
+        mcp.tool("reload_skript", path="startup.sk", error=startup_error)
+        return
+    ready = wait_for(lambda: (caps if (caps := capabilities())["unavailable_reason"] != startup_error else None),
                      "Skript startup completion", timeout=10)
     mount_list = mounted_request(args, work, env, mcp.server, {"type": "file_list", "data": {"path": ALIAS.as_posix()}})
     if args.case != "authorized":
@@ -157,6 +177,28 @@ def check(mcp, fixture, scripts, args, work, env):
         "path": f"{ALIAS.as_posix()}/mount-fixture.txt", "content": "disposable test fixture",
     }})
     assert written["result"]["success"] and (scripts / "mount-fixture.txt").is_file(), written
+    write(scripts / "directory" / "good.txt", "a disposable fixture")
+    write(scripts / "directory" / "blocked.sk", "# this fixture must survive")
+    def mount(operation, **data):
+        return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
+
+    mount_dir = f"{ALIAS.as_posix()}/directory"
+    listed = mount("file_list", path=mount_dir)
+    assert {entry["name"] for entry in listed["result"]["entries"]} == {"good.txt"}, listed
+    assert mount("file_delete", path=mount_dir).get("error")
+    assert mount("file_rename", **{"from": mount_dir, "to": f"{ALIAS.as_posix()}/moved"}).get("error")
+    assert (scripts / "directory" / "good.txt").is_file()
+    assert (scripts / "directory" / "blocked.sk").is_file()
+    assert mount("file_delete", path="plugins/Skript").get("error")
+    assert mount("file_rename", **{"from": "plugins", "to": "moved-plugins"}).get("error")
+    assert (work / "server" / ALIAS).is_dir()
+    if os.name != "nt":
+        back = work / "server" / "in-world"
+        write(back / "secret.txt", "must not be accessible through the alias")
+        (scripts / "back").symlink_to(back, target_is_directory=True)
+        assert mount("file_read", path=f"{ALIAS.as_posix()}/back/secret.txt").get("error")
+        listing = mount("file_list", path=ALIAS.as_posix())
+        assert {"back", "escape"}.isdisjoint({entry["name"] for entry in listing["result"]["entries"]}), listing
     (scripts / "orphan.sk").unlink()
     rows = {row["path"]: row for row in mcp.tool("list_skripts")["scripts"]}
     assert {"blocked.sk", "escape/escape.sk"}.isdisjoint(rows), rows
@@ -196,6 +238,10 @@ def check(mcp, fixture, scripts, args, work, env):
         assert partial["load_outcome"] == "unknown", partial
         assert partial["script"]["last_observed_load"]["status"] == "unknown", partial
 
+    write(scripts / "wait.sk", SCRIPT)
+    assert mcp.tool("reload_skript", path="wait.sk")["registration_verified"]
+    carriers = list((work / "java-temp").glob("mcclaude-skript-*/carrier.sk"))
+    assert len(carriers) == 1, carriers
     write(scripts / "wait.sk", "mcclaude smoke reload barrier\n")
     active = mcp.send_tool("reload_skript", path="wait.sk")
     wait_for(lambda: (fixture / "reload-entered").exists(), "load to reach its barrier", timeout=10)
@@ -209,8 +255,27 @@ def check(mcp, fixture, scripts, args, work, env):
         assert busy["error"]["code"] == "skript_busy" and busy["active_operation"] == "reload_skript", busy
     assert not responses[legacy].get("isError"), responses
     assert responses[capabilities_request]["structuredContent"]["skript"]["active_operation"] == "reload_skript"
+    deadline = mcp.collect(active)[active]["structuredContent"]
+    assert deadline["error"]["code"] == "skript_operation_pending", deadline
+    assert deadline["operation_pending"] and deadline["changed"] and deadline["unload_completed"], deadline
+    assert not deadline["registration_verified"] and not deadline["state_known"], deadline
+    assert capabilities()["operation_overdue"]
+
+    def active_connection():
+        request = mcp.send_tool("get_server_capabilities")
+        reply = mcp.collect(request)[request].get("structuredContent", {}).get("skript")
+        return reply and reply["active_operation"] == "reload_skript"
+
+    for action, marker in (("reconnect", "reconnected"), ("reenable", "reenabled")):
+        write(fixture / action)
+        wait_for(lambda: (fixture / marker).exists(), marker, timeout=10)
+        wait_for(active_connection, f"active native load after {action}", timeout=15)
+        mcp.tool("disable_skript", path="wait.sk", error="skript_busy")
     write(fixture / "reload-release")
-    assert mcp.collect(active)[active]["structuredContent"]["registration_verified"]
+    wait_for(lambda: not capabilities()["active_operation"], "retained native operation to settle", timeout=10)
+    write(scripts / "wait.sk", SCRIPT)
+    assert mcp.tool("reload_skript", path="wait.sk")["registration_verified"]
+    assert list((work / "java-temp").glob("mcclaude-skript-*/carrier.sk")) == carriers
 
 
 def main():
@@ -221,6 +286,7 @@ def main():
     parser.add_argument("--node", default="node")
     parser.add_argument("--mcp-entry", type=Path, default=ROOT / "mcp-server/dist/index.js")
     parser.add_argument("--case", choices=("authorized", "unapproved", "excluded"), default="authorized")
+    parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
     parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
     args = parser.parse_args()
@@ -255,14 +321,24 @@ def main():
           f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
           "blocked-files: ['blocked.sk', '-protected.sk']\nmax-file-size-kb: 1024\n")
     jars = ROOT / "minecraft-plugin/build/libs"
-    for jar in (args.skript, jars / "McClaude.jar", jars / "SkriptSmokeHooks.jar"):
+    for jar in (args.skript, jars / "SkriptSmokeHooks.jar"):
         shutil.copyfile(jar, server / "plugins" / jar.name)
+    fixture = server / "plugins/SkriptSmokeHooks"
+    if args.startup_case == "late":
+        fixture.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(jars / "McClaude.jar", fixture / "late.jar")
+    else:
+        shutil.copyfile(jars / "McClaude.jar", server / "plugins/McClaude.jar")
+    if args.startup_case == "failed":
+        write(fixture / "fail-startup")
     env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}", "MCCLAUDE_TOKEN": token}
     java = [args.java, "-Xms512M", "-Xmx1G", "-Dterminal.ansi=false", "-Dterminal.jline=false"]
+    java_temp = work / "java-temp"
+    java_temp.mkdir()
+    java.append(f"-Djava.io.tmpdir={java_temp}")
     if args.case != "unapproved":
         java.append(f"-Dmcclaude.skript.external-root={scripts}")
     java += ["-jar", str(args.paper.resolve()), "--nogui"]
-    fixture = server / "plugins/SkriptSmokeHooks"
     print(f"Smoke artifacts in {work}", flush=True)
     with (work / "relay.log").open("w") as relay_log, (work / "paper.log").open("w") as paper_log, \
             (work / "mcp.log").open("w") as mcp_log:
@@ -275,7 +351,7 @@ def main():
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=mcp_log, env=env, text=True, encoding="utf-8")
             check(Mcp(mcp), fixture, scripts, args, work, env)
         finally:
-            for phase in ("startup", "reload"):
+            for phase in ("startup", "final", "reload"):
                 write(fixture / f"{phase}-release")
             if mcp is not None:
                 mcp.terminate()
@@ -288,7 +364,7 @@ def main():
                     paper.wait(timeout=5)
             relay.terminate()
             relay.wait(timeout=10)
-    print(f"PASS {os.name} {args.case}: Skript 2.17.2 through Paper, encrypted relay, and MCP")
+    print(f"PASS {os.name} {args.case} {args.startup_case}: Skript 2.17.2 through Paper, encrypted relay, and MCP")
 
 
 if __name__ == "__main__":

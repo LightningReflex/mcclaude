@@ -47,7 +47,9 @@ public class McClaudePlugin extends JavaPlugin {
         loadConfiguration();
 
         externalSkriptRoot = System.getProperty("mcclaude.skript.external-root");
-        skriptTools = new SkriptTools(this);
+        if (skriptTools == null) {
+            skriptTools = new SkriptTools(this);
+        }
         webSocketClient = new WebSocketClient(this, skriptTools);
         webSocketClient.connect();
 
@@ -65,7 +67,7 @@ public class McClaudePlugin extends JavaPlugin {
             webSocketClient = null;
         }
         if (skriptTools != null) {
-            skriptTools.close();
+            skriptTools.pause();
         }
         getLogger().info("McClaude plugin disabled.");
     }

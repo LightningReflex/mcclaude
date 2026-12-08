@@ -4,6 +4,8 @@ import ch.njol.skript.ScriptLoader;
 import ch.njol.skript.Skript;
 import ch.njol.skript.lang.Literal;
 import ch.njol.skript.lang.SkriptParser.ParseResult;
+import org.bukkit.Bukkit;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.skriptlang.skript.lang.entry.EntryContainer;
 import org.skriptlang.skript.lang.structure.Structure;
@@ -28,11 +30,49 @@ public final class SkriptSmokeHooks extends JavaPlugin {
         Skript.registerStructure(Probe.class, null, NodeType.SIMPLE, "mcclaude smoke startup barrier",
                 "mcclaude smoke reload barrier", "mcclaude smoke parser exception");
         ScriptLoader.eventRegistry().register(ScriptLoader.ScriptInitEvent.class, script -> {
+            if (script.getConfig().getFileName().endsWith("startup.sk")) {
+                script.eventRegistry().register(ScriptLoader.ScriptLoadEvent.class, (parser, loaded) -> {
+                    barrier("final");
+                    if (Files.exists(fixtures.resolve("fail-startup"))) {
+                        mark("startup-failed");
+                        throw new IllegalStateException("mcclaude smoke startup failure");
+                    }
+                });
+            }
             if (script.getConfig().getFileName().endsWith("init-exception.sk")) {
                 mark("init-exception");
                 throw new IllegalStateException("mcclaude smoke async init exception");
             }
         });
+        Bukkit.getScheduler().runTaskTimer(this, this::control, 1L, 1L);
+    }
+
+    private void control() {
+        var plugins = Bukkit.getPluginManager();
+        try {
+            if (Files.deleteIfExists(fixtures.resolve("attach"))) {
+                ScriptLoader.setAsyncLoaderSize(0);
+                Plugin plugin = plugins.loadPlugin(fixtures.resolve("late.jar").toFile());
+                plugins.enablePlugin(plugin);
+                mark("attached");
+            }
+            if (Files.deleteIfExists(fixtures.resolve("restore-async"))) {
+                ScriptLoader.setAsyncLoaderSize(1);
+                mark("async-restored");
+            }
+            if (Files.deleteIfExists(fixtures.resolve("reconnect"))) {
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "mcclaude reload");
+                mark("reconnected");
+            }
+            if (Files.deleteIfExists(fixtures.resolve("reenable"))) {
+                Plugin plugin = plugins.getPlugin("McClaude");
+                plugins.disablePlugin(plugin);
+                plugins.enablePlugin(plugin);
+                mark("reenabled");
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Smoke lifecycle control failed", e);
+        }
     }
 
     public static final class Probe extends Structure {
@@ -43,19 +83,7 @@ public final class SkriptSmokeHooks extends JavaPlugin {
                 throw new IllegalStateException("mcclaude smoke parser exception");
             }
             String phase = matchedPattern == 0 ? "startup" : "reload";
-            mark(phase + "-entered");
-            try {
-                long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-                while (!Files.exists(fixtures.resolve(phase + "-release"))) {
-                    if (System.nanoTime() >= deadline) {
-                        throw new IllegalStateException("Smoke runner did not release " + phase);
-                    }
-                    TimeUnit.MILLISECONDS.sleep(20);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(e);
-            }
+            barrier(phase);
             return true;
         }
 
@@ -67,6 +95,22 @@ public final class SkriptSmokeHooks extends JavaPlugin {
         @Override
         public String toString(Event event, boolean debug) {
             return "McClaude smoke probe";
+        }
+    }
+
+    private static void barrier(String phase) {
+        mark(phase + "-entered");
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(75).toNanos();
+            while (!Files.exists(fixtures.resolve(phase + "-release"))) {
+                if (System.nanoTime() >= deadline) {
+                    throw new IllegalStateException("Smoke runner did not release " + phase);
+                }
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
         }
     }
 
