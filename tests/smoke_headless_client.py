@@ -103,8 +103,9 @@ def main():
         os.environ["MCCLAUDE_CONFIG_DIR"] = str(root)
         sys.path.insert(0, str(ROOT / "user-client"))
         from config import CONFIG_DIR, save_config
-        from mount_service import WindowsDrive, read_mapping, windows_logon
+        from mount_service import WindowsDrive, explorer_mount_point_key, read_mapping, windows_logon
         import win32serviceutil
+        import winreg
 
         assert CONFIG_DIR == root
         assert win32serviceutil.QueryServiceStatus("WebClient")[1] == 4, "Native smoke needs WebClient already running."
@@ -141,6 +142,25 @@ def main():
                 assert code == 0, (args, result)
                 return result
 
+            def label_key():
+                target = WindowsDrive.target(drive)
+                mapping = read_mapping(root / "runtime" / f"mapping-{windows_logon()}.json")
+                assert mapping and mapping.port == port and mapping.matches(target)
+                return explorer_mount_point_key(mapping.explorer_remote)
+
+            def check_label(path):
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                    assert winreg.QueryValueEx(key, "_LabelFromReg") == ("McClaude", winreg.REG_SZ)
+                # Read the shell's display name in a fresh process for each mapping.
+                command = (
+                    "import sys; from win32com.shell import shell, shellcon; "
+                    "result, info = shell.SHGetFileInfo(sys.argv[1] + ':' + chr(92), 0, shellcon.SHGFI_DISPLAYNAME); "
+                    "assert result; print(info[3])"
+                )
+                display = subprocess.run([sys.executable, "-c", command, drive], capture_output=True,
+                                         text=True, timeout=5, check=True, **WINDOWLESS)
+                assert display.stdout.strip() == f"McClaude ({drive}:)", display.stdout
+
             try:
                 # A listener-free relay and a valid empty server list have different outcomes.
                 with socket.socket() as unavailable:
@@ -155,6 +175,13 @@ def main():
                 mounted = cli("mount")
                 assert mounted["mount"] == "mounted" and mounted["drive"] == f"{drive}:"
                 assert mounted["relay"] == "ready" and mounted["server_count"] == 1
+                assert not mounted.get("warnings"), mounted
+                old_key = label_key()
+                check_label(old_key)
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key, access=winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, "_LabelFromReg")
+                assert not cli("daemon", "status").get("warnings")
+                check_label(old_key)
                 assert cli("daemon", "start")["pid"] == mounted["pid"]
                 mapped_root = Path(f"{drive}:\\")
                 assert "Fixture" in (mapped_root / "AGENTS.md").read_text(encoding="utf-8")
@@ -181,10 +208,19 @@ def main():
                 assert cli("daemon", "status")["mount"] == "mapping_lost"
                 assert cli("mount")["pid"] == mounted["pid"]
                 assert WindowsDrive.target(drive) == target
+                check_label(old_key)
                 assert cli("unmount")["mount"] == "unmounted"
                 assert not WindowsDrive.target(drive)
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key):
+                        raise AssertionError("Disposable Explorer label key remains after unmount.")
+                except FileNotFoundError:
+                    pass
                 assert cli("mount")["mount"] == "mounted"
-                print("PASS external loss detection, native reconnect, CLI unmount and remount", flush=True)
+                new_key = label_key()
+                assert new_key != old_key
+                check_label(new_key)
+                print("PASS native reconnect, Explorer label reconciliation and exact-key cleanup", flush=True)
 
                 asyncio.run(dashboard(bundle["McclaudeApp"], explicit=True))
                 assert cli("daemon", "status")["daemon"] == "stopped"

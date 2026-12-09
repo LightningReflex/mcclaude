@@ -63,6 +63,8 @@ def describe_mount(status: dict) -> str:
         label += ". Relay unavailable"
     if status.get("webdav") == "interrupted":
         label += ". WebDAV drain did not finish before shutdown"
+    for warning in status.get("warnings", []):
+        label += f". {warning['message']}"
     return label
 
 
@@ -277,6 +279,8 @@ def daemon_stop() -> dict:
         result = _stopped_status()
         if result["mount"] not in {"unmounted", "unsupported"}:
             raise DaemonError("mapping_cleanup_pending", "Could not verify mapping cleanup after stop.", state=result)
+        if "warnings" in outcome:
+            result["warnings"] = outcome["warnings"]
         return {**result, "webdav": outcome.get("webdav", "drained")}
 
 
@@ -391,7 +395,7 @@ class ControlServer(socketserver.ThreadingTCPServer):
                             "mount": "draining" if self.mount_service.draining() else "unmounted"}, False
                 if same_logon:
                     self.mount_service.refresh_relay()
-                return {**result, **self.mount_service.status(same_logon)}, False
+                return {**result, **self.mount_service.status(same_logon, reconcile_labels=True)}, False
             finally:
                 self.operation.release()
 

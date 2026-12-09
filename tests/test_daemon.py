@@ -23,7 +23,10 @@ from client_test_env import CLIENT
 import config
 import daemon
 from config import private_directory, write_private_json
-from mount_service import DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive, read_mapping, wait_dav_drains
+from mount_service import (
+    EXPLORER_MOUNT_POINTS, DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive,
+    explorer_mount_point_key, read_mapping, wait_dav_drains,
+)
 from process_test_support import WINDOWLESS, assert_fixture_process
 from smoke_headless_client import fixture_handler
 
@@ -314,6 +317,7 @@ class FakeDrive:
     def __init__(self):
         self.targets = {}
         self.cancelled = []
+        self.labels = {}
 
     def target(self, drive):
         return self.targets.get(drive, "")
@@ -324,6 +328,14 @@ class FakeDrive:
     def unmount(self, mapping):
         self.cancelled.append(mapping.drive)
         self.targets.pop(mapping.drive)
+
+    def set_label(self, drive, target, *, refresh):
+        actual = self.target(drive).rstrip("\\").casefold()
+        assert actual.replace("\\davwwwroot\\", "\\") == target.casefold()
+        self.labels[target] = "McClaude"
+
+    def remove_label(self, target):
+        self.labels.pop(target, None)
 
 
 class RelayReadinessTests(unittest.TestCase):
@@ -405,18 +417,23 @@ class MountLifecycleTests(unittest.TestCase):
     def test_mount_is_idempotent_and_remount_recovers_lost_mapping(self):
         self.service.mount()
         journal = read_mapping(self.service.journal)
+        self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
         self.assertEqual(self.service.status(True)["mount"], "mounted")
         self.service.mount()
         self.assertEqual(read_mapping(self.service.journal), journal)
         self.service.native.targets.clear()
+        self.service.native.labels.clear()
         self.assertEqual(self.service.status(True)["mount"], "mapping_lost")
         self.service.mount()
         self.assertEqual(read_mapping(self.service.journal), journal)
+        self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
         self.service.unmount()
         self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
         self.assertEqual(self.service.status(True)["mount"], "unmounted")
+        self.assertEqual(self.service.native.labels, {})
         self.service.mount()
         self.assertEqual(self.service.status(True)["mount"], "mounted")
+        self.assertEqual(self.service.native.labels, {read_mapping(self.service.journal).explorer_remote: "McClaude"})
 
     def test_crash_recovery_adopts_only_matching_journal_and_windows_session(self):
         self.service.mount()
@@ -424,10 +441,86 @@ class MountLifecycleTests(unittest.TestCase):
         self.service._stop_dav()  # A crash can leave the Windows mapping in place.
         self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
         self.assertEqual(self.service.status(True)["mount"], "orphaned")
-        self.assertEqual(self.service.status(False)["mount"], "other_session")
+        self.service.native.labels.clear()
+        self.assertEqual(self.service.status(False, reconcile_labels=True)["mount"], "other_session")
+        self.assertEqual(self.service.native.labels, {})
         self.service.mount()
         self.assertEqual(self.service.status(True)["mount"], "mounted")
         self.assertEqual(read_mapping(self.service.journal), journal)
+        self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
+
+    def test_running_status_reconciles_only_the_current_windows_target(self):
+        self.service.mount()
+        mapping = read_mapping(self.service.journal)
+        alias = mapping.explorer_remote
+        self.service.native.targets[mapping.drive] = alias.upper() + "\\"
+        self.service.native.labels.clear()
+        with daemon.ControlServer(self.root, "test") as control:
+            control.mount_service = self.service
+            reply, _ = control.dispatch({"action": "status", "logon": "test", "deadline": time.monotonic() + 1})
+        self.assertEqual(reply["mount"], "mounted")
+        self.assertEqual(self.service.native.labels, {alias: "McClaude"})
+
+    def test_label_failure_preserves_healthy_mount_and_status_retries(self):
+        with daemon.ControlServer(self.root, "test") as control:
+            control.mount_service = self.service
+            with patch.object(self.service.native, "set_label", side_effect=PermissionError("private path")):
+                reply, _ = control.dispatch({"action": "mount", "logon": "test", "deadline": time.monotonic() + 3})
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["mount"], "mounted")
+            self.assertEqual(reply["warnings"][0]["code"], "explorer_label_unavailable")
+            self.assertNotIn("private path", daemon.describe_mount(reply))
+            self.assertIn("refresh the McClaude label", daemon.describe_mount(reply))
+            reply, _ = control.dispatch({"action": "status", "logon": "test", "deadline": time.monotonic() + 1})
+            self.assertNotIn("warnings", reply)
+        self.assertEqual(self.service.native.labels, {read_mapping(self.service.journal).explorer_remote: "McClaude"})
+
+    def test_replacement_and_recovery_remove_only_recorded_stale_labels(self):
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        unrelated = {original.remote.rsplit("\\", 1)[0]: "McClaude", r"\\other\share": "Another Label",
+                     f"\\\\127.0.0.1@{original.port}\\mc-{'a' * 32}": "Another Label"}
+        native = self.service.native
+        native.labels.update(unrelated)
+        self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
+        with patch.object(native, "remove_label", side_effect=PermissionError):
+            self.service.mount()
+        replacement = read_mapping(self.service.journal)
+        self.assertEqual(self.service.status(True)["warnings"][0]["code"], "explorer_label_cleanup_pending")
+        self.assertEqual(native.labels, {**unrelated, original.explorer_remote: "McClaude",
+                                         replacement.explorer_remote: "McClaude"})
+        self.service._stop_dav()
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+        restarted = MountService(self.root, "test")
+        restarted.native = native
+        self.assertEqual(restarted.status(True, reconcile_labels=True)["mount"], "orphaned")
+        self.assertEqual(native.labels, {**unrelated, replacement.explorer_remote: "McClaude"})
+        restarted.unmount()
+        self.assertFalse(restarted.has_mapping_state())
+        self.assertEqual(native.labels, unrelated)
+
+    def test_invalid_label_journal_never_deletes_unowned_targets(self):
+        self.service.mount()
+        mapping = read_mapping(self.service.journal)
+        unexpected = r"\\other\share"
+        self.service.native.labels[unexpected] = "Unrelated"
+        write_private_json(self.service.label_journal, {"targets": [mapping.explorer_remote, unexpected]})
+        self.service.unmount()
+        self.assertEqual(self.service.status(True)["warnings"][0]["code"], "explorer_label_state_unavailable")
+        self.assertEqual(self.service.native.labels, {mapping.explorer_remote: "McClaude", unexpected: "Unrelated"})
+
+    def test_new_logon_retires_labels_left_by_a_previous_daemon_owner(self):
+        self.service.mount()
+        mapping = read_mapping(self.service.journal)
+        self.service._stop_dav()
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+        native = self.service.native
+        successor = MountService(self.root, "later-logon")
+        successor.native = native
+        self.assertEqual(successor.status(True, reconcile_labels=True)["mount"], "unmounted")
+        self.assertEqual(native.labels, {})
+        self.assertEqual(native.target(mapping.drive), mapping.remote)
+        self.assertEqual(read_mapping(self.service.journal), mapping)
 
     def test_config_change_keeps_mapping_until_reapplied(self):
         self.service.mount()
@@ -471,7 +564,10 @@ class MountLifecycleTests(unittest.TestCase):
 
     def test_unsupported_mount_message(self):
         self.service.native = None
-        self.assertEqual(self.service.status(True)["mount"], "unsupported")
+        with patch.object(self.service, "_reconcile_labels") as labels:
+            self.assertEqual(self.service.status(True, reconcile_labels=True)["mount"], "unsupported")
+            self.service.unmount()
+            labels.assert_not_called()
         with self.assertRaises(DaemonError) as error:
             self.service.mount()
         self.assertEqual(error.exception.code, "unsupported_platform")
@@ -610,6 +706,7 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertEqual(self.service.status(True)["mount"], "recovery_required")
         self.service.unmount()
         self.assertEqual(self.service.native.targets, {})
+        self.assertEqual(self.service.native.labels, {})
         self.assertFalse(self.service.has_mapping_state())
 
     def test_native_operation_timeout_reports_pending_and_leaves_control_responsive(self):
@@ -651,10 +748,44 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertEqual(self.service.native.target("Z"), original.remote)
 
 
+class ExplorerLabelKeyTests(unittest.TestCase):
+    def test_encodes_the_full_installed_style_unc(self):
+        mapping = Mapping("M", 8766, "mc-47a754173492493b1158b874f6471bc5")
+        self.assertEqual(explorer_mount_point_key(mapping.remote + "\\"),
+                         EXPLORER_MOUNT_POINTS + r"\##127.0.0.1@8766#DavWWWRoot#mc-47a754173492493b1158b874f6471bc5")
+        self.assertTrue(mapping.matches(mapping.explorer_remote))
+        self.assertEqual(explorer_mount_point_key(mapping.explorer_remote),
+                         EXPLORER_MOUNT_POINTS + r"\##127.0.0.1@8766#mc-47a754173492493b1158b874f6471bc5")
+
+    @unittest.skipIf(sys.platform == "win32", "Registry functions are no-ops outside Windows")
+    def test_registry_operations_no_op_on_non_windows(self):
+        WindowsDrive.set_label("Z", r"\\example\share", refresh=True)
+        WindowsDrive.remove_label(r"\\example\share")
+
+
 @unittest.skipUnless(sys.platform == "win32", "Native Windows API mocks")
 class WindowsMappingSafetyTests(unittest.TestCase):
     def setUp(self):
         self.mapping = Mapping("Z", 8766, "mc-" + secrets.token_hex(16))
+
+    def test_label_uses_exact_hkcu_key_and_refreshes_only_the_drive(self):
+        import winreg
+        from win32com.shell import shell, shellcon
+
+        path = explorer_mount_point_key(self.mapping.explorer_remote)
+        with patch.object(winreg, "CreateKeyEx") as create, \
+                patch.object(winreg, "QueryValueEx", side_effect=[FileNotFoundError, ("McClaude", winreg.REG_SZ)]), \
+                patch.object(winreg, "SetValueEx") as write, patch.object(shell, "SHChangeNotify") as notify:
+            WindowsDrive.set_label("Z", self.mapping.explorer_remote, refresh=False)
+            WindowsDrive.set_label("Z", self.mapping.explorer_remote, refresh=False)
+            create.assert_called_with(winreg.HKEY_CURRENT_USER, path, access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE)
+            write.assert_called_once_with(create.return_value.__enter__.return_value, "_LabelFromReg", 0,
+                                          winreg.REG_SZ, "McClaude")
+            notify.assert_called_once_with(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_PATHW | shellcon.SHCNF_FLUSHNOWAIT,
+                                           "Z:\\", None)
+        with patch.object(winreg, "DeleteKey", side_effect=FileNotFoundError) as remove:
+            WindowsDrive.remove_label(self.mapping.explorer_remote)
+            remove.assert_called_once_with(winreg.HKEY_CURRENT_USER, path)
 
     def test_detects_replacement_before_calling_native_cancel(self):
         import win32wnet
