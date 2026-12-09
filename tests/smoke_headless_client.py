@@ -200,9 +200,12 @@ def main():
                 fixture_label_keys.add(key)
                 return key
 
-            def check_label(path):
+            def check_label_value(path):
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
                     assert winreg.QueryValueEx(key, "_LabelFromReg") == ("McClaude", winreg.REG_SZ)
+
+            def check_label(path):
+                check_label_value(path)
                 # Read the shell's display name in a fresh process for each mapping.
                 command = (
                     "import sys; from win32com.shell import shell, shellcon; "
@@ -272,13 +275,7 @@ def main():
                 check_label(old_key)
                 assert cli("unmount")["mount"] == "unmounted"
                 assert not WindowsDrive.target(drive)
-                try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key) as key:
-                        winreg.QueryValueEx(key, "_LabelFromReg")
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise AssertionError("Disposable Explorer label value remains after unmount.")
+                check_label_value(old_key)
                 assert cli("mount")["mount"] == "mounted"
                 new_key = label_key()
                 assert new_key != old_key
@@ -287,11 +284,13 @@ def main():
                     print("Observed the same root PIDL for two distinct mappings on the drive letter", flush=True)
                 # This observer process can retain the letter's previous shell cache.
                 observe_label_repair(new_key)
-                print("PASS native reconnect, existing Shell observer refresh and exact-value cleanup", flush=True)
+                print("PASS native reconnect, existing Shell observer refresh and independent exact labels", flush=True)
 
                 asyncio.run(dashboard(bundle["McclaudeApp"], explicit=True))
                 assert cli("daemon", "status")["daemon"] == "stopped"
                 assert not WindowsDrive.target(drive)
+                check_label_value(old_key)
+                check_label_value(new_key)
                 print("PASS reopened dashboard attached to the daemon and explicit quit unmounted it", flush=True)
 
                 with socket.socket() as new_address:
@@ -308,13 +307,14 @@ def main():
                     while not (root / "runtime" / "endpoint.json").is_file() and time.monotonic() < deadline:
                         time.sleep(0.05)
                     assert_fixture_process(cli("mount")["pid"], crashed)
-                    label_key(crash_port)
+                    crash_key = label_key(crash_port)
                 finally:
                     crashed.kill()  # The fixture owns this exact process.
                     crashed.wait(timeout=5)
                 assert cli("daemon", "status")["mount"] == "orphaned"
                 assert cli("daemon", "stop")["mount"] == "unmounted"
                 assert not WindowsDrive.target(drive)
+                check_label_value(crash_key)
                 print("PASS CLI stop cleans the exact mapping after a daemon crash", flush=True)
 
                 with socket.socket() as new_address:
@@ -360,7 +360,12 @@ def main():
                 assert not WindowsDrive.target(drive), "Disposable mapping remains after smoke cleanup."
                 for path in fixture_label_keys:
                     with suppress(FileNotFoundError):
-                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path,
+                                            access=winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                            # Remove the test's own disposable value during teardown.
+                            with suppress(FileNotFoundError):
+                                if winreg.QueryValueEx(key, "_LabelFromReg") == ("McClaude", winreg.REG_SZ):
+                                    winreg.DeleteValue(key, "_LabelFromReg")
                             subkeys, values, _ = winreg.QueryInfoKey(key)
                         if not subkeys and not values:
                             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)

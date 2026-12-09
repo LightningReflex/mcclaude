@@ -202,10 +202,9 @@ def _inspect_daemon() -> dict:
 
 
 def _stopped_status() -> dict:
-    service = MountService(DAEMON_RUNTIME, windows_logon())
     return {
         "ok": True, "daemon": "stopped", "pid": None,
-        **service.stopped_label_status(service.status(True)),
+        **MountService(DAEMON_RUNTIME, windows_logon()).status(True),
     }
 
 
@@ -280,10 +279,6 @@ def daemon_stop() -> dict:
         result = _stopped_status()
         if result["mount"] not in {"unmounted", "unsupported"}:
             raise DaemonError("mapping_cleanup_pending", "Could not verify mapping cleanup after stop.", state=result)
-        if "warnings" in outcome:
-            warnings = {warning["code"]: warning for warning in outcome["warnings"]}
-            warnings.update((warning["code"], warning) for warning in result.get("warnings", []))
-            result["warnings"] = list(warnings.values())
         return {**result, "webdav": outcome.get("webdav", "drained")}
 
 
@@ -426,13 +421,12 @@ class ControlServer(socketserver.ThreadingTCPServer):
         reply = result
         stop = False
         drains = ()
-        force_label = None
+        mapping = None
         try:
             if action == "mount":
-                mapping = self.mount_service.mount(update_label=False)
-                force_label = mapping.explorer_remote
+                mapping = self.mount_service.mount()
             else:
-                self.mount_service.unmount(update_label=False)
+                self.mount_service.unmount()
                 drains = tuple(self.mount_service.drains)
             reply = {**result, **self.mount_service.status(True)}
             stop = action == "stop"
@@ -444,8 +438,8 @@ class ControlServer(socketserver.ThreadingTCPServer):
         finally:
             self.operation_name = None
             self.operation.release()
-        if reply["ok"]:
-            self.mount_service.label_status(reply, force=force_label, retry_expired=action != "mount")
+        if reply["ok"] and mapping is not None:
+            self.mount_service.label_status(reply, committed=mapping)
         if drains:
             drained = wait_dav_drains(drains, time.monotonic() + DAV_SHUTDOWN_GRACE)
             if stop:
