@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Callable
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal
@@ -261,10 +262,7 @@ class MainScreen(Screen):
         if bid == "quit-btn":
             self.app.action_quit()
         elif bid == "quit-unmount-btn":
-            def confirm(confirmed: bool | None) -> None:
-                if confirmed:
-                    self._start_daemon_action("quit")
-            self.app.push_screen(QuitConfirmModal(), confirm)
+            self.app.push_screen(QuitConfirmModal(on_confirm=lambda: self._start_daemon_action("quit")))
         elif bid == "mount-btn":
             self._start_daemon_action("unmount" if self._mount_state in {"mounted", "recovery_required"} else "mount")
         elif bid == "refresh-btn":
@@ -313,9 +311,17 @@ class MainScreen(Screen):
             return
         self._action_pending = True
         self._quit_in_progress = action == "quit"
-        self.query_one("#mount-btn", Button).disabled = True
-        self.query_one("#mount-status", Static).update("Working with the daemon...")
-        self.manage_daemon(action)
+        mount_button = self.query_one("#mount-btn", Button)
+        was_disabled = mount_button.disabled
+        mount_button.disabled = True
+        status = self.query_one("#mount-status", Static)
+        status.update("Working with the daemon...")
+        try:
+            self.manage_daemon(action)
+        except Exception:
+            self._action_pending = self._quit_in_progress = False
+            mount_button.disabled = was_disabled
+            status.update("[red]Could not start the daemon action. Try again.[/red]")
 
     @work(thread=True)
     def manage_daemon(self, action: str) -> None:
@@ -531,8 +537,9 @@ class QuitConfirmModal(ModalScreen[bool]):
     }
     """
 
-    def __init__(self, *, warning: str | None = None):
+    def __init__(self, *, on_confirm: Callable[[], None] | None = None, warning: str | None = None):
         super().__init__()
+        self._on_confirm = on_confirm
         self.warning = warning
 
     def compose(self) -> ComposeResult:
@@ -553,7 +560,11 @@ class QuitConfirmModal(ModalScreen[bool]):
             if event.button.id == "close-after-shutdown":
                 self.dismiss(True)
         else:
-            self.dismiss(event.button.id == "confirm-quit")
+            confirmed = event.button.id == "confirm-quit"
+            if confirmed and self._on_confirm is not None:
+                # Arm the dashboard's quit guard before Textual pops the modal.
+                self._on_confirm()
+            self.dismiss(confirmed)
 
 
 class McclaudeApp(App):
