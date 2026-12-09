@@ -23,16 +23,13 @@ from wsgidav.wsgidav_app import WsgiDAVApp
 from api import McclaudeAPI
 from config import ConfigError, load_config, write_private_json
 from drive import DAV_PORT, McclaudeDAVProvider
+from explorer_labels import EXPLORER_DRIVE_LABEL, EXPLORER_LABEL_VALUE, ExplorerLabels, explorer_mount_point_key
 
 
 DAV_SHUTDOWN_GRACE = 3
 RELAY_PROBE_TIMEOUT = 3
 RELAY_PROBE_PROCESS_TIMEOUT = RELAY_PROBE_TIMEOUT - 0.5
 RELAY_REFRESH_INTERVAL = 15
-EXPLORER_MOUNT_POINTS = r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2"
-EXPLORER_LABEL_VALUE = "_LabelFromReg"
-EXPLORER_DRIVE_LABEL = "McClaude"
-_LABEL_TARGET = re.compile(r"\\\\127\.0\.0\.1@([1-9][0-9]{0,4})\\mc-[0-9a-f]{32}")
 
 
 class DaemonError(Exception):
@@ -116,24 +113,6 @@ def read_mapping(journal: Path) -> Mapping | None:
     raise DaemonError("mapping_state_invalid", "Could not safely read the McClaude mapping journal.")
 
 
-def explorer_mount_point_key(target: str) -> str:
-    return EXPLORER_MOUNT_POINTS + "\\" + target.rstrip("\\").replace("\\", "#")
-
-
-def _read_label_targets(journal: Path) -> set[str]:
-    try:
-        entries = json.loads(journal.read_text(encoding="utf-8"))["targets"]
-    except FileNotFoundError:
-        return set()
-    if not isinstance(entries, list):
-        raise ValueError
-    for entry in entries:
-        match = _LABEL_TARGET.fullmatch(entry)
-        if match is None or int(match[1]) > 65535:
-            raise ValueError
-    return set(entries)
-
-
 class WindowsDrive:
     """Inspect drive letters without opening their files or contacting their servers."""
 
@@ -199,7 +178,20 @@ class WindowsDrive:
                 ) from None
 
     @staticmethod
-    def set_label(drive: str, target: str, *, refresh: bool) -> None:
+    def has_label(target: str) -> bool:
+        if sys.platform != "win32":
+            return False
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, explorer_mount_point_key(target),
+                                access=winreg.KEY_QUERY_VALUE) as key:
+                return winreg.QueryValueEx(key, EXPLORER_LABEL_VALUE) == (EXPLORER_DRIVE_LABEL, winreg.REG_SZ)
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def set_label(target: str) -> None:
         if sys.platform != "win32":
             return
         import winreg
@@ -209,19 +201,31 @@ class WindowsDrive:
             try:
                 current = winreg.QueryValueEx(key, EXPLORER_LABEL_VALUE)
             except FileNotFoundError:
-                current = None
-            changed = current != (EXPLORER_DRIVE_LABEL, winreg.REG_SZ)
-            if changed:
                 winreg.SetValueEx(key, EXPLORER_LABEL_VALUE, 0, winreg.REG_SZ, EXPLORER_DRIVE_LABEL)
-        if changed or refresh:
-            import pywintypes
-            from win32com.shell import shell, shellcon
+            else:
+                if current != (EXPLORER_DRIVE_LABEL, winreg.REG_SZ):
+                    raise PermissionError("An Explorer label already exists for this target.")
 
-            try:
-                shell.SHChangeNotify(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_PATHW | shellcon.SHCNF_FLUSHNOWAIT,
-                                     f"{drive}:\\", None)
-            except pywintypes.error as exc:
-                raise OSError("Could not notify Explorer of the drive label change.") from exc
+    def notify_label(self, mapping: Mapping) -> bool:
+        if sys.platform != "win32":
+            return False
+        from win32com.shell import shell, shellcon
+
+        if not mapping.matches(self.target(mapping.drive)):
+            return False
+        item, _ = shell.SHILCreateFromPath(f"{mapping.drive}:\\", 0)
+        # Revalidate after resolving the item and dispatch with its captured ID.
+        if not mapping.matches(self.target(mapping.drive)):
+            return False
+        shell.SHChangeNotify(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_IDLIST | shellcon.SHCNF_FLUSHNOWAIT,
+                             item, None)
+        return True
+
+    @staticmethod
+    def active_logons() -> set[str]:
+        import win32security
+
+        return {str(logon) for logon in win32security.LsaEnumerateLogonSessions()}
 
     @staticmethod
     def remove_label(target: str) -> None:
@@ -230,8 +234,10 @@ class WindowsDrive:
         import winreg
 
         try:
-            # Only the recorded opaque endpoint is ours. Use non-recursive deletion.
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, explorer_mount_point_key(target))
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, explorer_mount_point_key(target),
+                                access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+                if winreg.QueryValueEx(key, EXPLORER_LABEL_VALUE) == (EXPLORER_DRIVE_LABEL, winreg.REG_SZ):
+                    winreg.DeleteValue(key, EXPLORER_LABEL_VALUE)
         except FileNotFoundError:
             pass
 
@@ -317,10 +323,8 @@ class MountService:
     def __init__(self, runtime: Path, logon: str, *, probe_entry: Path | None = None):
         self.journal = runtime / f"mapping-{logon}.json"
         self.pending = runtime / f"pending-mapping-{logon}.json"
-        # HKCU survives logoff. The single daemon owner of this runtime can
-        # clean up labels recorded by a daemon in an earlier logon.
         self.label_journal = runtime / "explorer-labels.json"
-        self.label_warnings: list[dict[str, str]] = []
+        self.labels = ExplorerLabels(self.label_journal, logon)
         self.probe_entry = probe_entry or Path(__file__).with_name("cli.py")
         self.native = WindowsDrive() if sys.platform == "win32" else None
         self.server = None
@@ -331,15 +335,56 @@ class MountService:
         self.drains = []
 
     def has_mapping_state(self) -> bool:
-        for path in (self.journal, self.pending, self.label_journal):
+        for path in (self.journal, self.pending):
             try:
                 path.lstat()
             except FileNotFoundError:
                 continue
             return True
-        return False
+        if sys.platform != "win32":
+            return False
+        try:
+            self.label_journal.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # Let the label worker report inaccessible state.
+        return True
+
+    def _label_mappings(self):
+        return read_mapping(self.journal), read_mapping(self.pending)
+
+    def label_status(self, result: dict, *, force=None, retry_expired=False) -> dict:
+        if self.native is not None:
+            warnings = self.labels.reconcile(self.native, self._label_mappings,
+                                             force=force, retry_expired=retry_expired)
+            if warnings:
+                result["warnings"] = warnings
+            else:
+                result.pop("warnings", None)
+        return result
+
+    def stopped_label_status(self, result: dict) -> dict:
+        if self.native is not None:
+            try:
+                active = read_mapping(self.journal)
+            except DaemonError:
+                active = None
+            warnings = self.labels.stopped_warnings(active.explorer_remote if active else None)
+            if warnings:
+                result["warnings"] = warnings
+        return result
 
     def status(self, same_logon: bool, *, reconcile_labels=False) -> dict:
+        result = self._mapping_status(same_logon)
+        if same_logon and self.native is not None:
+            if reconcile_labels:
+                return self.label_status(result)
+            if self.labels.warnings:
+                result["warnings"] = self.labels.warnings
+        return result
+
+    def _mapping_status(self, same_logon: bool) -> dict:
         result = {"configured": False, "drive": "M:", "dav_port": None, "mount": "unmounted", "relay": "unchecked"}
         saved = None
         try:
@@ -362,15 +407,12 @@ class MountService:
         if pending and pending != mapping:
             return {**result, "mount": "recovery_required"}
         if mapping is None:
-            self._label_status(result, reconcile_labels)
             return {**result, "mount": "draining" if self.draining() else "unmounted"}
         result.update(drive=f"{mapping.drive}:", dav_port=mapping.port)
         try:
             target = self.native.target(mapping.drive)
-        except DaemonError:
-            self._label_status(result, reconcile_labels, mapping)
+        except Exception:
             return {**result, "mount": "unknown"}
-        self._label_status(result, reconcile_labels, mapping, target)
         if not target:
             return {**result, "mount": "mapping_lost"}
         if not mapping.matches(target):
@@ -382,49 +424,6 @@ class MountService:
             result.update(check.status())
         state = "mounted" if saved == self.active_settings else "config_changed"
         return {**result, "mount": state}
-
-    def _label_status(self, result: dict, reconcile: bool, mapping: Mapping | None = None, target: str = "") -> None:
-        if reconcile:
-            self._reconcile_labels(mapping, target)
-        if self.label_warnings:
-            result["warnings"] = self.label_warnings
-
-    def _reconcile_labels(self, mapping: Mapping | None = None, target: str = "", *, refresh=False) -> None:
-        refresh = refresh or any(warning["code"] == "explorer_label_unavailable" for warning in self.label_warnings)
-        warnings = self.label_warnings = []
-        current = mapping.explorer_remote if mapping and mapping.matches(target) else None
-        try:
-            recorded = _read_label_targets(self.label_journal)
-            remaining = recorded.copy()
-            for entry in sorted(recorded):
-                if mapping and entry == mapping.explorer_remote:
-                    continue
-                try:
-                    self.native.remove_label(entry)
-                except OSError:
-                    if not warnings:
-                        warnings.append({"code": "explorer_label_cleanup_pending",
-                                         "message": "Explorer label cleanup is pending"})
-                else:
-                    remaining.remove(entry)
-            if current:
-                remaining.add(current)
-            if remaining != recorded:
-                # Persist ownership before creating the label so cleanup can resume after a crash.
-                if remaining:
-                    write_private_json(self.label_journal, {"targets": sorted(remaining)})
-                else:
-                    self.label_journal.unlink(missing_ok=True)
-        except (OSError, ValueError, TypeError, KeyError):
-            warnings.append({"code": "explorer_label_state_unavailable",
-                             "message": "Could not access the Explorer label journal"})
-            return
-        if current:
-            try:
-                self.native.set_label(mapping.drive, current, refresh=refresh)
-            except (OSError, ImportError):
-                warnings.append({"code": "explorer_label_unavailable",
-                                 "message": "Could not apply or refresh the McClaude label in Explorer"})
 
     def refresh_relay(self) -> None:
         """Refresh asynchronously while preserving the previous result until it completes."""
@@ -460,7 +459,7 @@ class MountService:
             raise DaemonError("relay_timeout", "Relay readiness check timed out.", state=state)
         raise DaemonError("relay_unavailable", "Could not list servers. Check the relay URL, token, and connection.", state=state)
 
-    def mount(self) -> None:
+    def mount(self, *, update_label=True) -> Mapping:
         if self.native is None:
             raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
         if self.draining():
@@ -483,14 +482,9 @@ class MountService:
             self._resume_mapping(previous, settings, readiness, owned)
         else:
             mapping = self._replace_mapping(previous, settings, readiness)
-        try:
-            target = self.native.target(mapping.drive)
-        except DaemonError:
-            self._reconcile_labels(mapping)
-            self.label_warnings.append({"code": "explorer_label_unavailable",
-                                        "message": "Could not verify the Windows mapping for Explorer labeling"})
-        else:
-            self._reconcile_labels(mapping, target, refresh=True)
+        if update_label:
+            self.label_status({}, force=mapping.explorer_remote)
+        return mapping
 
     def _resume_mapping(self, mapping: Mapping, settings: MountConfig, readiness: RelayCheck, owned: bool) -> None:
         if self.server and self.thread.is_alive():
@@ -614,7 +608,7 @@ class MountService:
         thread.start()
         return server, thread
 
-    def unmount(self) -> None:
+    def unmount(self, *, update_label=True) -> None:
         if self.native:
             # When a crash interrupted a replacement, both exact UNCs may
             # belong to us. Keep each intent until its cleanup is verified.
@@ -627,8 +621,9 @@ class MountService:
             if active:
                 self._remove_mapping(active)
                 self.journal.unlink(missing_ok=True)
-            self._reconcile_labels()
         self._stop_dav()
+        if update_label:
+            self.label_status({}, retry_expired=True)
 
     def _retire(self, server) -> None:
         server.wsgi_app = _offline_dav

@@ -202,9 +202,10 @@ def _inspect_daemon() -> dict:
 
 
 def _stopped_status() -> dict:
+    service = MountService(DAEMON_RUNTIME, windows_logon())
     return {
         "ok": True, "daemon": "stopped", "pid": None,
-        **MountService(DAEMON_RUNTIME, windows_logon()).status(True),
+        **service.stopped_label_status(service.status(True)),
     }
 
 
@@ -280,7 +281,9 @@ def daemon_stop() -> dict:
         if result["mount"] not in {"unmounted", "unsupported"}:
             raise DaemonError("mapping_cleanup_pending", "Could not verify mapping cleanup after stop.", state=result)
         if "warnings" in outcome:
-            result["warnings"] = outcome["warnings"]
+            warnings = {warning["code"]: warning for warning in outcome["warnings"]}
+            warnings.update((warning["code"], warning) for warning in result.get("warnings", []))
+            result["warnings"] = list(warnings.values())
         return {**result, "webdav": outcome.get("webdav", "drained")}
 
 
@@ -395,9 +398,10 @@ class ControlServer(socketserver.ThreadingTCPServer):
                             "mount": "draining" if self.mount_service.draining() else "unmounted"}, False
                 if same_logon:
                     self.mount_service.refresh_relay()
-                return {**result, **self.mount_service.status(same_logon, reconcile_labels=True)}, False
+                reply = {**result, **self.mount_service.status(same_logon)}
             finally:
                 self.operation.release()
+            return self.mount_service.label_status(reply) if same_logon else reply, False
 
         outcome = {}
         done = threading.Event()
@@ -422,11 +426,13 @@ class ControlServer(socketserver.ThreadingTCPServer):
         reply = result
         stop = False
         drains = ()
+        force_label = None
         try:
             if action == "mount":
-                self.mount_service.mount()
+                mapping = self.mount_service.mount(update_label=False)
+                force_label = mapping.explorer_remote
             else:
-                self.mount_service.unmount()
+                self.mount_service.unmount(update_label=False)
                 drains = tuple(self.mount_service.drains)
             reply = {**result, **self.mount_service.status(True)}
             stop = action == "stop"
@@ -438,6 +444,8 @@ class ControlServer(socketserver.ThreadingTCPServer):
         finally:
             self.operation_name = None
             self.operation.release()
+        if reply["ok"]:
+            self.mount_service.label_status(reply, force=force_label, retry_expired=action != "mount")
         if drains:
             drained = wait_dav_drains(drains, time.monotonic() + DAV_SHUTDOWN_GRACE)
             if stop:

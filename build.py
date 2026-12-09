@@ -16,7 +16,7 @@ MCP_DIR = ROOT / "mcp-server"
 CLIENT_DIR = ROOT / "user-client"
 DIST_DIR = ROOT / "dist"
 
-MODULES = ["crypto", "config", "installer", "api", "drive", "mount_service", "daemon", "tui", "cli"]
+MODULES = ["crypto", "config", "installer", "api", "drive", "explorer_labels", "mount_service", "daemon", "tui", "cli"]
 
 HEADER = '''
 """

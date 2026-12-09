@@ -92,6 +92,53 @@ async def dashboard(app_type, *, explicit=False):
             await pilot.press("q")
 
 
+def check_shell_refresh(drive, reconcile):
+    """Observe the drive change in an already-open, hidden Shell subscriber."""
+    import win32api
+    import win32con
+    import win32gui
+    from win32com.shell import shell, shellcon
+
+    path = f"{drive}:\\"
+    item, _ = shell.SHILCreateFromPath(path, 0)
+    message = win32con.WM_APP + 1
+    received = False
+
+    def on_update(*_args):
+        nonlocal received
+        received = True
+        return 0
+
+    window = win32gui.WNDCLASS()
+    window.hInstance = win32api.GetModuleHandle(None)
+    window.lpszClassName = "McClaudeHeadlessShellObserver"
+    window.lpfnWndProc = {message: on_update}
+    atom = win32gui.RegisterClass(window)
+    hwnd = win32gui.CreateWindow(atom, "", 0, 0, 0, 0, 0, 0, 0, window.hInstance, None)
+    try:
+        registration = shell.SHChangeNotifyRegister(
+            hwnd, shellcon.SHCNRF_ShellLevel | shellcon.SHCNRF_NewDelivery,
+            shellcon.SHCNE_UPDATEITEM, message, (item, False),
+        )
+        assert registration, "The hidden shell observer could not subscribe to the disposable drive."
+        try:
+            result, _ = shell.SHGetFileInfo(path, 0, shellcon.SHGFI_DISPLAYNAME)
+            assert result
+            reconcile()
+            deadline = time.monotonic() + 5
+            while not received and time.monotonic() < deadline:
+                win32gui.PumpWaitingMessages()
+                time.sleep(0.01)
+            assert received, "The existing shell subscriber received no drive update."
+            result, info = shell.SHGetFileInfo(path, 0, shellcon.SHGFI_DISPLAYNAME)
+            assert result and info[3] == f"McClaude ({drive}:)", info
+        finally:
+            shell.SHChangeNotifyDeregister(registration)
+    finally:
+        win32gui.DestroyWindow(hwnd)
+        win32gui.UnregisterClass(atom, window.hInstance)
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("The native WebDAV smoke requires Windows.")
@@ -142,11 +189,15 @@ def main():
                 assert code == 0, (args, result)
                 return result
 
-            def label_key():
+            fixture_label_keys = set()
+
+            def label_key(expected_port=port):
                 target = WindowsDrive.target(drive)
                 mapping = read_mapping(root / "runtime" / f"mapping-{windows_logon()}.json")
-                assert mapping and mapping.port == port and mapping.matches(target)
-                return explorer_mount_point_key(mapping.explorer_remote)
+                assert mapping and mapping.port == expected_port and mapping.matches(target)
+                key = explorer_mount_point_key(mapping.explorer_remote)
+                fixture_label_keys.add(key)
+                return key
 
             def check_label(path):
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
@@ -180,7 +231,11 @@ def main():
                 check_label(old_key)
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key, access=winreg.KEY_SET_VALUE) as key:
                     winreg.DeleteValue(key, "_LabelFromReg")
-                assert not cli("daemon", "status").get("warnings")
+
+                def reconcile():
+                    assert not cli("daemon", "status").get("warnings")
+
+                check_shell_refresh(drive, reconcile)
                 check_label(old_key)
                 assert cli("daemon", "start")["pid"] == mounted["pid"]
                 mapped_root = Path(f"{drive}:\\")
@@ -212,15 +267,17 @@ def main():
                 assert cli("unmount")["mount"] == "unmounted"
                 assert not WindowsDrive.target(drive)
                 try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key):
-                        raise AssertionError("Disposable Explorer label key remains after unmount.")
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key) as key:
+                        winreg.QueryValueEx(key, "_LabelFromReg")
                 except FileNotFoundError:
                     pass
+                else:
+                    raise AssertionError("Disposable Explorer label value remains after unmount.")
                 assert cli("mount")["mount"] == "mounted"
                 new_key = label_key()
                 assert new_key != old_key
                 check_label(new_key)
-                print("PASS native reconnect, Explorer label reconciliation and exact-key cleanup", flush=True)
+                print("PASS native reconnect, existing Shell observer refresh and exact-value cleanup", flush=True)
 
                 asyncio.run(dashboard(bundle["McclaudeApp"], explicit=True))
                 assert cli("daemon", "status")["daemon"] == "stopped"
@@ -229,7 +286,8 @@ def main():
 
                 with socket.socket() as new_address:
                     new_address.bind(("127.0.0.1", 0))
-                    save_config({**config, "dav_port": new_address.getsockname()[1]})
+                    crash_port = new_address.getsockname()[1]
+                    save_config({**config, "dav_port": crash_port})
                 crashed = subprocess.Popen(
                     [sys.executable, str(BUNDLE), "_serve"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -240,6 +298,7 @@ def main():
                     while not (root / "runtime" / "endpoint.json").is_file() and time.monotonic() < deadline:
                         time.sleep(0.05)
                     assert_fixture_process(cli("mount")["pid"], crashed)
+                    label_key(crash_port)
                 finally:
                     crashed.kill()  # The fixture owns this exact process.
                     crashed.wait(timeout=5)
@@ -253,6 +312,7 @@ def main():
                     slow_port = new_address.getsockname()[1]
                 save_config({**config, "dav_port": slow_port})
                 cli("mount")
+                label_key(slow_port)
                 mapping = read_mapping(root / "runtime" / f"mapping-{windows_logon()}.json")
                 entered, release = threading.Event(), threading.Event()
                 relay.read_stall = (entered, release)
@@ -288,6 +348,12 @@ def main():
                 relay.shutdown()
                 assert code == 0 and outcome["mount"] == "unmounted", outcome
                 assert not WindowsDrive.target(drive), "Disposable mapping remains after smoke cleanup."
+                for path in fixture_label_keys:
+                    with suppress(FileNotFoundError):
+                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                            subkeys, values, _ = winreg.QueryInfoKey(key)
+                        if not subkeys and not values:
+                            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
 
 
 if __name__ == "__main__":
