@@ -17,6 +17,8 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
+import static com.mcclaude.plugin.handlers.UnicodeSimpleFold.fold;
+
 final class ConsoleBuffer {
     static final int CAPACITY = 500;
     static final int MAX_MESSAGE = 8192;
@@ -70,6 +72,7 @@ final class ConsoleBuffer {
     record Page(String streamId, List<Entry> entries, long nextCursor, Long oldest, Long newest, Gap gap, boolean hasMore) {}
     record Legacy(List<String> lines, int total) {}
     record Reply(String status, Page page) {}
+    record Completion(Reply outcome, boolean deliver) {}
     static final class CursorUnavailable extends IllegalArgumentException {
         CursorUnavailable() {
             super("Cursor is outside this console stream. Read again from cursor 0.");
@@ -82,7 +85,7 @@ final class ConsoleBuffer {
         final String client;
         final long deadline;
         final Filter filter;
-        final CompletableFuture<Reply> reply = new CompletableFuture<>();
+        final CompletableFuture<Completion> reply = new CompletableFuture<>();
         long scanned;
         ScheduledFuture<?> timer;
         ScheduledFuture<?> delivery;
@@ -141,14 +144,14 @@ final class ConsoleBuffer {
         synchronized (this) {
             connections.clear();
             cancelled = List.copyOf(waiters.values());
-            cancelled.forEach(this::remove);
+            cancelled.forEach(this::abandon);
             if (capture != null) {
                 capture = null;
                 deadlines.shutdownNow();
                 deliveries.shutdownNow();
             }
         }
-        cancelled.forEach(waiter -> waiter.reply.complete(new Reply("cancelled", null)));
+        cancelled.forEach(ConsoleBuffer::completeAbandoned);
     }
 
     synchronized void open(Object connection) {
@@ -162,9 +165,9 @@ final class ConsoleBuffer {
         synchronized (this) {
             connections.remove(connection);
             cancelled = waiters.values().stream().filter(waiter -> waiter.key.connection.equals(connection)).toList();
-            cancelled.forEach(this::remove);
+            cancelled.forEach(this::abandon);
         }
-        cancelled.forEach(waiter -> waiter.reply.complete(new Reply("cancelled", null)));
+        cancelled.forEach(ConsoleBuffer::completeAbandoned);
     }
 
     void cancel(Object connection, String requestId) {
@@ -172,11 +175,11 @@ final class ConsoleBuffer {
         synchronized (this) {
             waiter = waiters.get(new Key(connection, requestId));
             if (waiter != null) {
-                remove(waiter);
+                abandon(waiter);
             }
         }
         if (waiter != null) {
-            waiter.reply.complete(new Reply("cancelled", null));
+            completeAbandoned(waiter);
         }
     }
 
@@ -246,29 +249,33 @@ final class ConsoleBuffer {
         return new Legacy(result, total);
     }
 
-    synchronized CompletableFuture<Reply> await(Object connection, String requestId, String client,
+    synchronized CompletableFuture<Completion> await(Object connection, String requestId, String client,
                                                  long cursor, int limit, Filter filter, String stream, int timeoutMs) {
         if (!connections.contains(connection)) {
-            return CompletableFuture.completedFuture(new Reply("cancelled", null));
+            return CompletableFuture.completedFuture(new Completion(new Reply("cancelled", null), false));
         }
         validateCursor(cursor, stream);
         Page page = page(cursor, limit, filter);
         if (!page.entries.isEmpty() || page.gap != null) {
-            return CompletableFuture.completedFuture(new Reply("ready", page));
+            return immediate("ready", page);
         }
         if (timeoutMs == 0) {
-            return CompletableFuture.completedFuture(new Reply("timeout", page));
+            return immediate("timeout", page);
         }
         Key key = new Key(connection, requestId);
         if (waiters.containsKey(key) || waiters.size() >= MAX_WAITERS
                 || waiters.values().stream().filter(waiter -> waiter.client.equals(client)).count() >= MAX_CLIENT_WAITERS) {
-            return CompletableFuture.completedFuture(new Reply("busy", null));
+            return immediate("busy", null);
         }
         long duration = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         Waiter waiter = new Waiter(key, client, page.nextCursor, clock.getAsLong() + duration, filter);
         waiters.put(key, waiter);
         waiter.timer = deadlines.schedule(() -> expire(waiter), duration, TimeUnit.NANOSECONDS);
         return waiter.reply;
+    }
+
+    private static CompletableFuture<Completion> immediate(String status, Page page) {
+        return CompletableFuture.completedFuture(new Completion(new Reply(status, page), true));
     }
 
     private synchronized void expire(Waiter waiter) {
@@ -296,7 +303,18 @@ final class ConsoleBuffer {
             }
             remove(waiter);
         }
-        waiter.reply.complete(waiter.terminal);
+        waiter.reply.complete(new Completion(waiter.terminal, true));
+    }
+
+    private void abandon(Waiter waiter) {
+        if (waiter.terminal == null) {
+            waiter.terminal = new Reply("cancelled", null);
+        }
+        remove(waiter);
+    }
+
+    private static void completeAbandoned(Waiter waiter) {
+        waiter.reply.complete(new Completion(waiter.terminal, false));
     }
 
     private void remove(Waiter waiter) {
@@ -343,10 +361,4 @@ final class ConsoleBuffer {
         return text.substring(0, Character.isHighSurrogate(text.charAt(limit - 1)) ? limit - 1 : limit);
     }
 
-    private static String fold(String text) {
-        StringBuilder result = new StringBuilder(text.length());
-        text.codePoints().forEach(cp -> result.appendCodePoint(cp >= 0xD800 && cp <= 0xDFFF
-                ? 0xFFFD : Character.toLowerCase(Character.toUpperCase(cp))));
-        return result.toString();
-    }
 }

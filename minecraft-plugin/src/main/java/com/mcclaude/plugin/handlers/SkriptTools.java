@@ -3,7 +3,6 @@ package com.mcclaude.plugin.handlers;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcclaude.plugin.McClaudePlugin;
-import com.mcclaude.plugin.WebSocketClient;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
@@ -16,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 public final class SkriptTools {
     private record Availability(SkriptFiles files, Map<String, String> unavailable) {}
@@ -61,8 +61,9 @@ public final class SkriptTools {
         return apiUnavailable ? new SkriptSupport(support.version(), true, "skript_api_unavailable") : support;
     }
 
-    public void pause() {
+    public void shutdown() {
         operations.pause();
+        closeRuntime();
     }
 
     private void closeRuntime() {
@@ -73,7 +74,7 @@ public final class SkriptTools {
         }
     }
 
-    public void handle(String id, String type, JsonObject data, WebSocketClient client) {
+    public void handle(String type, JsonObject data, Consumer<JsonObject> reply) {
         CompletableFuture<JsonObject> response;
         if (type.equals("get_server_capabilities")) {
             String active = operations.active();
@@ -93,7 +94,7 @@ public final class SkriptTools {
                 Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
                 result = SkriptManager.failure(cause);
             }
-            client.sendResult(id, result);
+            reply.accept(result);
         });
     }
 

@@ -40,6 +40,15 @@ interface PendingRequest {
 const plugins = new Map<string, PluginConnection>();
 const REQUEST_TIMEOUT = 30000;
 
+function retireRequests(plugin: PluginConnection, reason: string) {
+  for (const pending of plugin.pendingRequests.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason));
+  }
+  plugin.pendingRequests.clear();
+  plugin.activeStream = null;
+}
+
 // ── Express app ────────────────────────────────────────────────────
 
 const app = express();
@@ -202,11 +211,15 @@ wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supp
     activeStream: null,
   };
 
+  if (previous) {
+    retireRequests(previous, "Connection replaced before the response. The operation may have run.");
+  }
   plugins.set(id, plugin);
   previous?.ws.close(4008, "Socket replaced by its owner");
   log.info("Plugin connected:", serverName, `(${id.slice(0, 8)}, token: ${tokenHash.slice(0, 8)})`);
 
   ws.on("message", (raw, isBinary) => {
+    if (plugins.get(id) !== plugin) return;
     if (isBinary) {
       if (plugin.activeStream) {
         plugin.activeStream.chunks.push(raw as Buffer);
@@ -254,12 +267,7 @@ wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supp
   });
 
   ws.on("close", () => {
-    for (const [, p] of plugin.pendingRequests) {
-      clearTimeout(p.timer);
-      p.reject(new Error("Connection closed before the response. The operation may have run."));
-    }
-    plugin.pendingRequests.clear();
-    plugin.activeStream = null;
+    retireRequests(plugin, "Connection closed before the response. The operation may have run.");
     if (plugins.get(id) === plugin) plugins.delete(id);
     log.info("Plugin disconnected:", serverName);
   });

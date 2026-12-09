@@ -186,6 +186,57 @@ class ConsoleBufferTest {
     }
 
     @Test
+    void abandonmentSuppressesDeliveryWithoutReplacingTheSelectedOutcome() throws Exception {
+        for (String action : List.of("cancel", "close", "stop")) {
+            assertAbandonedOutcome(action, false);
+            assertAbandonedOutcome(action, true);
+        }
+    }
+
+    private void assertAbandonedOutcome(String action, boolean expired) throws Exception {
+        AtomicLong clock = new AtomicLong();
+        var ring = new ConsoleBuffer(clock::get, 0);
+        var source = ring.start();
+        ring.open(connection);
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            ring.await(connection, "blocker", "a", 0, 50, ALL, null, 2000).thenAccept(reply -> {
+                blocked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            ring.append(source, 1, "INFO", "test", "begin", false);
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            var future = ring.await(connection, "selected", "a", 1, 50,
+                    new ConsoleBuffer.Filter("match", null), null, 25);
+            if (expired) {
+                clock.set(TimeUnit.MILLISECONDS.toNanos(25));
+            }
+            ring.append(source, 2, "INFO", "test", "match", false);
+            assertFalse(future.isDone());
+            switch (action) {
+                case "cancel" -> ring.cancel(connection, "selected");
+                case "close" -> ring.close(connection);
+                case "stop" -> ring.stop();
+                default -> throw new AssertionError(action);
+            }
+            var completion = future.get(5, TimeUnit.SECONDS);
+            assertFalse(completion.deliver(), action);
+            assertEquals(expired ? "timeout" : "ready", completion.outcome().status(), action);
+            assertEquals(expired ? 1 : 2, completion.outcome().page().nextCursor(), action);
+            assertEquals(expired ? List.of() : List.of("match"),
+                    completion.outcome().page().entries().stream().map(ConsoleBuffer.Entry::message).toList());
+        } finally {
+            release.countDown();
+            ring.stop();
+        }
+    }
+
+    @Test
     void matchesSigmaAndSupplementaryLettersWithIndependentCaseFolding() {
         append("INFO", "ΟΣ and 𐐀");
         for (String needle : List.of("Σ", "ς", "𐐨")) {
@@ -193,6 +244,27 @@ class ConsoleBufferTest {
             assertEquals(1, buffer.legacy(1, needle).lines().size());
         }
         assertTrue(buffer.tail(0, 50, new ConsoleBuffer.Filter("\uD801", null), null).entries().isEmpty());
+    }
+
+    @Test
+    void defaultSimpleFoldKeepsDottedAndDotlessIDistinctInBothFormats() {
+        for (String message : List.of("Itarget", "itarget", "\u0130target", "\u0131target", "\u1FD3")) {
+            append("INFO", message);
+        }
+        assertMatches("itarget", List.of("Itarget", "itarget"));
+        assertMatches("\u0130target", List.of("\u0130target"));
+        assertMatches("\u0131target", List.of("\u0131target"));
+        assertMatches("\u0390", List.of("\u1FD3"));
+    }
+
+    private void assertMatches(String needle, List<String> expected) {
+        var page = buffer.tail(0, 50, new ConsoleBuffer.Filter(needle, null), null);
+        assertEquals(expected, page.entries().stream().map(ConsoleBuffer.Entry::message).toList());
+        var lines = buffer.legacy(50, needle).lines();
+        assertEquals(expected.size(), lines.size());
+        for (int i = 0; i < expected.size(); i++) {
+            assertTrue(lines.get(i).endsWith(expected.get(i)), lines.get(i));
+        }
     }
 
     @Test
@@ -221,7 +293,7 @@ class ConsoleBufferTest {
 
     @Test
     void capsBothClientAndServerAndFreesAnAbandonedSlot() throws Exception {
-        List<CompletableFuture<ConsoleBuffer.Reply>> pending = new ArrayList<>();
+        List<CompletableFuture<ConsoleBuffer.Completion>> pending = new ArrayList<>();
         for (int i = 0; i < ConsoleBuffer.MAX_WAITERS; i++) {
             pending.add(await("wait-" + i, "client-" + i / ConsoleBuffer.MAX_CLIENT_WAITERS, ALL, 20_000));
             assertFalse(pending.getLast().isDone());
@@ -259,12 +331,12 @@ class ConsoleBufferTest {
         assertEquals(ConsoleBuffer.MAX_MESSAGE - 1, page.entries().getLast().message().length());
     }
 
-    private CompletableFuture<ConsoleBuffer.Reply> await(String id, String client, ConsoleBuffer.Filter filter, int ms) {
+    private CompletableFuture<ConsoleBuffer.Completion> await(String id, String client, ConsoleBuffer.Filter filter, int ms) {
         return buffer.await(connection, id, client, 0, 50, filter, null, ms);
     }
 
-    private static ConsoleBuffer.Reply result(CompletableFuture<ConsoleBuffer.Reply> future) throws Exception {
-        return future.get(5, TimeUnit.SECONDS);
+    private static ConsoleBuffer.Reply result(CompletableFuture<ConsoleBuffer.Completion> future) throws Exception {
+        return future.get(5, TimeUnit.SECONDS).outcome();
     }
 
     private void append(String level, String message) {

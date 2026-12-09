@@ -85,6 +85,7 @@ async function check(supportsCancel) {
 async function checkOwnership() {
   const owner = randomUUID();
   const incumbent = plugin("duplicate", { "X-McClaude-Owner": owner });
+  const incumbentFrames = on(incumbent, "message", { signal });
   let replacement;
   try {
     await once(incumbent, "open", { signal });
@@ -93,15 +94,52 @@ async function checkOwnership() {
       assert.equal(code, 4009);
       assert.equal(incumbent.readyState, WebSocket.OPEN);
     }
+    const { servers } = await fetch(http + "/api/servers", { headers, signal }).then(res => res.json());
+    const url = http + "/api/servers/" + servers.find(server => server.name === "duplicate").id + "/rpc";
+    const request = () => fetch(url, { method: "POST", headers, signal, body: Buffer.from([1]) });
+    const readId = async frames => {
+      const { value: [start, isBinary] } = await frames.next();
+      assert.equal(isBinary, false);
+      assert.equal((await frames.next()).value[1], true);
+      return JSON.parse(start).id;
+    };
+    const sendFrameGroup = (socket, id, byte) => {
+      socket.send(JSON.stringify({ id, stream: "start" }));
+      socket.send(Buffer.from([byte]));
+      socket.send(JSON.stringify({ id, stream: "end" }));
+    };
+
+    const oldRequest = request();
+    const oldId = await readId(incumbentFrames);
+    // Keep the old socket from observing or acknowledging the close handshake.
+    incumbent.pause();
     const superseded = once(incumbent, "close", { signal });
     replacement = plugin("duplicate", { "X-McClaude-Owner": owner });
+    const replacementFrames = on(replacement, "message", { signal });
     await once(replacement, "open", { signal });
+    const retired = await oldRequest;
+    assert.equal(retired.status, 502);
+    assert.match((await retired.json()).error, /replaced.*may have run/i);
+    assert.equal(incumbent.readyState, WebSocket.OPEN);
+
+    const newRequest = request();
+    const newId = await readId(replacementFrames);
+    sendFrameGroup(incumbent, oldId, 1);
+    sendFrameGroup(replacement, newId, 2);
+    const routed = await newRequest;
+    assert.equal(routed.status, 200);
+    assert.deepEqual(Buffer.from(await routed.arrayBuffer()), Buffer.from([2]));
+
+    incumbent.resume();
     assert.equal((await superseded)[0], 4008);
-    const { servers } = await fetch(http + "/api/servers", { headers, signal }).then(res => res.json());
-    assert.equal(servers.find(server => server.name === "duplicate").online, true);
+    const active = await fetch(http + "/api/servers", { headers, signal }).then(res => res.json());
+    assert.equal(active.servers.find(server => server.name === "duplicate").online, true);
+    await replacementFrames.return();
   } finally {
+    incumbent.resume();
     incumbent.terminate();
     replacement?.terminate();
+    await incumbentFrames.return();
   }
 }
 

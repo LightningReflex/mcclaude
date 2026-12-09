@@ -16,9 +16,13 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
 public class McClaudePlugin extends JavaPlugin {
+    static final String RESTART_REQUIRED_MESSAGE =
+            "McClaude is offline after a same-instance re-enable. Restart the server to reconnect.";
 
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
+    private boolean startedOnce;
+    private boolean restartRequired;
     private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
     private final String connectionOwnerId = UUID.randomUUID().toString();
     private final ReentrantLock fileLock = new ReentrantLock();
@@ -50,6 +54,13 @@ public class McClaudePlugin extends JavaPlugin {
 
     @Override
     public void onEnable() {
+        if (startedOnce) {
+            // Paper can close the plugin archive on disable. The old instance cannot safely load classes.
+            restartRequired = true;
+            getLogger().severe(RESTART_REQUIRED_MESSAGE);
+            return;
+        }
+        startedOnce = true;
         generateConfigIfMissing();
         loadConfiguration();
 
@@ -75,7 +86,8 @@ public class McClaudePlugin extends JavaPlugin {
         }
         consoleHandler.shutdown();
         if (skriptTools != null) {
-            skriptTools.pause();
+            skriptTools.shutdown();
+            skriptTools = null;
         }
         getLogger().info("McClaude plugin disabled.");
     }
@@ -212,6 +224,10 @@ public class McClaudePlugin extends JavaPlugin {
     }
 
     public void reconnect() {
+        if (restartRequired) {
+            getLogger().warning(RESTART_REQUIRED_MESSAGE);
+            return;
+        }
         if (webSocketClient != null) {
             webSocketClient.disconnect();
         }
@@ -221,6 +237,10 @@ public class McClaudePlugin extends JavaPlugin {
 
     public WebSocketClient getWebSocketClient() {
         return webSocketClient;
+    }
+
+    boolean restartRequired() {
+        return restartRequired;
     }
 
     String getConnectionOwnerId() {

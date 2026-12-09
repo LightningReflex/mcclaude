@@ -355,7 +355,7 @@ public class WebSocketClient extends WebSocketListener {
                 skriptBridge.handleSkriptEval(id, data, this);
                 break;
             case "get_server_capabilities", "list_skripts", "reload_skript", "enable_skript", "disable_skript":
-                skriptTools.handle(id, type, data, this);
+                skriptTools.handle(type, data, result -> sendResultFor(connection, id, result));
                 break;
             case "gui_open":
                 guiDesigner.handleGuiOpen(id, data, this);
@@ -388,6 +388,10 @@ public class WebSocketClient extends WebSocketListener {
         } else {
             activeRpcIds.remove(id);
         }
+    }
+
+    public void discardResponse(String id) {
+        activeRpcIds.remove(id);
     }
 
     public void sendError(String id, String error) {

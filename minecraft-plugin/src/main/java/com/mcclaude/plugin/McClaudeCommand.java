@@ -24,6 +24,10 @@ public class McClaudeCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command,
                              @NotNull String label, @NotNull String[] args) {
+        if (plugin.restartRequired()) {
+            sender.sendMessage(Component.text(McClaudePlugin.RESTART_REQUIRED_MESSAGE, NamedTextColor.RED));
+            return true;
+        }
         if (args.length == 0) {
             sendUsage(sender);
             return true;

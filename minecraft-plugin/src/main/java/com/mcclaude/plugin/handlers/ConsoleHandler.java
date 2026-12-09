@@ -97,7 +97,13 @@ public class ConsoleHandler {
             String clientId = string(data, "client_id", 64);
             buffer.await(connection, id, clientId == null ? "" : clientId, options.cursor,
                     options.limit, options.filter, options.stream, timeout)
-                    .thenAccept(reply -> client.sendResultFor(connection, id, result(reply)));
+                    .thenAccept(completion -> {
+                        if (completion.deliver()) {
+                            client.sendResultFor(connection, id, result(completion.outcome()));
+                        } else {
+                            client.discardResponse(id);
+                        }
+                    });
         } catch (IllegalArgumentException e) {
             client.sendResultFor(connection, id, invalid(e));
         }

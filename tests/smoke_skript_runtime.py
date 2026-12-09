@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import re
 import secrets
 import shutil
 import socket
@@ -319,14 +320,37 @@ def check_console(mcp, fixture, mount, online, args, work, env):
     stream_id = changed["stream_id"]
     assert mcp.tool("tail_console", stream_id=stream_id)["stream_id"] == stream_id
 
-    # Keep this last. Paper can close the disabled instance's classloader archive.
+    # Paper can close the disabled instance's classloader archive. Refuse to connect with it.
     cursor, pending = fill_wait_slots()
+    paper_log = work / "paper.log"
+    terminal = "McClaude is offline after a same-instance re-enable. Restart the server to reconnect."
+    log = lambda: paper_log.read_text(encoding="utf-8", errors="replace")
+    connection_attempts = log().count("Connecting to WebSocket:")
     write(fixture / "reenable")
     wait_for(lambda: (fixture / "reenabled").exists(), "same-instance re-enable", timeout=15)
     assert all(value["isError"] for value in mcp.collect(*pending).values())
-    wait_for(online, "relay connection after re-enable", timeout=15)
-    resumed = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
-    assert resumed["stream_id"] == stream_id and resumed["newest_sequence"] >= cursor
+    wait_for(lambda: terminal in log(), "terminal restart-required state", timeout=10)
+    assert online() is None
+
+    args.stop_relay()
+    args.restart_relay()
+
+    def relay_listening():
+        try:
+            with socket.create_connection(("127.0.0.1", int(env["PORT"])), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    wait_for(relay_listening, "relay listener after terminal re-enable", timeout=20)
+    (fixture / "reconnected").unlink(missing_ok=True)
+    write(fixture / "reconnect")
+    wait_for(lambda: (fixture / "reconnected").exists(), "reload attempt in terminal state", timeout=15)
+    wait_for(lambda: log().count(terminal) >= 2, "terminal reload reply", timeout=10)
+    time.sleep(3)  # The fixture reconnect interval is one second.
+    assert online() is None
+    assert log().count("Connecting to WebSocket:") == connection_attempts
+    assert "zip file closed" not in log()
 
 
 def check(mcp, fixture, scripts, args, work, env):
@@ -550,16 +574,36 @@ def check(mcp, fixture, scripts, args, work, env):
         reply = mcp.collect(request)[request].get("structuredContent", {}).get("skript")
         return reply and reply["active_operation"] == "reload_skript"
 
-    for action, marker in (("reconnect", "reconnected"), ("reenable", "reenabled")):
-        write(fixture / action)
-        wait_for(lambda: (fixture / marker).exists(), marker, timeout=10)
-        wait_for(active_connection, f"active native load after {action}", timeout=15)
-        mcp.tool("disable_skript", path="wait.sk", error="skript_busy")
+    write(fixture / "reconnect")
+    wait_for(lambda: (fixture / "reconnected").exists(), "configuration reload", timeout=10)
+    wait_for(active_connection, "active native load after configuration reload", timeout=15)
+    mcp.tool("disable_skript", path="wait.sk", error="skript_busy")
     write(fixture / "reload-release")
     wait_for(lambda: not capabilities()["active_operation"], "retained native operation to settle", timeout=10)
     write(scripts / "wait.sk", SCRIPT)
     assert mcp.tool("reload_skript", path="wait.sk")["registration_verified"]
     assert list((work / "java-temp").glob("mcclaude-skript-*/carrier.sk")) == carriers
+
+    # A relay outage keeps the WebSocketClient instance but changes its socket.
+    (fixture / "reload-release").unlink()
+    (fixture / "reload-entered").unlink()
+    write(scripts / "wait.sk", "mcclaude smoke reload barrier\n")
+    stale = mcp.send_tool("reload_skript", path="wait.sk")
+    wait_for(lambda: (fixture / "reload-entered").exists(), "stale reply barrier", timeout=10)
+
+    def relay_text():
+        return re.sub(r"\x1b\[[0-9;]*m", "", (work / "relay.log").read_text(encoding="utf-8"))
+
+    stale_id = re.findall(r"RPC request:\s+([0-9a-f]{8})\b", relay_text())[-1]
+    args.stop_relay()
+    assert mcp.collect(stale)[stale]["isError"]
+    args.restart_relay()
+    wait_for(online, "relay after native load disconnect", timeout=15)
+    wait_for(active_connection, "original native load still active", timeout=10)
+    write(fixture / "reload-release")
+    wait_for(lambda: not capabilities()["active_operation"], "stale native load to settle", timeout=10)
+    assert mcp.tool("reload_skript", path="wait.sk")["registration_verified"]
+    assert not re.search(rf"Stream start:\s+{stale_id}\b", relay_text()), stale_id
 
 
 def main():
@@ -609,7 +653,7 @@ def main():
     external_root = "" if args.case in ("internal", "unapproved") else str(work if args.case == "mismatched" else scripts)
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
-          f"reconnect-delay-seconds: {1 if args.console_only else 10}\n"
+          "reconnect-delay-seconds: 1\n"
           f"skript:\n  external-root: {json.dumps(external_root)}\n"
           "blocked-files: ['blocked.sk', '-protected.sk', 'gate-reserved.txt', 'gate-reserved-dir']\nmax-file-size-kb: 1024\n")
     jars = ROOT / "minecraft-plugin/build/libs"
@@ -624,6 +668,8 @@ def main():
     if args.startup_case == "failed":
         write(fixture / "fail-startup")
     env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}", "MCCLAUDE_TOKEN": token}
+    if not args.console_only:
+        env["LOG_LEVEL"] = "2"
     java = [args.java, "-Xms512M", "-Xmx1G", "-Dterminal.ansi=false", "-Dterminal.jline=false"]
     java_temp = work / "java-temp"
     java_temp.mkdir()
