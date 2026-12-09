@@ -481,6 +481,25 @@ class MountLifecycleTests(unittest.TestCase):
                     for private in ("private path", self.saved.token, control.key.hex()):
                         self.assertNotIn(private, json.dumps(reply) + daemon.describe_mount(reply))
                     self.assertIn("refresh the McClaude label", daemon.describe_mount(reply))
+            retrying, release_retry = threading.Event(), threading.Event()
+            set_label = self.service.native.set_label
+
+            def paused_retry(mapping):
+                retrying.set()
+                release_retry.wait(5)
+                return set_label(mapping)
+
+            with patch.object(self.service.native, "set_label", side_effect=paused_retry) as retry:
+                try:
+                    for _ in range(2):
+                        reply, _ = control.dispatch({"action": "status", "logon": "test",
+                                                     "deadline": time.monotonic() + 2})
+                        self.assertTrue(retrying.is_set())
+                        self.assertEqual(reply["warnings"][0]["code"], "explorer_label_unavailable")
+                    retry.assert_called_once()
+                finally:
+                    release_retry.set()
+                    self.assertTrue(self.service._label_done.wait(2))
             reply, _ = control.dispatch({"action": "status", "logon": "test", "deadline": time.monotonic() + 2})
             self.assertNotIn("warnings", reply)
         self.assertEqual(self.service.native.labels, {read_mapping(self.service.journal).explorer_remote: "McClaude"})
@@ -505,24 +524,69 @@ class MountLifecycleTests(unittest.TestCase):
             repaint.assert_not_called()
         self.assertEqual(native.labels, expected)
 
-    def test_stalled_label_probe_leaves_later_mount_and_stop_available(self):
+    def test_blocked_label_probe_coalesces_eight_mounts_and_concurrent_status_and_allows_stop(self):
         self.request("mount")
         original = read_mapping(self.service.journal)
         native = self.service.native
-        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(_mapping):
+            entered.set()
+            release.wait(5)
+            return True
+
+        def request(action):
+            return {"action": action, "logon": "test", "deadline": time.monotonic() + 5}
+
+        with daemon.ControlServer(self.root, "test") as control, \
+                patch.object(native, "set_label", side_effect=delayed) as write, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            control.mount_service = self.service
+            try:
+                first = pool.submit(control.dispatch, request("status"))
+                self.assertTrue(entered.wait(2))
+                second, _ = control.dispatch(request("status"))
+                first_reply, _ = first.result(2)
+                for reply in (first_reply, second):
+                    self.assertEqual(reply["mount"], "mounted")
+                    self.assertEqual(reply["warnings"][0]["code"], "explorer_label_pending")
+                for _ in range(8):
+                    reply, _ = control.dispatch(request("mount"))
+                    self.assertTrue(reply["ok"])
+                    self.assertEqual(reply["mount"], "mounted")
+                    self.assertEqual(reply["warnings"][0]["code"], "explorer_label_pending")
+                write.assert_called_once_with(original)
+
+                reply, stopping = control.dispatch(request("stop"))
+                control.stop_ack.set()
+                self.assertTrue(stopping)
+                self.assertTrue(control.stopped.wait(1))
+                self.assertEqual(reply["mount"], "unmounted")
+                self.assertNotIn("warnings", reply)
+                self.assertFalse(self.service._label_done.is_set())
+                self.assertIsNone(self.service.server)
+            finally:
+                release.set()
+                self.assertTrue(self.service._label_done.wait(2))
+            write.assert_called_once_with(original)
+
+    def test_stalled_label_worker_runs_only_the_latest_followup_and_clears_pending(self):
+        self.request("mount")
+        original = read_mapping(self.service.journal)
+        native = self.service.native
+        entered, release = threading.Event(), threading.Event()
         set_label = native.set_label
         native.notifications.clear()
+        attempts = []
 
         def delayed(mapping):
+            attempts.append((mapping, threading.current_thread()))
             if mapping == original:
                 entered.set()
                 release.wait(5)
-                try:
-                    # The native write may finish against its original key after replacement.
-                    native.labels[mapping.explorer_remote] = "McClaude"
-                    return True
-                finally:
-                    finished.set()
+                # The native write may finish against its original key after replacement.
+                native.labels[mapping.explorer_remote] = "McClaude"
+                return True
             return set_label(mapping)
 
         with patch.object(native, "set_label", side_effect=delayed):
@@ -530,20 +594,25 @@ class MountLifecycleTests(unittest.TestCase):
                 status = self.request("status")
                 self.assertTrue(entered.is_set())
                 self.assertEqual(status["mount"], "mounted")
-                self.assertEqual(status["warnings"][0]["code"], "explorer_label_unavailable")
-                self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
-                self.assertEqual(self.request("mount")["mount"], "mounted")
-                replacement = read_mapping(self.service.journal)
-                self.assertIn(replacement.explorer_remote, native.labels)
-                self.assertEqual(self.request("stop")["mount"], "unmounted")
+                self.assertEqual(status["warnings"][0]["code"], "explorer_label_pending")
+                replacements = []
+                for drive in ("Y", "X"):
+                    self.saved = MountConfig(drive, self.port, self.saved.url, self.saved.token)
+                    reply = self.request("mount")
+                    self.assertEqual(reply["mount"], "mounted")
+                    self.assertEqual(reply["warnings"][0]["code"], "explorer_label_pending")
+                    replacements.append(read_mapping(self.service.journal))
+                self.assertEqual([mapping for mapping, _ in attempts], [original])
             finally:
                 release.set()
-                self.assertTrue(finished.wait(2))
-                self.assertTrue(self.service._label_probe.acquire(timeout=2))
-                self.service._label_probe.release()
+                self.assertTrue(self.service._label_done.wait(2))
+        replacement = replacements[-1]
+        self.assertEqual([mapping for mapping, _ in attempts], [original, replacement])
+        self.assertIs(attempts[0][1], attempts[1][1])
         self.assertEqual(native.labels, {original.explorer_remote: "McClaude",
                                          replacement.explorer_remote: "McClaude"})
         self.assertEqual(native.notifications, [replacement])
+        self.assertNotIn("warnings", self.request("status"))
 
     def test_obsolete_label_files_do_not_trigger_stop_recovery(self):
         obsolete = [self.root / name for name in ("explorer-labels.json", "explorer-label-cleanup.json")]

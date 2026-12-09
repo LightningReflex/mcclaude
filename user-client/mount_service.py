@@ -301,7 +301,12 @@ class MountService:
         self.pending = runtime / f"pending-mapping-{logon}.json"
         self.probe_entry = probe_entry or Path(__file__).with_name("cli.py")
         self.native = WindowsDrive() if sys.platform == "win32" else None
-        self._label_probe = threading.Lock()
+        self._label_lock = threading.Lock()
+        self._label_done = threading.Event()
+        self._label_done.set()
+        self._label_mapping = None
+        self._label_next = None
+        self._label_failed = False
         self.server = None
         self.thread = None
         self.active_settings = None
@@ -319,42 +324,64 @@ class MountService:
         return False
 
     def label_status(self, result: dict, *, committed: Mapping | None = None) -> dict:
-        """Try the current Windows label outside the control lock and bound the reply wait."""
+        """Join or start the current Windows label probe outside the drive-operation lock."""
         if self.native is None or result["mount"] not in {"mounted", "config_changed", "orphaned"}:
             return result
-        passive = committed is None
-        # A stuck status probe cannot pile up with polling or hold up a later mount.
-        if passive and not self._label_probe.acquire(blocking=False):
-            return result
-        done = threading.Event()
-        failed = False
+        with self._label_lock:
+            if self._label_done.is_set():
+                done = self._label_done = threading.Event()
+                self._label_mapping = committed
+                try:
+                    threading.Thread(target=self._probe_labels, args=(done,),
+                                     name="mcclaude-explorer-label", daemon=True).start()
+                except Exception:
+                    self._label_failed = True
+                    done.set()
+            elif committed is not None and committed != self._label_mapping:
+                # Retain one follow-up when the drive changes during a probe.
+                self._label_next = committed
+            done = self._label_done
 
-        def apply():
-            nonlocal failed
+        done.wait(EXPLORER_LABEL_WAIT)
+        with self._label_lock:
+            if self._label_failed:
+                result["warnings"] = [{"code": "explorer_label_unavailable",
+                                       "message": "Could not apply or refresh the McClaude label in Explorer"}]
+            elif not self._label_done.is_set():
+                result["warnings"] = [{"code": "explorer_label_pending",
+                                       "message": "Explorer label update is still in progress"}]
+        return result
+
+    def _probe_labels(self, done: threading.Event) -> None:
+        while True:
+            with self._label_lock:
+                self._label_next = None
+            current = latest = outcome = None
             try:
+                # Resolve the current mapping even if a newer mount superseded the request.
                 current = self._committed_label_mapping()
-                if current and committed in (None, current) and self.native.set_label(current):
-                    if self._committed_label_mapping() == current:
-                        self.native.notify_label(current)
+                with self._label_lock:
+                    self._label_mapping = current
+                    if self._label_next == current:
+                        self._label_next = None
+                if current:
+                    product_label = self.native.set_label(current)
+                    latest = self._committed_label_mapping()
+                    if latest == current and (not product_label or self.native.notify_label(current)):
+                        latest = self._committed_label_mapping()
+                        outcome = True
             except Exception:
                 # Registry, Shell and mapping errors can carry private paths.
-                failed = True
-            finally:
-                if passive:
-                    self._label_probe.release()
+                outcome = False
+            with self._label_lock:
+                if outcome is False:
+                    self._label_failed = True
+                if self._label_next is not None or (latest is not None and latest != current):
+                    continue
+                if outcome is True and latest == current:
+                    self._label_failed = False
                 done.set()
-
-        try:
-            threading.Thread(target=apply, name="mcclaude-explorer-label", daemon=True).start()
-        except Exception:
-            if passive:
-                self._label_probe.release()
-            failed = True
-            done.set()
-        if not done.wait(EXPLORER_LABEL_WAIT) or failed:
-            result["warnings"] = [{"code": "explorer_label_unavailable",
-                                   "message": "Could not apply or refresh the McClaude label in Explorer"}]
-        return result
+                return
 
     def _committed_label_mapping(self) -> Mapping | None:
         current = read_mapping(self.journal)
