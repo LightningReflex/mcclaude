@@ -8,9 +8,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -115,18 +117,18 @@ class ServerMetricsTest {
         assertTrue(requests.start(socket, "ok", () -> true, task -> {
             scheduled.set(task);
             return () -> cancelled.set(true);
-        }, () -> sample, (value, error) -> reply.complete(value)));
+        }, () -> () -> sample, (value, error) -> reply.complete(value)));
         assertFalse(reply.isDone());
         scheduled.get().run();
         assertSame(sample, reply.join());
         assertFalse(cancelled.get());
 
-        var timeouts = new MetricsRequests(1, 10);
+        var timeouts = new MetricsRequests(1, 200);
         var timeout = new CompletableFuture<Throwable>();
         assertTrue(timeouts.start(socket, "timeout", () -> true, task -> {
             scheduled.set(task);
             return () -> cancelled.set(true);
-        }, () -> fail("Expired snapshot must not sample Bukkit"), (value, error) -> timeout.complete(error)));
+        }, () -> () -> fail("Expired snapshot must not sample Bukkit"), (value, error) -> timeout.complete(error)));
         assertInstanceOf(TimeoutException.class, timeout.get(2, TimeUnit.SECONDS));
         assertTrue(cancelled.get());
         assertFalse(timeouts.cancel(socket, "timeout"));
@@ -147,10 +149,10 @@ class ServerMetricsTest {
                 assertTrue(requests.start(socket, id, () -> true, task -> {
                     queued.add(task);
                     return () -> cancelled.add(id);
-                }, () -> fail("Cancelled work must never sample Bukkit"), (value, error) -> fail("Cancelled RPC replied")));
+                }, () -> () -> fail("Cancelled work must never sample Bukkit"), (value, error) -> fail("Cancelled RPC replied")));
             }
             assertFalse(requests.start(socket, "fifth", () -> true, task -> fail("Admitted five metrics captures"),
-                    JsonObject::new, (value, error) -> fail("Rejected RPC completed")));
+                    () -> fail("Busy requests must not sample JVM counters"), (value, error) -> fail("Rejected RPC completed")));
             if (wave == 0) {
                 for (int i = 0; i < 4; i++) {
                     assertTrue(requests.cancel(first, "metric-" + i));
@@ -175,8 +177,70 @@ class ServerMetricsTest {
             assertTrue(requests.cancel(connection, "racy"));
             task.run();
             return () -> cancelled.set(true);
-        }, () -> fail("Cancelled work was sampled"), (value, error) -> fail("Cancelled RPC replied")));
+        }, () -> () -> fail("Cancelled work was sampled"), (value, error) -> fail("Cancelled RPC replied")));
         assertTrue(cancelled.get());
         assertFalse(requests.cancel(connection, "racy"));
+    }
+
+    @Test
+    void timeoutWhileSchedulerIsReturningItsHandleCancelsExactlyOnce() throws Exception {
+        var requests = new MetricsRequests(1, 500);
+        Object connection = new Object();
+        var entered = new CountDownLatch(1);
+        var attach = new CountDownLatch(1);
+        var completion = new CompletableFuture<Throwable>();
+        var task = new AtomicReference<Runnable>();
+        var cancellations = new AtomicInteger();
+        var samples = new AtomicInteger();
+        var admission = CompletableFuture.supplyAsync(() -> requests.start(connection, "late", () -> true, queued -> {
+            task.set(queued);
+            entered.countDown();
+            await(attach);
+            return cancellations::incrementAndGet;
+        }, () -> () -> {
+            samples.incrementAndGet();
+            return new JsonObject();
+        }, (value, error) -> completion.complete(error)));
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            assertInstanceOf(TimeoutException.class, completion.get(2, TimeUnit.SECONDS));
+            assertFalse(requests.cancel(connection, "late"));
+            assertTrue(requests.start(connection, "reused", () -> true, runnable -> {
+                runnable.run();
+                return () -> {};
+            }, () -> JsonObject::new, (value, error) -> {}));
+        } finally {
+            attach.countDown();
+        }
+        assertTrue(admission.get(2, TimeUnit.SECONDS));
+        task.get().run();
+        assertEquals(1, cancellations.get());
+        assertEquals(0, samples.get());
+    }
+
+    @Test
+    void successfulCompletionBeforeAttachmentLeavesNoCancellationHandle() {
+        Object connection = new Object();
+        var requests = new MetricsRequests(1, 1000);
+        var cancellations = new AtomicInteger();
+        var replies = new AtomicInteger();
+        assertTrue(requests.start(connection, "early", () -> true, runnable -> {
+            runnable.run();
+            return cancellations::incrementAndGet;
+        }, () -> JsonObject::new, (value, error) -> {
+            if (value != null && error == null) replies.incrementAndGet();
+        }));
+        requests.retire(connection, id -> fail("Completed request was retired twice"));
+        assertEquals(1, replies.get());
+        assertEquals(0, cancellations.get());
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(3, TimeUnit.SECONDS)) fail("Scheduler attachment gate timed out");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 }

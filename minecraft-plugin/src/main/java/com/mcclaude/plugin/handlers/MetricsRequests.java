@@ -21,15 +21,29 @@ final class MetricsRequests {
     private static final class Capture {
         final CompletableFuture<JsonObject> result = new CompletableFuture<>();
         private Runnable cancelTask;
+        private boolean retired;
+        private boolean cancelOnAttach;
 
-        synchronized void attach(Runnable cancel) {
-            if (result.isCompletedExceptionally()) cancel.run();
-            else if (!result.isDone()) cancelTask = cancel;
+        void attach(Runnable cancel) {
+            synchronized (this) {
+                if (!retired) {
+                    cancelTask = cancel;
+                    return;
+                }
+                if (!cancelOnAttach) return;
+            }
+            cancel.run();
         }
 
-        synchronized void retireTask(Throwable failure) {
-            if (failure != null && cancelTask != null) cancelTask.run();
-            cancelTask = null;
+        void retireTask(Throwable failure) {
+            Runnable cancel;
+            synchronized (this) {
+                retired = true;
+                cancelOnAttach = failure != null;
+                cancel = cancelOnAttach ? cancelTask : null;
+                cancelTask = null;
+            }
+            if (cancel != null) cancel.run();
         }
     }
 
@@ -43,7 +57,7 @@ final class MetricsRequests {
     }
 
     boolean start(Object connection, String id, BooleanSupplier current,
-                  Function<Runnable, Runnable> schedule, Supplier<JsonObject> sample,
+                  Function<Runnable, Runnable> schedule, Supplier<Supplier<JsonObject>> prepare,
                   BiConsumer<JsonObject, Throwable> complete) {
         Key key = new Key(connection, id);
         Capture capture = new Capture();
@@ -62,14 +76,17 @@ final class MetricsRequests {
         });
         if (!capture.result.isDone()) {
             try {
-                capture.attach(schedule.apply(() -> {
-                    if (capture.result.isDone()) return;
-                    try {
-                        capture.result.complete(sample.get());
-                    } catch (RuntimeException e) {
-                        capture.result.completeExceptionally(e);
-                    }
-                }));
+                Supplier<JsonObject> sample = prepare.get();
+                if (!capture.result.isDone()) {
+                    capture.attach(schedule.apply(() -> {
+                        if (capture.result.isDone()) return;
+                        try {
+                            capture.result.complete(sample.get());
+                        } catch (RuntimeException e) {
+                            capture.result.completeExceptionally(e);
+                        }
+                    }));
+                }
             } catch (RuntimeException e) {
                 capture.result.completeExceptionally(e);
             }

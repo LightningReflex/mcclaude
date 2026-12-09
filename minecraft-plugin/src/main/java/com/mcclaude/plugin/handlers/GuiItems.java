@@ -108,7 +108,7 @@ final class GuiItems {
         if (found != null) {
             JsonObject details = found.details().deepCopy();
             details.addProperty("amount", amount);
-            return new GuiRevisions.Slot(found.key() + ":" + amount, details);
+            return new GuiRevisions.Slot(found.key() + ":" + amount, project(details));
         }
         JsonObject details = basic(type, amount);
         details.addProperty("details_truncated", true);
@@ -123,7 +123,7 @@ final class GuiItems {
             if (slot == null) continue;
             JsonObject row = slot.details().deepCopy();
             row.addProperty("slot", index);
-            slots.add(row);
+            slots.add(project(row));
         }
         return slots;
     }
@@ -232,7 +232,7 @@ final class GuiItems {
                 shulker.getInventory().setItem(slot, child.item());
                 JsonObject row = child.details().deepCopy();
                 row.addProperty("slot", slot);
-                projected.add(row);
+                projected.add(project(row));
             });
             block.setBlockState(shulker);
             details.add("container_items", projected);
@@ -250,13 +250,19 @@ final class GuiItems {
             if (!projected.isEmpty()) details.add("custom_data", projected);
         }
         item.setItemMeta(meta);
-        return new Owned(item, project(details, material, amount));
+        return new Owned(item, project(details));
     }
 
-    private static JsonObject project(JsonObject details, Material material, int amount) {
+    static JsonObject project(JsonObject details) {
         // Every input used to construct this object has passed the structural and text budgets above.
         if (details.toString().getBytes(StandardCharsets.UTF_8).length <= PROJECTION_BYTES) return details;
-        JsonObject compact = basic(material, amount);
+        JsonObject compact = new JsonObject();
+        compact.add("type", details.get("type"));
+        compact.add("amount", details.get("amount"));
+        if (details.has("slot")) compact.add("slot", details.get("slot"));
+        if (details.has("comparison_unavailable")) {
+            compact.add("comparison_unavailable", details.get("comparison_unavailable"));
+        }
         compact.addProperty("details_truncated", true);
         return compact;
     }

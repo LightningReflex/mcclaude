@@ -9,8 +9,8 @@ import org.bukkit.plugin.Plugin;
 import java.time.Instant;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -32,16 +32,17 @@ public final class ServerMetricsHandler {
             return;
         }
         try {
-            JsonObject jvm = ServerMetrics.jvm();
             boolean accepted = requests.start(connection, id, current, task -> Bukkit.getScheduler().runTask(plugin, task)::cancel,
-                    () -> captureServer(query), (result, error) -> {
-                if (error == null) {
-                    result.add("jvm", jvm);
-                    respond.accept(ServerMetrics.boundedResponse(result));
-                } else {
-                    respond.accept(error(error));
-                }
-            });
+                    () -> {
+                        JsonObject jvm = ServerMetrics.jvm();
+                        return () -> {
+                            JsonObject result = captureServer(query);
+                            result.add("jvm", jvm);
+                            return result;
+                        };
+                    },
+                    (result, failure) -> respond.accept(failure == null
+                            ? ServerMetrics.boundedResponse(result) : error(failure)));
             if (!accepted) {
                 respond.accept(ToolResponse.error("metrics_busy", "Too many server metrics requests are in progress"));
             }

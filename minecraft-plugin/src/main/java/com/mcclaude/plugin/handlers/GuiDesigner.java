@@ -280,6 +280,17 @@ public class GuiDesigner implements Listener {
             request.error("gui_observer_closed", "The GUI observer has disconnected");
             return;
         }
+        if ((request.operation().equals("gui_set") || request.operation().equals("gui_set_checked"))
+                && !request.data().has("expected_revision")) {
+            JsonObject result = ToolResponse.error("gui_revision_required",
+                    "GUI writes require a revision. Upgrade legacy McClaude clients with the plugin, "
+                            + "then pass the write_revision from a delivered GUI response as expected_revision.");
+            JsonObject error = result.getAsJsonObject("error");
+            error.addProperty("required_field", "expected_revision");
+            error.addProperty("client_upgrade_required", true);
+            request.send(result);
+            return;
+        }
         Player player = Bukkit.getPlayerExact(request.playerName());
         DesignSession session = player == null ? null : sessions.get(player.getUniqueId());
         if (request.operation().equals("gui_diff")) {
@@ -372,6 +383,7 @@ public class GuiDesigner implements Listener {
     }
 
     private void set(Request request, Player player, DesignSession session) {
+        UUID expectedRevision = uuid(request.data(), "expected_revision");
         GuiRevisions.Snapshot before = reconcile(session);
         if (!before.complete()) {
             JsonObject result = ToolResponse.error("gui_comparison_unavailable",
@@ -382,7 +394,6 @@ public class GuiDesigner implements Listener {
             request.send(result);
             return;
         }
-        UUID expectedRevision = uuid(request.data(), "expected_revision");
         if ((request.expected() != null && !request.expected().equals(session.id))
                 || !session.writeRevision(before).equals(expectedRevision)) {
             JsonObject result = metadata(session, player, before.version());

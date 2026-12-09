@@ -1,9 +1,12 @@
 package com.mcclaude.plugin.handlers;
 
+import com.google.gson.JsonObject;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -21,6 +24,37 @@ class GuiItemsTest {
         assertEquals("paper", captured.details().get("type").getAsString());
         assertEquals(3, captured.details().get("amount").getAsInt());
         assertTrue(registry.capture(plain).available());
+    }
+
+    @Test
+    void projectionCapCountsMultibyteNamesAndEveryAmountOrSlotAdjustment() {
+        for (String name : new String[]{"x".repeat(485), "日".repeat(161) + "xy"}) {
+            JsonObject item = new JsonObject();
+            item.addProperty("type", "paper");
+            item.addProperty("amount", 1);
+            item.addProperty("name", name);
+            item.addProperty("name_styled", name);
+            assertEquals(1024, bytes(item));
+            assertSame(item, GuiItems.project(item));
+
+            var snapshot = new GuiRevisions.Snapshot(0,
+                    new GuiRevisions.Slot[]{new GuiRevisions.Slot("fixture", item)});
+            JsonObject layout = GuiItems.layout(snapshot).get(0).getAsJsonObject();
+            assertTrue(layout.get("details_truncated").getAsBoolean());
+            assertEquals(0, layout.get("slot").getAsInt());
+            assertTrue(bytes(layout) <= 1024);
+
+            item.addProperty("amount", 10);
+            assertEquals(1025, bytes(item));
+            JsonObject projected = GuiItems.project(item);
+            assertTrue(projected.get("details_truncated").getAsBoolean());
+            assertEquals(10, projected.get("amount").getAsInt());
+            assertTrue(bytes(projected) <= 1024);
+        }
+    }
+
+    private static int bytes(JsonObject value) {
+        return value.toString().getBytes(StandardCharsets.UTF_8).length;
     }
 
     private static final class Probe extends ItemStack {

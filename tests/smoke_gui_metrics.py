@@ -1,12 +1,13 @@
 """Exercise feature 4 with disposable loopback Paper, a real player, relay and MCP."""
 
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import secrets
 import shutil
 import subprocess
@@ -40,10 +41,17 @@ class HeldReply(ThreadingHTTPServer):
     def __init__(self, target):
         super().__init__(("127.0.0.1", 0), self.Handler)
         self.target = target
-        self.armed = Event()
-        self.held = Event()
-        self.drop = Event()
+        self.gates = Queue()
         Thread(target=self.serve_forever, daemon=True).start()
+
+    @contextmanager
+    def hold_next(self):
+        arrived, release = Event(), Event()
+        self.gates.put((arrived, release))
+        try:
+            yield arrived
+        finally:
+            release.set()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -57,10 +65,13 @@ class HeldReply(ThreadingHTTPServer):
                 reply = error
             with reply:
                 payload = reply.read()
-                if self.server.armed.is_set():
-                    self.server.armed.clear()
-                    self.server.held.set()
-                    self.server.drop.wait(timeout=10)
+                try:
+                    arrived, release = self.server.gates.get_nowait()
+                except Empty:
+                    pass
+                else:
+                    arrived.set()
+                    release.wait(timeout=15)
                     return
                 self.send_response(reply.status)
                 self.send_header("Content-Type", reply.headers["Content-Type"])
@@ -145,7 +156,7 @@ class Player:
             self.expect("ok")
 
 
-def check_gui(a, b, player, command, paper_log, raw, held):
+def check_gui(a, b, player, command, paper_log, raw, held, first_observer, relay_requests):
     revisions = {}
 
     def render(tool, mcp=a, **params):
@@ -170,9 +181,35 @@ def check_gui(a, b, player, command, paper_log, raw, held):
 
     assert diff()["status"] == "no_session"
     initial = [{"slot": 0, "type": "diamond"}, {"slot": 1, "type": "paper", "name_styled": "&aLabel"}]
-    first = render("gui_open", title="Feature 4 Smoke", rows=6, slots=json.dumps(initial))
+    first = raw("gui_open", player=PLAYER, title="Feature 4 Smoke", rows=6, slots=initial)["result"]
     session = first["session_id"]
     assert diff()["status"] == "no_snapshot"
+    legacy_read = raw("gui_read", player=PLAYER)["result"]
+    assert legacy_read["session_id"] == session and "read_receipt" not in legacy_read
+    missing_revision = raw("gui_set", player=PLAYER, slots=[{"slot": 0, "type": "stone"}])["result"]
+    assert missing_revision["success"] is False
+    assert missing_revision["error"]["code"] == "gui_revision_required", missing_revision
+    assert missing_revision["error"]["client_upgrade_required"] is True
+    assert missing_revision["error"]["required_field"] == "expected_revision"
+    a.tool("gui_set", player=PLAYER, slots='[{"slot":0,"type":"stone"}]', error="gui_revision_required")
+
+    # This process has no prior GUI calls. Paper offers its first read before the proxy drops the reply.
+    with held.hold_next() as offered:
+        lost = first_observer.send_tool("gui_read", player=PLAYER)
+        assert offered.wait(timeout=10)
+        first_observer.send("notifications/cancelled", {"requestId": lost}, notification=True)
+        first_observer.tool("get_server_metrics")
+        for index in range(3):
+            rejected = first_observer.send("tools/call", {
+                "name": "gui_read", "arguments": {"server": f"missing-first-{index}", "player": PLAYER},
+            })
+            assert first_observer.collect(rejected)[rejected]["isError"]
+        previous = relay_requests()
+        first_observer.process.stdin.close()
+        first_observer.process.wait(timeout=10)
+        assert first_observer.process.returncode == 0
+        assert relay_requests() == previous + 1, "The first undelivered read did not get an EOF cleanup RPC"
+
     seen = render("gui_read")
     assert diff()["status"] == "no_snapshot" and seen["version"] == 0
     a.tool("gui_acknowledge", player=PLAYER, read_receipt=seen["read_receipt"])
@@ -193,13 +230,12 @@ def check_gui(a, b, player, command, paper_log, raw, held):
     assert not edit([{"slot": 3, "type": "stone"}], b)["conflict"]
 
     # Hold the reply after Paper and the relay have completed it, then cancel before MCP receives bytes.
-    held.armed.set()
-    lost = a.send_tool("gui_read", player=PLAYER)
-    assert held.held.wait(timeout=10)
-    a.send("notifications/cancelled", {"requestId": lost}, notification=True)
-    assert diff()["baseline_version"] == 0
-    assert edit([{"slot": 5, "type": "stone"}])["conflict"]
-    held.drop.set()
+    with held.hold_next() as offered:
+        lost = a.send_tool("gui_read", player=PLAYER)
+        assert offered.wait(timeout=10)
+        a.send("notifications/cancelled", {"requestId": lost}, notification=True)
+        assert diff()["baseline_version"] == 0
+        assert edit([{"slot": 5, "type": "stone"}])["conflict"]
 
     read()
     assert diff()["status"] == "unchanged"
@@ -262,6 +298,21 @@ def check_gui(a, b, player, command, paper_log, raw, held):
     a.tool("gui_set", player=PLAYER, error="gui_invalid_request", expected_revision=revisions[a],
            slots=json.dumps([nested]))
 
+    width_cases = [
+        {"slot": 21, "type": "paper", "amount": 1, "name": "x" * 485},
+        {"slot": 22, "type": "paper", "amount": 1, "name": "日" * 161 + "xy"},
+    ]
+    assert not edit(width_cases)["conflict"]
+    layout = {item["slot"]: item for item in read()["slots"]}
+    assert all(layout[slot]["details_truncated"] for slot in (21, 22))
+    assert not edit([{**item, "amount": 10} for item in width_cases])["conflict"]
+    digits = diff()
+    assert [row["slot"] for row in digits["changed"]] == [21, 22]
+    for row in digits["changed"]:
+        assert len(json.dumps(row["before"], ensure_ascii=False, separators=(",", ":")).encode()) == 1024
+        assert row["after"]["amount"] == 10 and row["after"]["details_truncated"], row
+        assert len(json.dumps(row["after"], ensure_ascii=False, separators=(",", ":")).encode()) <= 1024
+
     raw_id = str(uuid4())
     raw_read = raw("gui_read", player=PLAYER, client_id=raw_id)["result"]
     assert raw("gui_diff", player=PLAYER, client_id=raw_id)["result"]["status"] == "no_snapshot"
@@ -293,7 +344,7 @@ def check_gui(a, b, player, command, paper_log, raw, held):
     assert diff()["status"] == "comparison_unavailable"
     assert "Failed to encode packet" not in paper_log()
 
-    assert render("gui_close")["session_id"] == session
+    assert raw("gui_close", player=PLAYER)["result"]["session_id"] == session
     closed = diff()
     assert closed["status"] == "session_closed" and closed["end_reason"] == "gui_closed", closed
     next_design = render("gui_open", title="Second design")
@@ -393,12 +444,16 @@ def main():
         def paper_text():
             return paper_path.read_text(encoding="utf-8", errors="replace")
 
+        def relay_requests():
+            return (work / "relay.log").read_text(encoding="utf-8", errors="replace").count("RPC request:")
+
         relay = start_relay()
         paper = start_paper()
         held = HeldReply(env["MCCLAUDE_URL"])
         try:
-            a, b = mcp(f"http://127.0.0.1:{held.server_port}"), mcp()
-            a.server = b.server = wait_for(lambda: locate_server(env), "relay registration")
+            proxy_url = f"http://127.0.0.1:{held.server_port}"
+            a, b, first_observer = mcp(proxy_url), mcp(), mcp(proxy_url)
+            a.server = b.server = first_observer.server = wait_for(lambda: locate_server(env), "relay registration")
             wait_for(lambda: 'Done (' in paper_text(), "Paper startup")
             public = {tool["name"]: tool for tool in a.call("tools/list")["tools"]}
             assert all(public[tool]["outputSchema"] for tool in ("get_server_metrics", "gui_diff", "gui_acknowledge"))
@@ -413,8 +468,8 @@ def main():
 
             actor = player()
             check_metrics(a, online=1)
-            session = check_gui(a, b, actor, command, paper_text, raw, held)
-            print("PASS GUI receipts, checked writes, same-tick provenance, bounded item semantics and cleanup", flush=True)
+            session = check_gui(a, b, actor, command, paper_text, raw, held, first_observer, relay_requests)
+            print("PASS GUI receipts, legacy cutover, same-tick provenance, projection caps and first-read EOF", flush=True)
 
             page = b.tool("get_server_metrics", world_limit=2)["worlds"]
             assert page["total"] == 3 and page["next_offset"] == 2, page
@@ -446,12 +501,11 @@ def main():
                     "name": "gui_read", "arguments": {"server": f"missing-{index}", "player": PLAYER},
                 })
                 assert b.collect(request)[request]["isError"]
-            relay_path = work / "relay.log"
-            previous = relay_path.read_text(encoding="utf-8", errors="replace").count("RPC request:")
+            previous = relay_requests()
             b.process.stdin.close()
             b.process.wait(timeout=10)
             assert b.process.returncode == 0
-            assert relay_path.read_text(encoding="utf-8", errors="replace").count("RPC request:") == previous + 1
+            assert relay_requests() == previous + 1
 
             stop(relay)
             relay = start_relay()
@@ -492,7 +546,6 @@ def main():
                 actor.send("quit")
                 print("PASS older plugin capability errors and legacy GUI/server info compatibility", flush=True)
         finally:
-            held.drop.set()
             held.shutdown()
             held.server_close()
             stop(paper, "stop\n")

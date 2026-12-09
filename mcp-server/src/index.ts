@@ -61,10 +61,20 @@ function featureError(code: string, message: string) {
   return structuredResult({ success: false, error: { code, message } });
 }
 
+function responseFrameError(data: unknown) {
+  if (typeof data === "object" && data !== null && "error_code" in data && "error" in data
+      && (data.error_code === "rpc_response_too_large" || data.error_code === "rpc_response_encoding_invalid")
+      && typeof data.error === "string") {
+    return featureError(data.error_code, data.error);
+  }
+}
+
 async function handleFeature(tool: "gui_diff" | "gui_acknowledge" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
   const prefix = tool === "get_server_metrics" ? "metrics" : tool;
   try {
     const res = await fn();
+    const frameError = responseFrameError(res.data);
+    if (frameError) return frameError;
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
       if (tool === "gui_diff" && res.data.success === true && !("comparison_complete" in res.data)) {
         return featureError("gui_diff_capability_unavailable", "The server plugin needs the GUI read receipt protocol");
@@ -103,6 +113,8 @@ async function handleApi(
   try {
     const res = await fn();
     if (!res.ok) {
+      const frameError = responseFrameError(res.data);
+      if (frameError) return frameError;
       const msg =
         typeof res.data === "object" && res.data !== null && "error" in res.data
           ? String((res.data as Record<string, unknown>).error)
