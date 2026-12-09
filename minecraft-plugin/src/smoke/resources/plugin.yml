@@ -6,3 +6,5 @@ depend: [Skript]
 commands:
   mcclaude-smoke-console:
     description: Emit marked log entries for the disposable console test
+  mcclaude-smoke-gui-metrics:
+    description: Run GUI and metrics fixtures on disposable Paper

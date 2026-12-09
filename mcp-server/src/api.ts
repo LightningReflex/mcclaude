@@ -12,6 +12,7 @@ try {
 
 import { createHash, randomUUID } from "crypto";
 import { encryptRaw, decryptRaw } from "./crypto.js";
+import type { GuiDiffQuery, MetricsQuery } from "./feature-schemas.js";
 
 const API_URL = (process.env.MCCLAUDE_URL || process.env.MCCLAUDE_API_URL || "http://localhost:3000").replace(
   /\/$/,
@@ -33,6 +34,7 @@ interface ApiResponse {
   ok: boolean;
   status: number;
   data: unknown;
+  deliveryUncertain?: boolean;
 }
 
 async function request(
@@ -80,7 +82,10 @@ async function rpc(server: string, rpcRequest: Record<string, unknown>, signal?:
   });
 
   if (!res.ok) {
-    return { ok: false, status: res.status, data: await res.json().catch(() => null) };
+    const data = await res.json().catch(() => null);
+    // The relay can fail after forwarding an RPC. Its offline response precedes forwarding.
+    const deliveryUncertain = res.status >= 500 && !(res.status === 503 && data?.error === "Server offline");
+    return { ok: false, status: res.status, data, deliveryUncertain };
   }
 
   const responseBytes = Buffer.from(await res.arrayBuffer());
@@ -88,7 +93,9 @@ async function rpc(server: string, rpcRequest: Record<string, unknown>, signal?:
   const result = JSON.parse(decrypted.toString());
 
   if (result.error) {
-    return { ok: false, status: 502, data: { error: result.error } };
+    return { ok: false, status: 502, data: { error: result.error, error_code: result.error_code },
+      deliveryUncertain: result.error_code === "rpc_response_too_large"
+        || result.error_code === "rpc_response_encoding_invalid" };
   }
 
   return { ok: true, status: 200, data: result.result ?? result };
@@ -148,6 +155,10 @@ export async function getServerInfo(server: string): Promise<ApiResponse> {
   return rpc(server, { type: "server_info", data: {} });
 }
 
+export function getServerMetrics(server: string, data: MetricsQuery, signal?: AbortSignal): Promise<ApiResponse> {
+  return rpc(server, { type: "get_server_metrics", data }, signal);
+}
+
 export async function listPlugins(server: string): Promise<ApiResponse> {
   return rpc(server, { type: "plugins_list", data: {} });
 }
@@ -183,24 +194,101 @@ export async function skriptRuntime(
 
 // ── GUI Designer ───────────────────────────────────────────────────
 
+interface GuiServer {
+  inFlight: number;
+  state: "attempted" | "candidate" | "confirmed";
+}
+
+const guiServers = new Map<string, GuiServer>();
+const MAX_GUI_SERVERS = 128;
+let closingGuiObservers = false;
+
+async function guiRequest(server: string, type: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse> {
+  if (closingGuiObservers) throw new Error("The GUI observer is closing");
+  signal?.throwIfAborted();
+  const mayCreateObserver = type === "gui_open" || type === "gui_read";
+  let observer = guiServers.get(server);
+  if (mayCreateObserver) {
+    if (!observer && guiServers.size >= MAX_GUI_SERVERS) {
+      return { ok: true, status: 200, data: {
+        success: false,
+        error: { code: "gui_observer_limit", message: "This MCP process already tracks 128 GUI servers" },
+      } };
+    }
+    if (!observer) {
+      observer = { inFlight: 0, state: "attempted" };
+      guiServers.set(server, observer);
+    }
+    observer.inFlight++;
+  }
+  try {
+    const response = await rpc(server, { type, data: { ...data, client_id: OBSERVER_ID } }, signal);
+    if (observer && response.ok && response.data !== null && typeof response.data === "object"
+        && "session_id" in response.data && typeof response.data.session_id === "string") {
+      if (type === "gui_open" || type === "gui_acknowledge" && "success" in response.data && response.data.success === true) {
+        observer.state = "confirmed";
+      } else if (type === "gui_read" && observer.state === "attempted") {
+        observer.state = "read_receipt" in response.data ? "candidate" : "confirmed";
+      }
+    } else if (mayCreateObserver && observer?.state === "attempted" && response.deliveryUncertain) {
+      observer.state = "candidate";
+    }
+    return response;
+  } catch (error) {
+    // Aborting fetch or losing its body can happen after the plugin offered a snapshot.
+    if (mayCreateObserver && observer?.state === "attempted") observer.state = "candidate";
+    throw error;
+  } finally {
+    if (mayCreateObserver && observer && --observer.inFlight === 0 && observer.state === "attempted") {
+      guiServers.delete(server);
+    }
+  }
+}
+
+export async function closeGuiObservers(): Promise<void> {
+  closingGuiObservers = true;
+  const signal = AbortSignal.timeout(1500);
+  await Promise.allSettled(Array.from(guiServers.keys(), server =>
+    rpc(server, { type: "gui_observer_close", data: { client_id: OBSERVER_ID } }, signal)));
+  guiServers.clear();
+}
+
 export async function guiOpen(server: string, player: string, invType: string | undefined, rows: number | undefined, title: string, slots?: Record<string, unknown>[]): Promise<ApiResponse> {
   const data: Record<string, unknown> = { player, title };
   if (invType) data.type = invType;
   if (rows !== undefined) data.rows = rows;
   if (slots) data.slots = slots;
-  return rpc(server, { type: "gui_open", data });
+  return guiRequest(server, "gui_open", data);
 }
 
-export async function guiRead(server: string, player: string): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_read", data: { player } });
+export async function guiRead(server: string, player: string, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_read", { player }, signal);
 }
 
-export async function guiSet(server: string, player: string, slots: Record<string, unknown>[]): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_set", data: { player, slots } });
+export function guiDiff(server: string, data: GuiDiffQuery, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_diff", data, signal);
+}
+
+export function guiAcknowledge(server: string, player: string, readReceipt: string, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_acknowledge", { player, read_receipt: readReceipt }, signal);
+}
+
+export async function guiSet(
+  server: string, player: string, slots: Record<string, unknown>[], expectedRevision?: string,
+): Promise<ApiResponse> {
+  const response = await guiRequest(server, expectedRevision ? "gui_set_checked" : "gui_set",
+    { player, slots, expected_revision: expectedRevision });
+  if (expectedRevision && !response.ok && response.data !== null && typeof response.data === "object"
+      && "error" in response.data && response.data.error === "Unknown message type: gui_set_checked") {
+    return { ok: true, status: 200, data: { success: false, error: {
+      code: "gui_set_capability_unavailable", message: "The server plugin does not support checked GUI writes",
+    } } };
+  }
+  return response;
 }
 
 export async function guiClose(server: string, player: string): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_close", data: { player } });
+  return guiRequest(server, "gui_close", { player });
 }
 
 // ── SkriptHub syntax API (local, no MC server needed) ──────────────

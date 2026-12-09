@@ -8,6 +8,7 @@ import com.mcclaude.plugin.handlers.ConsoleHandler;
 import com.mcclaude.plugin.handlers.FileHandler;
 import com.mcclaude.plugin.handlers.GuiDesigner;
 import com.mcclaude.plugin.handlers.ServerInfoHandler;
+import com.mcclaude.plugin.handlers.ServerMetricsHandler;
 import com.mcclaude.plugin.handlers.SkriptBridge;
 import com.mcclaude.plugin.handlers.SkriptTools;
 import okhttp3.OkHttpClient;
@@ -39,6 +40,7 @@ public class WebSocketClient extends WebSocketListener {
     private final CommandHandler commandHandler;
     private final FileHandler fileHandler;
     private final ServerInfoHandler serverInfoHandler;
+    private final ServerMetricsHandler serverMetricsHandler;
     private final SkriptBridge skriptBridge;
     private final SkriptTools skriptTools;
     private final GuiDesigner guiDesigner;
@@ -52,6 +54,7 @@ public class WebSocketClient extends WebSocketListener {
     /** Tracks the request ID when we're expecting a binary frame with encrypted RPC payload */
     private String pendingRpcRequestId;
     private final Set<String> activeRpcIds = ConcurrentHashMap.newKeySet();
+    private final Set<String> activeGuiReads = ConcurrentHashMap.newKeySet();
     /** Tracks the request ID for an in-flight RPC so sendResult/sendError encrypt the response */
 
     public WebSocketClient(McClaudePlugin plugin, SkriptTools skriptTools, ConsoleHandler consoleHandler) {
@@ -62,6 +65,7 @@ public class WebSocketClient extends WebSocketListener {
         this.commandHandler = new CommandHandler(plugin, consoleHandler);
         this.fileHandler = new FileHandler(plugin);
         this.serverInfoHandler = new ServerInfoHandler(plugin);
+        this.serverMetricsHandler = new ServerMetricsHandler(plugin);
         this.skriptBridge = new SkriptBridge(plugin, consoleHandler);
         this.skriptBridge.init();
         this.guiDesigner = new GuiDesigner(plugin);
@@ -105,6 +109,7 @@ public class WebSocketClient extends WebSocketListener {
                 retireConnection(socket);
             }
         }
+        guiDesigner.shutdown();
         // A graceful WebSocket close queues a frame and can leave an HTTP upgrade waiting.
         // Cancel before joining the dispatcher, with no listener monitor held.
         if (socket != null) {
@@ -292,7 +297,11 @@ public class WebSocketClient extends WebSocketListener {
         pendingRpcRequestId = null;
         pendingBinaryWriteId = null;
         pendingBinaryWritePath = null;
+        activeRpcIds.removeAll(activeGuiReads);
+        activeGuiReads.clear();
+        serverMetricsHandler.retire(connection, this::discardResponse);
         consoleHandler.closeConnection(connection);
+        guiDesigner.disconnectConnection(connection);
     }
 
     private void handleMessage(WebSocket connection, JsonObject message) {
@@ -322,6 +331,8 @@ public class WebSocketClient extends WebSocketListener {
 
         if ("rpc_cancel".equals(type)) {
             consoleHandler.cancelWait(connection, id);
+            cancelGuiRead(connection, id);
+            if (serverMetricsHandler.cancel(connection, id)) discardResponse(id);
             return;
         }
         plugin.getLogger().fine("Handling message type: " + type + " (id: " + id + ")");
@@ -344,6 +355,22 @@ public class WebSocketClient extends WebSocketListener {
             }
             case "console_wait" -> {
                 consoleHandler.handleWait(id, payload, this, connection);
+                return;
+            }
+            case "get_server_metrics" -> {
+                if (isRpcMode(id)) {
+                    serverMetricsHandler.handle(connection, id, () -> webSocket == connection && connected,
+                            payload, result -> sendResultFor(connection, id, result));
+                } else {
+                    sendErrorFor(connection, id, "Server metrics require an encrypted RPC request");
+                }
+                return;
+            }
+            case "gui_open", "gui_read", "gui_set", "gui_set_checked", "gui_close", "gui_diff", "gui_acknowledge", "gui_observer_close" -> {
+                boolean trackedRead = type.equals("gui_read") && isRpcMode(id);
+                if (!trackedRead || registerGuiRead(connection, id)) {
+                    guiDesigner.handle(type, id, payload, this, connection, trackedRead);
+                }
                 return;
             }
         }
@@ -391,18 +418,6 @@ public class WebSocketClient extends WebSocketListener {
             case "get_server_capabilities", "list_skripts", "reload_skript", "enable_skript", "disable_skript":
                 skriptTools.handle(type, data, result -> sendResultFor(connection, id, result));
                 break;
-            case "gui_open":
-                guiDesigner.handleGuiOpen(id, data, this);
-                break;
-            case "gui_read":
-                guiDesigner.handleGuiRead(id, data, this);
-                break;
-            case "gui_set":
-                guiDesigner.handleGuiSet(id, data, this);
-                break;
-            case "gui_close":
-                guiDesigner.handleGuiClose(id, data, this);
-                break;
             default:
                 sendError(id, "Unknown message type: " + type);
                 break;
@@ -410,42 +425,85 @@ public class WebSocketClient extends WebSocketListener {
     }
 
     public void sendResult(String id, JsonObject result) {
+        sendResponse(id, resultEnvelope(result));
+    }
+
+    private static JsonObject resultEnvelope(JsonObject result) {
         JsonObject response = new JsonObject();
         response.add("result", result);
         response.add("error", null);
-        sendResponse(id, response);
+        return response;
     }
 
-    public synchronized void sendResultFor(WebSocket connection, String id, JsonObject result) {
-        if (webSocket == connection && connected) {
-            sendResult(id, result);
-        } else {
-            activeRpcIds.remove(id);
-        }
+    public synchronized boolean sendResultFor(WebSocket connection, String id, JsonObject result) {
+        return sendResponseFor(connection, id, resultEnvelope(result));
+    }
+
+    private synchronized boolean registerGuiRead(WebSocket connection, String id) {
+        if (isCurrentConnection(connection)) return activeGuiReads.add(id);
+        discardResponse(id);
+        return false;
+    }
+
+    private synchronized void cancelGuiRead(WebSocket connection, String id) {
+        if (isCurrentConnection(connection) && activeGuiReads.remove(id)) activeRpcIds.remove(id);
+    }
+
+    public boolean isPendingGuiRead(String id) {
+        return activeGuiReads.contains(id);
+    }
+
+    public synchronized boolean sendGuiReadFor(WebSocket connection, String id, JsonObject result) {
+        return activeGuiReads.contains(id) && sendResponseFor(connection, id, resultEnvelope(result));
+    }
+
+    public synchronized void sendGuiReadErrorFor(WebSocket connection, String id, String error) {
+        if (activeGuiReads.contains(id)) sendResponseFor(connection, id, errorEnvelope(error));
+    }
+
+    public synchronized void sendErrorFor(WebSocket connection, String id, String error) {
+        sendResponseFor(connection, id, errorEnvelope(error));
+    }
+
+    public synchronized boolean isCurrentConnection(WebSocket connection) {
+        return webSocket == connection && connected;
+    }
+
+    private boolean sendResponseFor(WebSocket connection, String id, JsonObject response) {
+        if (isCurrentConnection(connection)) return sendResponse(id, response);
+        discardResponse(id);
+        return false;
     }
 
     public void discardResponse(String id) {
+        activeGuiReads.remove(id);
         activeRpcIds.remove(id);
     }
 
     public void sendError(String id, String error) {
+        sendResponse(id, errorEnvelope(error));
+    }
+
+    private static JsonObject errorEnvelope(String error) {
         JsonObject response = new JsonObject();
         response.add("result", null);
         response.addProperty("error", error);
-        sendResponse(id, response);
+        return response;
     }
 
     // The relay associates binary frames with the one stream open on this connection.
-    private synchronized void sendResponse(String id, JsonObject response) {
+    private synchronized boolean sendResponse(String id, JsonObject response) {
+        activeGuiReads.remove(id);
         boolean encrypted = activeRpcIds.remove(id);
         if (webSocket == null || !connected) {
-            return;
+            return false;
         }
         RpcFrames.Outcome outcome = RpcFrames.send(webSocket, id, response, encrypted ? crypto : null);
         if (outcome != RpcFrames.Outcome.SENT) {
             plugin.getLogger().warning("Response for " + id + " was " + outcome.name().toLowerCase(java.util.Locale.ROOT)
                     + " by the connection. The operation may have run.");
         }
+        return outcome == RpcFrames.Outcome.SENT;
     }
 
     /**
