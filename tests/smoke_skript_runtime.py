@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+from uuid import UUID
 from zipfile import ZipFile
 
 
@@ -179,6 +180,99 @@ def check_internal_mount(mcp, scripts, server, mount):
         assert (server / "new/staging/tree/relative.txt").read_text() == "linked mount fixture"
 
 
+def check_console(mcp, fixture, mount, online):
+    schemas = {row["name"]: row["inputSchema"] for row in mcp.call("tools/list")["tools"]}
+    fields = {"server", "cursor", "stream_id", "limit", "contains", "level"}
+    assert set(schemas["tail_console"]["properties"]) == fields
+    assert set(schemas["wait_for_console"]["properties"]) == fields | {"timeout_ms"}
+    assert schemas["wait_for_console"]["required"] == ["server"]
+    initial = mcp.tool("tail_console")
+    stream_id = initial["stream_id"]
+    newest = initial["newest_sequence"]
+    assert UUID(stream_id) and newest > 0
+
+    marker = secrets.token_hex(8)
+    waits = [mcp.send_tool("wait_for_console", cursor=newest, stream_id=stream_id,
+                           contains=marker, level=level) for level in ("INFO", "WARN")]
+    command = mcp.send_tool("send_command", command=f"mcclaude-smoke-console 1 {marker}")
+    replies = mcp.collect(*waits, command)
+    result = replies[command]["structuredContent"]
+    assert result["success"] and UUID(result["request_id"]), result
+    window = result["console_range"]
+    assert window["stream_id"] == stream_id and window["gap"] is None, window
+    for request, level in zip(waits, ("INFO", "WARN")):
+        page = replies[request]["structuredContent"]
+        row, = page["entries"]
+        assert page["status"] == "ready" and row["level"] == level and marker in row["message"], page
+        assert window["start_cursor"] < row["sequence"] <= window["end_cursor"], (row, window)
+        assert row["timestamp_ms"] > 0 and row["logger"] and row["kind"] == "message", row
+    assert any("independent" in line for line in result["output"]), result
+    offline = mcp.tool("send_command_as", player="OfflineFixture", command="version")
+    assert offline["success"] and offline["player"] == "OfflineFixture" and UUID(offline["request_id"])
+    assert "not online" in offline["output"][0] and offline["console_range"]["stream_id"] == stream_id
+
+    burst = "burst-" + marker
+    command = mcp.tool("send_command", command=f"mcclaude-smoke-console 520 {burst}")
+    window = command["console_range"]
+    assert window["gap"]["missed"] >= 20 and window["end_cursor"] >= window["start_cursor"] + 520, window
+    assert any(f"{burst} 519" in line for line in command["output"]), command
+    page = mcp.tool("tail_console", cursor=window["start_cursor"], stream_id=stream_id, limit=3, contains=burst)
+    assert page["gap"] == {"from_sequence": window["start_cursor"] + 1,
+                           "to_sequence": page["oldest_sequence"] - 1,
+                           "missed": page["oldest_sequence"] - window["start_cursor"] - 1}, page
+    seen = [entry["sequence"] for entry in page["entries"]]
+    assert seen == sorted(set(seen)) and len(seen) == 3 and page["has_more"], page
+    resumed = mcp.tool("tail_console", cursor=page["next_cursor"], stream_id=stream_id, limit=3, contains=burst)
+    assert resumed["entries"][0]["sequence"] > seen[-1] and resumed["gap"] is None, resumed
+    legacy = mount("console_read", lines=25, filter=burst.upper())["result"]
+    assert set(legacy) == {"lines", "total"} and legacy["total"] == 500, legacy
+    assert any(f"{burst} 519" in line for line in legacy["lines"]), legacy
+    legacy_mcp = mcp.call("tools/call", {"name": "read_console", "arguments": {
+        "server": mcp.server, "lines": 25, "filter": burst}})
+    assert json.loads(legacy_mcp["content"][0]["text"])["total"] == 500
+
+    before_wait = mcp.tool("tail_console")["newest_sequence"]
+    timeout = mcp.tool("wait_for_console", cursor=before_wait, stream_id=stream_id,
+                       contains="absent-" + marker, timeout_ms=40)
+    assert timeout["status"] == "timeout" and not timeout["entries"], timeout
+    bad = mount("console_wait", cursor=before_wait, contains=[])
+    assert bad["result"]["error"]["code"] == "console_invalid_options", bad
+    invalid = mcp.call("tools/call", {"name": "wait_for_console", "arguments": {
+        "server": mcp.server, "regex": "unsupported"}})
+    assert invalid["isError"], invalid
+    mcp.tool("tail_console", error="console_cursor_unavailable", stream_id=str(UUID(int=0)))
+
+    def fill_wait_slots():
+        cursor = mcp.tool("tail_console")["newest_sequence"]
+        pending = {mcp.send_tool("wait_for_console", cursor=cursor, stream_id=stream_id,
+                                 contains="absent-" + marker, timeout_ms=20_000) for _ in range(5)}
+        busy = mcp.responses.get(timeout=5)
+        assert busy["id"] in pending and busy["result"]["structuredContent"]["error"]["code"] == "console_wait_limit", busy
+        pending.remove(busy["id"])
+        return cursor, pending
+
+    cursor, pending = fill_wait_slots()
+    mcp.send("notifications/cancelled", {"requestId": pending.pop(), "reason": "disposable cancellation test"},
+             notification=True)
+
+    def slot_freed():
+        request = mcp.send_tool("wait_for_console", cursor=cursor, stream_id=stream_id,
+                                contains="absent-" + marker, timeout_ms=50)
+        reply = mcp.collect(request)[request]["structuredContent"]
+        return reply.get("status") == "timeout"
+
+    wait_for(slot_freed, "cancelled HTTP wait to free its plugin slot", timeout=5)
+    for action, marker_file in (("reconnect", "reconnected"), ("reenable", "reenabled")):
+        write(fixture / action)
+        wait_for(lambda: (fixture / marker_file).exists(), marker_file, timeout=15)
+        assert all(value["isError"] for value in mcp.collect(*pending).values())
+        wait_for(online, f"relay connection after {action}", timeout=15)
+        after = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
+        assert after["stream_id"] == stream_id and after["newest_sequence"] >= cursor, after
+        if action == "reconnect":
+            cursor, pending = fill_wait_slots()
+
+
 def check(mcp, fixture, scripts, args, work, env):
     def online():
         result = mcp.call("tools/call", {"name": "list_servers", "arguments": {}})
@@ -222,6 +316,10 @@ def check(mcp, fixture, scripts, args, work, env):
                      "Skript startup completion", timeout=10)
     def mount(operation, **data):
         return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
+
+    if args.console_only:
+        check_console(mcp, fixture, mount, online)
+        return
 
     if args.case == "internal":
         assert ready["unavailable_reason"] is None, ready
@@ -416,9 +514,12 @@ def main():
     parser.add_argument("--case", choices=("authorized", "internal", "unapproved", "mismatched", "excluded"),
                         default="authorized")
     parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
+    parser.add_argument("--console-only", action="store_true", help="Exercise console and command RPCs after normal startup")
     parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
     args = parser.parse_args()
+    if args.console_only and args.startup_case != "normal":
+        parser.error("--console-only requires normal startup")
     work = Path(tempfile.mkdtemp(prefix="mcclaude-skript-smoke-", dir=args.log_parent)).resolve()
     server = work / "server"
     alias = server / ALIAS
@@ -496,7 +597,8 @@ def main():
                     paper.wait(timeout=5)
             relay.terminate()
             relay.wait(timeout=10)
-    print(f"PASS {os.name} {args.case} {args.startup_case}: Skript 2.17.2 through Paper, encrypted relay, and MCP")
+    feature = "Console observation" if args.console_only else "Skript 2.17.2"
+    print(f"PASS {os.name} {args.case} {args.startup_case}: {feature} through Paper, encrypted relay, and MCP")
 
 
 if __name__ == "__main__":

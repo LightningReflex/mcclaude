@@ -6,6 +6,8 @@ import { z } from "zod";
 import {
   listServers,
   readConsole,
+  tailConsole,
+  waitForConsole,
   sendCommand,
   sendCommandAs,
   getServerInfo,
@@ -91,6 +93,22 @@ async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>) {
   }
 }
 
+async function handleConsole(fn: () => ReturnType<typeof tailConsole>) {
+  try {
+    const res = await fn();
+    if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      return {
+        ...textResult(res.data),
+        structuredContent: res.data as Record<string, unknown>,
+        isError: res.data.success === false,
+      };
+    }
+    return handleApi(async () => res);
+  } catch (err) {
+    return errorResult(err instanceof Error ? err.message : "The console request failed");
+  }
+}
+
 // ── Server setup ────────────────────────────────────────────────────
 
 const server = new McpServer({
@@ -109,14 +127,45 @@ server.tool(
 
 server.tool(
   "read_console",
-  "Read recent console output from a live Minecraft server. This is the ONLY way to see server console logs — they are not available on the filesystem. Use your local file or shell tools for files instead.",
+  "Read recent formatted console output. Use tail_console to resume from a cursor or wait_for_console to wait for new output.",
   {
     server: z.string().describe("Server ID (get this from list_servers)"),
     lines: z.number().optional().describe("Number of lines to return (default 50)"),
-    filter: z.string().optional().describe("Regex filter for console lines"),
+    filter: z.string().optional().describe("Case-insensitive literal substring of a formatted console line"),
   },
   async ({ server: serverId, lines, filter }) =>
     handleApi(() => readConsole(serverId, lines, filter))
+);
+
+const consoleQuery = {
+  server: z.string().describe("Server ID from list_servers"),
+  cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()
+    .describe("Last processed sequence from next_cursor. Defaults to 0."),
+  stream_id: z.string().max(36).min(1).optional().describe("Stream ID from the previous result. Detects server restarts."),
+  limit: z.number().int().min(1).max(100).optional().describe("Maximum matching entries to return, default 50"),
+  contains: z.string().min(1).max(128).optional().describe("Case-insensitive literal substring of the message"),
+  level: z.enum(["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]).optional().describe("Exact log level"),
+};
+
+server.registerTool(
+  "tail_console",
+  {
+    description: "Read console entries after a sequence cursor. Returns ordered entries, a resume cursor, and any retention gap.",
+    inputSchema: z.strictObject(consoleQuery),
+  },
+  async ({ server: serverId, ...query }, { signal }) => handleConsole(() => tailConsole(serverId, query, signal)),
+);
+
+server.registerTool(
+  "wait_for_console",
+  {
+    description: "Wait for matching console entries or a retention gap after a cursor, with a bounded timeout.",
+    inputSchema: z.strictObject({
+      ...consoleQuery,
+      timeout_ms: z.number().int().min(0).max(20_000).optional().describe("Wait time in milliseconds, default 10000"),
+    }),
+  },
+  async ({ server: serverId, ...query }, { signal }) => handleConsole(() => waitForConsole(serverId, query, signal)),
 );
 
 server.tool(
@@ -127,7 +176,7 @@ server.tool(
     command: z.string().describe("Command to execute (without leading /)"),
   },
   async ({ server: serverId, command }) =>
-    handleApi(() => sendCommand(serverId, command))
+    handleConsole(() => sendCommand(serverId, command))
 );
 
 server.tool(
@@ -140,7 +189,7 @@ server.tool(
     command: z.string().describe("Command to execute (without leading /)"),
   },
   async ({ server: serverId, player, command }) =>
-    handleApi(() => sendCommandAs(serverId, player, command))
+    handleConsole(() => sendCommandAs(serverId, player, command))
 );
 
 server.tool(

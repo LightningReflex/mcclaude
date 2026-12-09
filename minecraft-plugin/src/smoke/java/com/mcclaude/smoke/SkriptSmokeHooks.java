@@ -27,6 +27,17 @@ public final class SkriptSmokeHooks extends JavaPlugin {
     @SuppressWarnings("removal")
     public void onEnable() {
         fixtures = getDataFolder().toPath();
+        getCommand("mcclaude-smoke-console").setExecutor((sender, command, label, args) -> {
+            int count = Integer.parseInt(args[0]);
+            String marker = "console-test " + args[1];
+            for (int i = 0; i < count; i++) {
+                getLogger().info(marker + " " + i);
+            }
+            if (count == 1) {
+                Bukkit.getScheduler().runTaskLater(this, () -> Bukkit.getLogger().warning(marker + " independent"), 1L);
+            }
+            return true;
+        });
         Skript.registerStructure(Probe.class, null, NodeType.SIMPLE, "mcclaude smoke startup barrier",
                 "mcclaude smoke reload barrier", "mcclaude smoke parser exception");
         ScriptLoader.eventRegistry().register(ScriptLoader.ScriptInitEvent.class, script -> {

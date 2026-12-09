@@ -1,5 +1,6 @@
 package com.mcclaude.plugin;
 
+import com.mcclaude.plugin.handlers.ConsoleHandler;
 import com.mcclaude.plugin.handlers.SkriptTools;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -18,6 +19,7 @@ public class McClaudePlugin extends JavaPlugin {
 
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
+    private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
     private final ReentrantLock fileLock = new ReentrantLock();
     private volatile Path externalSkriptRoot;
     private String serverUrl;
@@ -53,7 +55,8 @@ public class McClaudePlugin extends JavaPlugin {
         if (skriptTools == null) {
             skriptTools = new SkriptTools(this);
         }
-        webSocketClient = new WebSocketClient(this, skriptTools);
+        consoleHandler.start();
+        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
         webSocketClient.connect();
 
         McClaudeCommand cmd = new McClaudeCommand(this);
@@ -69,6 +72,7 @@ public class McClaudePlugin extends JavaPlugin {
             webSocketClient.disconnect();
             webSocketClient = null;
         }
+        consoleHandler.shutdown();
         if (skriptTools != null) {
             skriptTools.pause();
         }
@@ -210,7 +214,7 @@ public class McClaudePlugin extends JavaPlugin {
         if (webSocketClient != null) {
             webSocketClient.disconnect();
         }
-        webSocketClient = new WebSocketClient(this, skriptTools);
+        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
         webSocketClient.connect();
     }
 

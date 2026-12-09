@@ -22,6 +22,7 @@ interface PluginConnection {
   ws: WebSocket;
   serverName: string;
   tokenHash: string;
+  supportsRpcCancellation: boolean;
   connectedAt: Date;
   pendingRequests: Map<string, PendingRequest>;
   activeStream: { id: string; chunks: Buffer[] } | null;
@@ -103,12 +104,28 @@ app.post("/api/servers/:id/rpc", requireToken, async (req, res) => {
 
   log.debug("RPC request:", requestId.slice(0, 8), "→", plugin.serverName, `(${body.length} bytes)`);
 
+  const cancel = (reason: Error) => {
+    const pending = plugin.pendingRequests.get(requestId);
+    if (!pending) return;
+    plugin.pendingRequests.delete(requestId);
+    clearTimeout(pending.timer);
+    if (plugin.activeStream?.id === requestId) plugin.activeStream = null;
+    if (plugin.supportsRpcCancellation && plugin.ws.readyState === WebSocket.OPEN) {
+      // The relay needs only the opaque request ID. The plugin decides what it can cancel.
+      plugin.ws.send(JSON.stringify({ id: requestId, type: "rpc_cancel" }));
+    }
+    pending.reject(reason);
+  };
+  const onClose = () => {
+    if (!res.writableEnded) cancel(new Error("Client disconnected"));
+  };
+  if (res.destroyed) return;
+  res.once("close", onClose);
   try {
     const response = await new Promise<{ binary?: Buffer; json?: any }>((resolve, reject) => {
       const timer = setTimeout(() => {
-        plugin.pendingRequests.delete(requestId);
         log.warn("RPC timeout:", requestId.slice(0, 8), "for", plugin.serverName);
-        reject(new Error("Request timed out"));
+        cancel(new Error("Request timed out"));
       }, REQUEST_TIMEOUT);
 
       plugin.pendingRequests.set(requestId, { resolve, reject, timer });
@@ -117,6 +134,7 @@ app.post("/api/servers/:id/rpc", requireToken, async (req, res) => {
       plugin.ws.send(body);
     });
 
+    if (res.destroyed) return;
     if (response.binary) {
       log.debug("RPC response:", requestId.slice(0, 8), `binary (${response.binary.length} bytes)`);
       res.setHeader("Content-Type", "application/octet-stream");
@@ -126,8 +144,12 @@ app.post("/api/servers/:id/rpc", requireToken, async (req, res) => {
       res.json(response.json || response);
     }
   } catch (err: any) {
-    log.error("RPC error:", requestId.slice(0, 8), err.message);
-    res.status(502).json({ error: err.message });
+    if (!res.destroyed) {
+      log.error("RPC error:", requestId.slice(0, 8), err.message);
+      res.status(502).json({ error: err.message });
+    }
+  } finally {
+    res.removeListener("close", onClose);
   }
 });
 
@@ -150,7 +172,7 @@ httpServer.on("upgrade", (request, socket, head) => {
       return;
     }
     wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit("connection", ws, tokenHash, name);
+      wss.emit("connection", ws, tokenHash, name, request.headers["x-mcclaude-rpc-cancel"] === "1");
     });
   } else {
     socket.write("HTTP/1.1 404\r\n\r\n");
@@ -158,18 +180,20 @@ httpServer.on("upgrade", (request, socket, head) => {
   }
 });
 
-wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string) => {
+wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supportsRpcCancellation: boolean) => {
   // Deterministic ID: same token + name = same ID across reconnects
   const MCCLAUDE_NS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
   const id = uuidv5(tokenHash + ":" + serverName, MCCLAUDE_NS);
   const plugin: PluginConnection = {
-    ws, serverName, tokenHash,
+    ws, serverName, tokenHash, supportsRpcCancellation,
     connectedAt: new Date(),
     pendingRequests: new Map(),
     activeStream: null,
   };
 
+  const previous = plugins.get(id);
   plugins.set(id, plugin);
+  previous?.ws.close(1000, "Connection superseded");
   log.info("Plugin connected:", serverName, `(${id.slice(0, 8)}, token: ${tokenHash.slice(0, 8)})`);
 
   ws.on("message", (raw, isBinary) => {
@@ -186,7 +210,7 @@ wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string) => {
 
       if (msg.stream === "start" && msg.id) {
         log.debug("Stream start:", msg.id.slice(0, 8), "from", serverName);
-        plugin.activeStream = { id: msg.id, chunks: [] };
+        plugin.activeStream = plugin.pendingRequests.has(msg.id) ? { id: msg.id, chunks: [] } : null;
         return;
       }
 
@@ -224,7 +248,9 @@ wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string) => {
       clearTimeout(p.timer);
       p.reject(new Error("Connection closed"));
     }
-    plugins.delete(id);
+    plugin.pendingRequests.clear();
+    plugin.activeStream = null;
+    if (plugins.get(id) === plugin) plugins.delete(id);
     log.info("Plugin disconnected:", serverName);
   });
 

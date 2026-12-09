@@ -121,6 +121,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md") -> st
         "",
         "- `mcclaude list_servers` — list all servers and their IDs",
         "- `mcclaude read_console` — read live console output",
+        "- `mcclaude tail_console` / `mcclaude wait_for_console` — resume console observation using the returned stream ID and cursor",
         "- `mcclaude send_command` — execute server commands as console",
         "- `mcclaude send_command_as` — execute a command as a specific online player",
         "- `mcclaude get_server_info` — get live TPS, player count, version",
@@ -160,6 +161,7 @@ def _tools_list(server_id: str, plugin_names: set) -> str:
     tools = [
         f'- `mcclaude list_servers` — get server IDs (this server\'s ID is `{server_id}`)',
         f'- `mcclaude read_console` — read live console output (server={server_id})',
+        f'- `mcclaude tail_console` / `mcclaude wait_for_console` — resume console observation using the returned stream ID and cursor (server={server_id})',
         f'- `mcclaude send_command` — execute server commands like tps, say, give as console (server={server_id})',
         f'- `mcclaude send_command_as` — execute a command AS a specific online player (server={server_id}, player=name, command=...). Use when sender identity matters (permissions, `sender instanceof Player`, etc.). Only console output is captured — messages sent directly to the player\'s chat are not visible. Subject to the Player safety rules above.',
         f'- `mcclaude get_server_info` — get live TPS, player count, version (server={server_id})',

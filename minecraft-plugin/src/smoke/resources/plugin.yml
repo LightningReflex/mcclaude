@@ -3,3 +3,6 @@ version: '1.0.0'
 main: com.mcclaude.smoke.SkriptSmokeHooks
 api-version: '1.21'
 depend: [Skript]
+commands:
+  mcclaude-smoke-console:
+    description: Emit marked log entries for the disposable console test

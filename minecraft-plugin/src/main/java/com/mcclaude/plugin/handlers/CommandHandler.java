@@ -4,15 +4,14 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mcclaude.plugin.McClaudePlugin;
 import com.mcclaude.plugin.WebSocketClient;
+import okhttp3.WebSocket;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
+import org.bukkit.command.CommandSender;
 
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.Locale;
 import java.util.logging.Level;
 
 public class CommandHandler {
-
     private final McClaudePlugin plugin;
     private final ConsoleHandler consoleHandler;
 
@@ -21,161 +20,78 @@ public class CommandHandler {
         this.consoleHandler = consoleHandler;
     }
 
-    public void handleCommand(String id, JsonObject data, WebSocketClient client) {
-        String rawCommand = data.has("command") ? data.get("command").getAsString() : null;
-
-        if (rawCommand == null || rawCommand.isEmpty()) {
-            client.sendError(id, "No command provided");
-            return;
-        }
-
-        String command = rawCommand;
-
-        // Strip leading slash if present
-        if (command.startsWith("/")) {
-            command = command.substring(1);
-        }
-
-        // Check if command is blocked
-        String baseCommand = command.split("\\s+")[0].toLowerCase();
-        for (String blocked : plugin.getBlockedCommands()) {
-            if (baseCommand.equals(blocked.toLowerCase())) {
-                client.sendError(id, "Command '" + baseCommand + "' is blocked by McClaude configuration");
-                return;
-            }
-        }
-
-        final String finalCommand = command;
-
-        // Capture console output before and after command execution
-        // by using the console sender (which works with all command types)
-        CompletableFuture<String> future = new CompletableFuture<>();
-
-        Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            // Snapshot the console log position before executing
-            int logSizeBefore = consoleHandler.getLogSize();
-
-            try {
-                boolean result = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), finalCommand);
-                if (!result) {
-                    future.complete("Unknown command or command failed: " + finalCommand);
-                    return null;
-                }
-            } catch (Exception e) {
-                plugin.getLogger().log(Level.WARNING, "Error executing command via McClaude: " + finalCommand, e);
-                future.complete("Error: " + e.getMessage());
-                return null;
-            }
-
-            // Give a tick for output to appear, then capture new log lines
-            Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                List<String> newLines = consoleHandler.getLogsSince(logSizeBefore);
-                StringBuilder sb = new StringBuilder();
-                for (String line : newLines) {
-                    sb.append(line).append("\n");
-                }
-                future.complete(sb.length() > 0 ? sb.toString().trim() : "Command executed successfully.");
-            }, 5L);
-
-            return null;
-        });
-
-        future.thenAccept(output -> {
-            JsonObject result = new JsonObject();
-            result.addProperty("command", finalCommand);
-            JsonArray outputArray = new JsonArray();
-            for (String line : output.split("\n")) {
-                outputArray.add(line);
-            }
-            result.add("output", outputArray);
-            result.addProperty("success", true);
-            client.sendResult(id, result);
-        }).exceptionally(throwable -> {
-            client.sendError(id, "Failed to execute command: " + throwable.getMessage());
-            return null;
-        });
+    public void handleCommand(String id, JsonObject data, WebSocketClient client, WebSocket connection) {
+        execute(id, data, client, connection, null);
     }
 
-    public void handleCommandAsPlayer(String id, JsonObject data, WebSocketClient client) {
-        String playerName = data.has("player") ? data.get("player").getAsString() : null;
-        String rawCommand = data.has("command") ? data.get("command").getAsString() : null;
-
-        if (playerName == null || playerName.isEmpty()) {
+    public void handleCommandAsPlayer(String id, JsonObject data, WebSocketClient client, WebSocket connection) {
+        String player = data.has("player") ? data.get("player").getAsString() : null;
+        if (player == null || player.isEmpty()) {
             client.sendError(id, "No player provided");
             return;
         }
-        if (rawCommand == null || rawCommand.isEmpty()) {
+        execute(id, data, client, connection, player);
+    }
+
+    private void execute(String id, JsonObject data, WebSocketClient client, WebSocket connection, String player) {
+        String raw = data.has("command") ? data.get("command").getAsString() : "";
+        String command = raw.startsWith("/") ? raw.substring(1) : raw;
+        if (command.isBlank()) {
             client.sendError(id, "No command provided");
             return;
         }
-
-        String command = rawCommand;
-        if (command.startsWith("/")) {
-            command = command.substring(1);
-        }
-
-        String baseCommand = command.split("\\s+")[0].toLowerCase();
+        String base = command.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
         for (String blocked : plugin.getBlockedCommands()) {
-            if (baseCommand.equals(blocked.toLowerCase())) {
-                client.sendError(id, "Command '" + baseCommand + "' is blocked by McClaude configuration");
+            if (base.equalsIgnoreCase(blocked)) {
+                client.sendError(id, "Command '" + base + "' is blocked by McClaude configuration");
                 return;
             }
         }
 
-        final String finalCommand = command;
-        final String finalPlayerName = playerName;
-        CompletableFuture<String> future = new CompletableFuture<>();
-
-        Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            Player player = Bukkit.getPlayerExact(finalPlayerName);
-            if (player == null) {
-                future.complete("Error: player '" + finalPlayerName + "' is not online");
-                return null;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            CommandSender sender = player == null ? Bukkit.getConsoleSender() : Bukkit.getPlayerExact(player);
+            long start = consoleHandler.cursor();
+            if (sender == null) {
+                reply(id, client, connection, player, command, start, "Error: player '" + player + "' is not online");
+                return;
             }
-
-            int logSizeBefore = consoleHandler.getLogSize();
-
             try {
-                boolean result = Bukkit.dispatchCommand(player, finalCommand);
-                if (!result) {
-                    future.complete("Unknown command or command failed: " + finalCommand);
-                    return null;
+                if (!Bukkit.dispatchCommand(sender, command)) {
+                    reply(id, client, connection, player, command, start, "Unknown command or command failed: " + command);
+                    return;
                 }
             } catch (Exception e) {
-                plugin.getLogger().log(Level.WARNING,
-                    "Error executing command as " + finalPlayerName + ": " + finalCommand, e);
-                future.complete("Error: " + e.getMessage());
-                return null;
+                String owner = player == null ? "via McClaude" : "as " + player;
+                plugin.getLogger().log(Level.WARNING, "Error executing command " + owner + ": " + command, e);
+                reply(id, client, connection, player, command, start, "Error: " + e.getMessage());
+                return;
             }
-
-            Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                List<String> newLines = consoleHandler.getLogsSince(logSizeBefore);
-                StringBuilder sb = new StringBuilder();
-                for (String line : newLines) {
-                    sb.append(line).append("\n");
-                }
-                future.complete(sb.length() > 0
-                    ? sb.toString().trim()
-                    : "Command executed (no console output captured — messages sent directly to the player via sendMessage are not visible to McClaude).");
-            }, 1L);
-
-            return null;
+            Bukkit.getScheduler().runTaskLater(plugin,
+                    () -> reply(id, client, connection, player, command, start, null), player == null ? 5L : 1L);
         });
+    }
 
-        future.thenAccept(output -> {
-            JsonObject result = new JsonObject();
-            result.addProperty("command", finalCommand);
-            result.addProperty("player", finalPlayerName);
-            JsonArray outputArray = new JsonArray();
-            for (String line : output.split("\n")) {
-                outputArray.add(line);
-            }
-            result.add("output", outputArray);
-            result.addProperty("success", true);
-            client.sendResult(id, result);
-        }).exceptionally(throwable -> {
-            client.sendError(id, "Failed to execute command as player: " + throwable.getMessage());
-            return null;
-        });
+    private void reply(String id, WebSocketClient client, WebSocket connection, String player, String command,
+                       long start, String failureOutput) {
+        ConsoleHandler.CommandWindow window = consoleHandler.commandWindow(start);
+        String output = failureOutput == null ? String.join("\n", window.lines()).trim() : failureOutput;
+        if (output.isEmpty()) {
+            output = player == null ? "Command executed successfully."
+                    : "Command executed (no console output captured — messages sent directly to the player via sendMessage are not visible to McClaude).";
+        }
+        JsonArray lines = new JsonArray();
+        for (String line : output.split("\n")) {
+            lines.add(line);
+        }
+        JsonObject result = new JsonObject();
+        result.addProperty("command", command);
+        if (player != null) {
+            result.addProperty("player", player);
+        }
+        result.add("output", lines);
+        result.addProperty("success", true);
+        result.addProperty("request_id", id);
+        result.add("console_range", window.range());
+        client.sendResultFor(connection, id, result);
     }
 }

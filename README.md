@@ -10,6 +10,8 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 |------|---------|
 | `list_servers` | Get all servers reachable with the current token |
 | `read_console` | Read recent console output (50 lines by default) |
+| `tail_console` | Read ordered console entries after a sequence cursor |
+| `wait_for_console` | Wait for matching console entries or a retention gap |
 | `send_command` | Execute a server command as console (no leading slash) |
 | `send_command_as` | Execute a command as a specific online player (proper sender, captures console output — chat-only output is not captured) |
 | `get_server_info` | Live TPS, MOTD, player count, version |
@@ -29,6 +31,16 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 | `search_skript_syntax` | Query SkriptHub for Skript syntax (no server needed) |
 
 In addition to these tools, the user client mounts the server's filesystem as a Windows drive, so your agent reads and edits plugin files (`.sk`, `.yml`, etc.) using local file or shell tools. The drive root and each server's mounted root expose virtual, read-only `CLAUDE.md` and `AGENTS.md` files with equivalent guidance. Server instructions describe installed plugins (Skript, skript-reflect, skript-gui, Citizens, PlaceholderAPI, TAB, FancyHolograms, LuckPerms, Vault, etc.) and how to work with them. These generated files take precedence over same-named remote files at those roots; the remote files are not modified.
+
+### Console observation
+
+Both tools take a `server` ID from `list_servers`. They accept an optional nonnegative integer `cursor` (default 0), `stream_id`, and integer `limit` (1–100, default 50). Use the previous response's `next_cursor` and `stream_id` to resume. The cursor is exclusive. Filters accept `contains` (a case-insensitive literal substring of the message, 1–128 characters) and `level` (exactly `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, or `FATAL`). Regex is unsupported.
+
+- Entries have a stable `sequence`, `timestamp_ms` in Unix milliseconds, `level`, `logger`, `message`, `kind` (`message` or `exception`), and `text_truncated`. The plugin retains 500 entries, each with a message of at most 8,192 UTF-16 code units.
+- Results include `oldest_sequence`, `newest_sequence`, `next_cursor`, `has_more`, and `gap`. A gap gives the inclusive missing `from_sequence` and `to_sequence` and the number `missed`. The cursor advances over filtered-out entries. `has_more` means unscanned entries remain, which may include nonmatches. An empty stream returns cursor 0 with null bounds and gap.
+- Capture continues while the plugin is enabled, including during relay disconnects. Relay reconnects and re-enabling the same plugin instance preserve the cursor. A new plugin instance starts a new stream. If the stream ID differs or the cursor is ahead of the stream, the tool returns `console_cursor_unavailable` and the current stream ID. Resume from 0 to read the new stream.
+- `wait_for_console` also accepts integer `timeout_ms` (0–20,000, default 10,000). It returns `ready` on a match or a retention gap, or `timeout` with the scanned cursor. The plugin allows up to 16 pending waits per server and four per MCP instance. Direct callers without a client identity share four slots. An updated relay forwards abandoned requests by opaque request ID to plugins that advertise cancellation support. A plugin disconnect, disable, or stop cancels pending waits.
+- `read_console` keeps its formatted `lines` and retained count `total`. Both command tools keep their existing output and add `request_id` and `console_range`. The range gives the stream ID, exclusive `start_cursor`, inclusive `end_cursor`, and any retention gap. It covers the dispatch and the following five server ticks for console commands or one tick for player commands, and can include unrelated server or addon logs. The legacy `success` field indicates a handled response. Dispatch failures appear in `output`. Output emitted later or sent directly to a player's chat may be absent. Use the structured Skript runtime tools to determine Skript outcomes.
 
 ### Skript runtime tools
 
@@ -180,6 +192,8 @@ in both TypeScript projects. From the repository root, run
 The runner starts an isolated server and relay and prints the directory containing their logs.
 Use `--case unapproved`, `--case mismatched`, or `--case excluded` to check denial for an empty setting, a different canonical root, or the mount's path policy.
 Use `--case internal` to check mounted directory moves and link handling with a physical in-server Skript folder.
+Use `--console-only` to exercise console cursors, waits, and command correlation through the encrypted relay.
+Run `node tests/smoke_relay_cancel.mjs` after building the relay to check legacy framing and cancellation negotiation.
 Use `--startup-case failed` or `--startup-case late` to check failure and late plugin attachment.
 
 ## A note on AI assistance

@@ -10,7 +10,7 @@ try {
   // No dotenv — env vars come from the coding agent's MCP configuration
 }
 
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { encryptRaw, decryptRaw } from "./crypto.js";
 
 const API_URL = (process.env.MCCLAUDE_URL || process.env.MCCLAUDE_API_URL || "http://localhost:3000").replace(
@@ -21,6 +21,7 @@ export const TOKEN = process.env.MCCLAUDE_TOKEN || process.env.MCCLAUDE_API_KEY 
 const TOKEN_HASH = TOKEN
   ? createHash("sha256").update(TOKEN).digest("hex")
   : "";
+const OBSERVER_ID = randomUUID();
 
 if (!TOKEN) {
   console.error(
@@ -64,7 +65,7 @@ async function request(
   return { ok: res.ok, status: res.status, data };
 }
 
-async function rpc(server: string, rpcRequest: Record<string, unknown>): Promise<ApiResponse> {
+async function rpc(server: string, rpcRequest: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse> {
   const payload = Buffer.from(JSON.stringify(rpcRequest));
   const encrypted = encryptRaw(TOKEN, payload);
 
@@ -75,6 +76,7 @@ async function rpc(server: string, rpcRequest: Record<string, unknown>): Promise
       "X-Token-Hash": TOKEN_HASH,
     },
     body: new Uint8Array(encrypted),
+    signal,
   });
 
   if (!res.ok) {
@@ -107,6 +109,24 @@ export async function readConsole(
   if (lines !== undefined) data.lines = lines;
   if (filter !== undefined) data.filter = filter;
   return rpc(server, { type: "console_read", data });
+}
+
+interface ConsoleQuery {
+  cursor?: number;
+  stream_id?: string;
+  limit?: number;
+  contains?: string;
+  level?: string;
+}
+
+export function tailConsole(server: string, data: ConsoleQuery, signal: AbortSignal): Promise<ApiResponse> {
+  return rpc(server, { type: "console_tail", data }, signal);
+}
+
+export function waitForConsole(
+  server: string, data: ConsoleQuery & { timeout_ms?: number }, signal: AbortSignal,
+): Promise<ApiResponse> {
+  return rpc(server, { type: "console_wait", data: { ...data, client_id: OBSERVER_ID } }, signal);
 }
 
 export async function sendCommand(

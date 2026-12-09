@@ -283,7 +283,7 @@ public class SkriptBridge {
 
     private void evalBatchViaDispatch(String id, List<String> codes, WebSocketClient client) {
         Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            int logSizeBefore = consoleHandler.getLogSize();
+            long cursorBefore = consoleHandler.cursor();
 
             for (String code : codes) {
                 try {
@@ -294,7 +294,7 @@ public class SkriptBridge {
             }
 
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                List<String> newLines = consoleHandler.getLogsSince(logSizeBefore);
+                List<String> newLines = consoleHandler.getLogsSince(cursorBefore);
                 JsonObject result = new JsonObject();
                 result.addProperty("method", "dispatch");
                 result.addProperty("batch", true);
@@ -314,7 +314,7 @@ public class SkriptBridge {
 
     private void evalViaDispatch(String id, String code, WebSocketClient client) {
         Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            int logSizeBefore = consoleHandler.getLogSize();
+            long cursorBefore = consoleHandler.cursor();
 
             try {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sk effect " + code);
@@ -325,7 +325,7 @@ public class SkriptBridge {
 
             // Wait a tick for output
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                List<String> newLines = consoleHandler.getLogsSince(logSizeBefore);
+                List<String> newLines = consoleHandler.getLogsSince(cursorBefore);
                 JsonObject result = new JsonObject();
                 result.addProperty("code", code);
                 result.addProperty("method", "dispatch");

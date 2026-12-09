@@ -1,7 +1,6 @@
 package com.mcclaude.plugin;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mcclaude.plugin.handlers.CommandHandler;
@@ -21,7 +20,6 @@ import org.bukkit.Bukkit;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.Base64;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jetbrains.annotations.NotNull;
@@ -44,8 +42,8 @@ public class WebSocketClient extends WebSocketListener {
     private final GuiDesigner guiDesigner;
 
     private OkHttpClient httpClient;
-    private WebSocket webSocket;
-    private boolean connected;
+    private volatile WebSocket webSocket;
+    private volatile boolean connected;
     private boolean intentionalDisconnect;
     private int reconnectTaskId = -1;
 
@@ -54,12 +52,12 @@ public class WebSocketClient extends WebSocketListener {
     private final Set<String> activeRpcIds = ConcurrentHashMap.newKeySet();
     /** Tracks the request ID for an in-flight RPC so sendResult/sendError encrypt the response */
 
-    public WebSocketClient(McClaudePlugin plugin, SkriptTools skriptTools) {
+    public WebSocketClient(McClaudePlugin plugin, SkriptTools skriptTools, ConsoleHandler consoleHandler) {
         this.plugin = plugin;
         this.skriptTools = skriptTools;
         this.gson = new Gson();
         this.crypto = new CryptoUtil(plugin.getServerToken());
-        this.consoleHandler = new ConsoleHandler(plugin, this);
+        this.consoleHandler = consoleHandler;
         this.commandHandler = new CommandHandler(plugin, consoleHandler);
         this.fileHandler = new FileHandler(plugin);
         this.serverInfoHandler = new ServerInfoHandler(plugin);
@@ -70,13 +68,15 @@ public class WebSocketClient extends WebSocketListener {
         this.intentionalDisconnect = false;
     }
 
-    public void connect() {
+    public synchronized void connect() {
         intentionalDisconnect = false;
 
-        httpClient = new OkHttpClient.Builder()
-                .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(30, TimeUnit.SECONDS)
-                .build();
+        if (httpClient == null) {
+            httpClient = new OkHttpClient.Builder()
+                    .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .pingInterval(30, TimeUnit.SECONDS)
+                    .build();
+        }
 
         String serverName = plugin.getDisplayName();
         String tokenHash = sha256(plugin.getServerToken());
@@ -84,20 +84,21 @@ public class WebSocketClient extends WebSocketListener {
 
         Request request = new Request.Builder()
                 .url(url)
+                .header("X-McClaude-Rpc-Cancel", "1")
                 .build();
 
         plugin.getLogger().info("Connecting to WebSocket: " + plugin.getServerUrl());
         webSocket = httpClient.newWebSocket(request, this);
     }
 
-    public void disconnect() {
+    public synchronized void disconnect() {
         intentionalDisconnect = true;
         cancelReconnect();
-        consoleHandler.shutdown();
 
         if (webSocket != null) {
-            webSocket.close(1000, "Plugin disabling");
-            webSocket = null;
+            WebSocket socket = webSocket;
+            retireConnection(socket);
+            socket.close(1000, "Plugin disconnecting");
         }
         if (httpClient != null) {
             httpClient.dispatcher().executorService().shutdown();
@@ -114,14 +115,14 @@ public class WebSocketClient extends WebSocketListener {
         return guiDesigner;
     }
 
-    public void sendMessage(JsonObject message) {
+    public synchronized void sendMessage(JsonObject message) {
         if (webSocket != null && connected) {
             String json = gson.toJson(message);
             webSocket.send(json);
         }
     }
 
-    public void sendBinaryFrame(byte[] data) {
+    private void sendBinaryFrame(byte[] data) {
         if (webSocket != null && connected) {
             webSocket.send(ByteString.of(data));
         }
@@ -132,17 +133,22 @@ public class WebSocketClient extends WebSocketListener {
     }
 
     @Override
-    public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+    public synchronized void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+        if (this.webSocket != webSocket || intentionalDisconnect) {
+            webSocket.close(1000, "Connection superseded");
+            return;
+        }
         connected = true;
+        consoleHandler.openConnection(webSocket);
         plugin.getLogger().info("Connected to McClaude intermediate server.");
-        consoleHandler.start();
     }
 
     @Override
     public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+        if (this.webSocket != webSocket || !connected) return;
         try {
             JsonObject message = JsonParser.parseString(text).getAsJsonObject();
-            handleMessage(message);
+            handleMessage(webSocket, message);
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING, "Failed to parse incoming message: " + text, e);
         }
@@ -150,6 +156,7 @@ public class WebSocketClient extends WebSocketListener {
 
     @Override
     public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
+        if (this.webSocket != webSocket || !connected) return;
         // Binary frame received — check what we're expecting
 
         // Case 1: Binary write (legacy protocol)
@@ -197,7 +204,7 @@ public class WebSocketClient extends WebSocketListener {
                 activeRpcIds.add(rpcId);
 
                 plugin.getLogger().fine("Handling RPC message type: " + type + " (id: " + rpcId + ")");
-                dispatchRequest(rpcId, type, data);
+                dispatchRequest(webSocket, rpcId, type, data);
             } catch (Exception e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to process RPC request: " + e.getMessage(), e);
                 sendError(rpcId, "RPC processing failed: " + e.getMessage());
@@ -218,29 +225,40 @@ public class WebSocketClient extends WebSocketListener {
     }
 
     @Override
-    public void onClosing(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+    public synchronized void onClosing(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+        if (this.webSocket != webSocket) return;
         connected = false;
+        consoleHandler.closeConnection(webSocket);
         plugin.getLogger().info("WebSocket closing: " + code + " - " + reason);
         webSocket.close(code, reason);
     }
 
     @Override
-    public void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
-        connected = false;
+    public synchronized void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+        if (this.webSocket != webSocket) return;
+        retireConnection(webSocket);
         plugin.getLogger().info("WebSocket closed: " + code + " - " + reason);
-        consoleHandler.shutdown();
         scheduleReconnect();
     }
 
     @Override
-    public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, @Nullable Response response) {
-        connected = false;
+    public synchronized void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, @Nullable Response response) {
+        if (this.webSocket != webSocket) return;
+        retireConnection(webSocket);
         plugin.getLogger().log(Level.WARNING, "WebSocket connection failed: " + t.getMessage());
-        consoleHandler.shutdown();
         scheduleReconnect();
     }
 
-    private void handleMessage(JsonObject message) {
+    private void retireConnection(WebSocket connection) {
+        connected = false;
+        webSocket = null;
+        pendingRpcRequestId = null;
+        pendingBinaryWriteId = null;
+        pendingBinaryWritePath = null;
+        consoleHandler.closeConnection(connection);
+    }
+
+    private void handleMessage(WebSocket connection, JsonObject message) {
         String id = message.has("id") ? message.get("id").getAsString() : null;
         String type = message.has("type") ? message.get("type").getAsString() : null;
         JsonObject data = message.has("data") ? message.getAsJsonObject("data") : new JsonObject();
@@ -264,24 +282,34 @@ public class WebSocketClient extends WebSocketListener {
             return;
         }
 
+        if ("rpc_cancel".equals(type)) {
+            consoleHandler.cancelWait(connection, id);
+            return;
+        }
         plugin.getLogger().fine("Handling message type: " + type + " (id: " + id + ")");
-        dispatchRequest(id, type, data);
+        dispatchRequest(connection, id, type, data);
     }
 
     /**
      * Dispatches a request to the appropriate handler based on type.
      * Shared between the legacy text protocol and the new RPC protocol.
      */
-    private void dispatchRequest(String id, String type, JsonObject data) {
+    private void dispatchRequest(WebSocket connection, String id, String type, JsonObject data) {
         switch (type) {
             case "console_read":
                 consoleHandler.handleConsoleRead(id, data, this);
                 break;
+            case "console_tail":
+                consoleHandler.handleTail(id, data, this, connection);
+                break;
+            case "console_wait":
+                consoleHandler.handleWait(id, data, this, connection);
+                break;
             case "command":
-                commandHandler.handleCommand(id, data, this);
+                commandHandler.handleCommand(id, data, this, connection);
                 break;
             case "command_as_player":
-                commandHandler.handleCommandAsPlayer(id, data, this);
+                commandHandler.handleCommandAsPlayer(id, data, this, connection);
                 break;
             case "file_list":
                 fileHandler.handleFileList(id, data, this);
@@ -351,6 +379,14 @@ public class WebSocketClient extends WebSocketListener {
         sendMessage(response);
     }
 
+    public synchronized void sendResultFor(WebSocket connection, String id, JsonObject result) {
+        if (webSocket == connection && connected) {
+            sendResult(id, result);
+        } else {
+            activeRpcIds.remove(id);
+        }
+    }
+
     public void sendError(String id, String error) {
         JsonObject response = new JsonObject();
         response.add("result", null);
@@ -396,12 +432,16 @@ public class WebSocketClient extends WebSocketListener {
         plugin.getLogger().info("Scheduling reconnect in " + delaySeconds + " seconds...");
 
         // Schedule reconnect on the main server thread to safely interact with Bukkit scheduler
-        reconnectTaskId = plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
-            if (!intentionalDisconnect && !connected) {
-                plugin.getLogger().info("Attempting to reconnect...");
-                connect();
-            }
-        }, delaySeconds * 20L).getTaskId(); // 20 ticks per second
+        reconnectTaskId = plugin.getServer().getScheduler().runTaskLater(plugin, this::reconnectIfNeeded,
+                delaySeconds * 20L).getTaskId();
+    }
+
+    private synchronized void reconnectIfNeeded() {
+        reconnectTaskId = -1;
+        if (!intentionalDisconnect && !connected) {
+            plugin.getLogger().info("Attempting to reconnect...");
+            connect();
+        }
     }
 
     private void cancelReconnect() {
