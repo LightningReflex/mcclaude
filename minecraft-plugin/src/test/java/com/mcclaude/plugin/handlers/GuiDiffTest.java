@@ -3,6 +3,8 @@ package com.mcclaude.plugin.handlers;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 
+import java.util.BitSet;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,13 +42,13 @@ class GuiDiffTest {
         var initial = slots(item("stone", 1, "a"), null, null);
         var revisions = new GuiRevisions(initial);
         var baseline = revisions.reconcile(initial);
-        revisions.playerInteraction();
+        revisions.playerInteraction(affected(1), null);
         var noOp = revisions.reconcile(initial);
         assertNotEquals(baseline.version(), noOp.version());
         assertTrue(diff(revisions, baseline).get("player_interaction_since_baseline").getAsBoolean());
         assertEquals("unchanged", diff(revisions, baseline).get("status").getAsString());
 
-        revisions.playerInteraction();
+        revisions.playerInteraction(affected(0, 1), null);
         var moved = slots(null, item("stone", 1, "a"), null);
         var afterPlayer = revisions.reconcile(moved);
         assertEquals("player_interaction", diff(revisions, baseline).getAsJsonArray("removed")
@@ -61,7 +63,7 @@ class GuiDiffTest {
     }
 
     @Test
-    void isolatesObserversAndSeparatesDiffBaselineFromWriteAcknowledgement() {
+    void isolatesObserversAndCommitsOnlyTheExplicitReadReceipt() {
         var observations = new GuiObservers();
         Object socket = new Object();
         var a = new GuiObservers.Observer(socket, UUID.randomUUID());
@@ -70,20 +72,24 @@ class GuiDiffTest {
         UUID session = UUID.randomUUID();
         var original = new GuiRevisions.Snapshot(1, slots(item("stone", 1, "a")));
         var later = new GuiRevisions.Snapshot(2, slots(item("stone", 2, "b")));
-        observations.acknowledge(a, "Player", session, original.version(), original);
-        observations.acknowledge(b, "Player", session, later.version(), later);
-        observations.acknowledge(a, "Player", session, 3, null);
+        UUID receipt = offerAndAcknowledge(observations, a, session, original);
+        offerAndAcknowledge(observations, b, session, later);
+        UUID newReceipt = UUID.randomUUID();
+        observations.offer(a, "Player", session, newReceipt, later);
         assertEquals(original, observations.get(a, "player").baseline());
-        assertEquals(3, observations.get(a, "player").writeVersion());
+        assertEquals(original, observations.acknowledge(a, "Player", session, receipt));
+        assertNull(observations.acknowledge(b, "Player", session, newReceipt));
         assertEquals(later, observations.get(b, "Player").baseline());
         assertNull(observations.get(otherConnection, "Player"));
         assertNull(observations.get(a, "Other"));
-        observations.acknowledge(a, "Player", session, later.version(), later);
+        assertEquals(later, observations.acknowledge(a, "Player", session, newReceipt));
+        assertEquals(later, observations.acknowledge(a, "Player", session, newReceipt));
+        assertNull(observations.acknowledge(a, "Player", session, receipt));
         assertEquals(later, observations.get(a, "Player").baseline());
 
         observations.endSession(session, "gui_replaced");
         UUID reopened = UUID.randomUUID();
-        observations.acknowledge(a, "Player", reopened, 0, null);
+        observations.observe(a, "Player", reopened);
         var afterReplace = observations.get(a, "Player");
         assertEquals(reopened, afterReplace.sessionId());
         assertEquals(session, afterReplace.referenceSessionId());
@@ -102,28 +108,82 @@ class GuiDiffTest {
         var c = new GuiObservers.Observer(new Object(), UUID.randomUUID());
         UUID session = UUID.randomUUID();
         var snapshot = new GuiRevisions.Snapshot(1, slots(item("stone", 1, "a")));
-        observations.acknowledge(a, "Player", session, 1, snapshot);
-        observations.acknowledge(b, "Player", session, 1, snapshot);
-        observations.acknowledge(c, "Player", session, 1, snapshot);
+        offerAndAcknowledge(observations, a, session, snapshot);
+        offerAndAcknowledge(observations, b, session, snapshot);
+        offerAndAcknowledge(observations, c, session, snapshot);
         assertNull(observations.get(a, "Player"));
         clock.set(15);
-        observations.acknowledge(b, "Player", session, 2, null);
+        UUID receipt = UUID.randomUUID();
+        observations.offer(b, "Player", session, receipt, snapshot);
         clock.set(20);
         observations.expire();
         assertNull(observations.get(c, "Player"));
         assertNull(observations.get(b, "Player").baseline());
-        assertEquals(2, observations.get(b, "Player").writeVersion());
+        assertEquals(receipt, observations.get(b, "Player").candidate().receipt());
 
         observations.disconnect(b);
         assertNull(observations.get(b, "Player"));
         assertTrue(observations.isDisconnected(b));
-        observations.acknowledge(a, "Player", session, 1, snapshot);
+        offerAndAcknowledge(observations, a, session, snapshot);
         observations.disconnectConnection(socket);
         assertNull(observations.get(a, "Player"));
         assertFalse(observations.isDisconnected(b));
-        observations.acknowledge(c, "Player", session, 1, snapshot);
+        offerAndAcknowledge(observations, c, session, snapshot);
         observations.clear();
         assertNull(observations.get(c, "Player"));
+    }
+
+    @Test
+    void simultaneousActionsOnlyAttributeTheirOwnSlotsAndExpectedDragValues() {
+        var initial = slots(item("diamond", 1, "original"), null, null, null, null);
+        var revisions = new GuiRevisions(initial);
+        var baseline = revisions.reconcile(initial);
+        var pluginBefore = slots(item("paper", 1, "plugin"), null, null, null, null);
+        revisions.reconcile(pluginBefore);
+        revisions.playerInteraction(affected(1), null);
+        var priorClick = slots(pluginBefore[0], item("diamond", 1, "click"), null, null, null);
+        revisions.reconcile(priorClick);
+        var expected = item("stone", 1, "dragon");
+        revisions.playerInteraction(affected(2, 3), Map.of(2, expected, 3, expected));
+        revisions.reconcile(slots(priorClick[0], priorClick[1], expected, item("apple", 1, "unexpected"),
+                item("paper", 1, "outside")));
+        JsonObject diff = diff(revisions, baseline);
+        assertEquals("unknown", diff.getAsJsonArray("changed").get(0).getAsJsonObject().get("source").getAsString());
+        var added = diff.getAsJsonArray("added");
+        assertEquals("player_interaction", added.get(0).getAsJsonObject().get("source").getAsString());
+        assertEquals("player_interaction", added.get(1).getAsJsonObject().get("source").getAsString());
+        assertEquals("unknown", added.get(2).getAsJsonObject().get("source").getAsString());
+        assertEquals("unknown", added.get(3).getAsJsonObject().get("source").getAsString());
+    }
+
+    @Test
+    void unverifiedSlotsHaveNoEqualityOrAttribution() {
+        var unknown = item("paper", 1, null);
+        var revisions = new GuiRevisions(slots(unknown, null));
+        var baseline = revisions.reconcile(slots(unknown, null));
+        revisions.playerInteraction(affected(0, 1), null);
+        var current = revisions.reconcile(slots(unknown, item("diamond", 1, "plain")));
+        assertFalse(current.complete());
+        var result = diff(revisions, baseline);
+        assertEquals("comparison_unavailable", result.get("status").getAsString());
+        assertFalse(result.get("comparison_complete").getAsBoolean());
+        assertTrue(result.getAsJsonArray("changed").isEmpty());
+        assertEquals(1, result.getAsJsonArray("added").size());
+        assertFalse(result.getAsJsonArray("unavailable_slots").get(0).getAsJsonObject().has("source"));
+    }
+
+    private UUID offerAndAcknowledge(GuiObservers observations, GuiObservers.Observer observer, UUID session,
+                                     GuiRevisions.Snapshot snapshot) {
+        UUID receipt = UUID.randomUUID();
+        observations.offer(observer, "Player", session, receipt, snapshot);
+        assertSame(snapshot, observations.acknowledge(observer, "Player", session, receipt));
+        return receipt;
+    }
+
+    private BitSet affected(int... slots) {
+        BitSet bits = new BitSet();
+        for (int slot : slots) bits.set(slot);
+        return bits;
     }
 
     private GuiRevisions.Slot item(String type, int amount, String fingerprint) {

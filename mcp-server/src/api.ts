@@ -189,26 +189,48 @@ export async function skriptRuntime(
 // ── GUI Designer ───────────────────────────────────────────────────
 
 const guiServers = new Set<string>();
+const guiReservations = new Map<string, number>();
 const MAX_GUI_SERVERS = 128;
 let closingGuiObservers = false;
 
-function guiRequest(server: string, type: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse> {
-  if (closingGuiObservers) return Promise.reject(new Error("The GUI observer is closing"));
-  guiServers.delete(server);
-  if (guiServers.size === MAX_GUI_SERVERS) {
-    const oldest = guiServers.values().next();
-    if (!oldest.done) guiServers.delete(oldest.value);
+async function guiRequest(server: string, type: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse> {
+  if (closingGuiObservers) throw new Error("The GUI observer is closing");
+  const reserve = (type === "gui_open" || type === "gui_read") && !guiServers.has(server);
+  if (reserve) {
+    const active = guiReservations.get(server);
+    if (active === undefined && guiServers.size + guiReservations.size >= MAX_GUI_SERVERS) {
+      return { ok: true, status: 200, data: {
+        success: false,
+        error: { code: "gui_observer_limit", message: "This MCP process already tracks 128 GUI servers" },
+      } };
+    }
+    guiReservations.set(server, (active ?? 0) + 1);
   }
-  guiServers.add(server);
-  return rpc(server, { type, data: { ...data, client_id: OBSERVER_ID } }, signal);
+  try {
+    const response = await rpc(server, { type, data: { ...data, client_id: OBSERVER_ID } }, signal);
+    if (reserve && response.ok && response.data !== null && typeof response.data === "object"
+        && "session_id" in response.data && typeof response.data.session_id === "string") {
+      if (!closingGuiObservers) guiServers.add(server);
+      guiReservations.delete(server);
+    }
+    return response;
+  } finally {
+    if (reserve) {
+      const active = guiReservations.get(server);
+      if (active === 1) guiReservations.delete(server);
+      else if (active !== undefined) guiReservations.set(server, active - 1);
+    }
+  }
 }
 
 export async function closeGuiObservers(): Promise<void> {
   closingGuiObservers = true;
   const signal = AbortSignal.timeout(1500);
-  await Promise.allSettled(Array.from(guiServers, server =>
+  const servers = new Set([...guiServers, ...guiReservations.keys()]);
+  await Promise.allSettled(Array.from(servers, server =>
     rpc(server, { type: "gui_observer_close", data: { client_id: OBSERVER_ID } }, signal)));
   guiServers.clear();
+  guiReservations.clear();
 }
 
 export async function guiOpen(server: string, player: string, invType: string | undefined, rows: number | undefined, title: string, slots?: Record<string, unknown>[]): Promise<ApiResponse> {
@@ -227,8 +249,22 @@ export function guiDiff(server: string, data: GuiDiffQuery, signal?: AbortSignal
   return guiRequest(server, "gui_diff", data, signal);
 }
 
-export async function guiSet(server: string, player: string, slots: Record<string, unknown>[]): Promise<ApiResponse> {
-  return guiRequest(server, "gui_set", { player, slots });
+export function guiAcknowledge(server: string, player: string, readReceipt: string, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_acknowledge", { player, read_receipt: readReceipt }, signal);
+}
+
+export async function guiSet(
+  server: string, player: string, slots: Record<string, unknown>[], expectedRevision?: string,
+): Promise<ApiResponse> {
+  const response = await guiRequest(server, expectedRevision ? "gui_set_checked" : "gui_set",
+    { player, slots, expected_revision: expectedRevision });
+  if (expectedRevision && !response.ok && response.data !== null && typeof response.data === "object"
+      && "error" in response.data && response.data.error === "Unknown message type: gui_set_checked") {
+    return { ok: true, status: 200, data: { success: false, error: {
+      code: "gui_set_capability_unavailable", message: "The server plugin does not support checked GUI writes",
+    } } };
+  }
+  return response;
 }
 
 export async function guiClose(server: string, player: string): Promise<ApiResponse> {

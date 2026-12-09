@@ -13,7 +13,8 @@ final class GuiObservers {
 
     record Observer(Object connection, UUID clientId) {}
     private record Key(Observer observer, String player) {}
-    record Observation(UUID sessionId, Long writeVersion, GuiRevisions.Snapshot baseline,
+    record Candidate(UUID receipt, GuiRevisions.Snapshot snapshot, long expires) {}
+    record Observation(UUID sessionId, GuiRevisions.Snapshot baseline, UUID confirmedReceipt, Candidate candidate,
                        UUID referenceSessionId, String endReason, long expires, long baselineExpires) {}
 
     private final LinkedHashMap<Key, Observation> entries = new LinkedHashMap<>();
@@ -37,37 +38,55 @@ final class GuiObservers {
         return entries.get(key(observer, player));
     }
 
-    void acknowledge(Observer observer, String player, UUID session, long version, GuiRevisions.Snapshot baseline) {
-        expire();
+    void observe(Observer observer, String player, UUID session) {
+        Observation previous = get(observer, player);
+        if (previous != null && previous.sessionId().equals(session)) return;
+        UUID reference = previous == null ? session : previous.referenceSessionId();
+        String endReason = previous == null ? null : previous.endReason();
+        put(key(observer, player), new Observation(session, null, null, null, reference, endReason, deadline(), 0));
+    }
+
+    void offer(Observer observer, String player, UUID session, UUID receipt, GuiRevisions.Snapshot snapshot) {
+        observe(observer, player, session);
         Key key = key(observer, player);
-        Observation previous = entries.remove(key);
-        long deadline = clock.getAsLong() + ttl;
-        long baselineDeadline = deadline;
-        UUID reference = session;
-        String endReason = null;
-        if (baseline == null && previous != null && previous.sessionId().equals(session)) {
-            baseline = previous.baseline();
-            baselineDeadline = previous.baselineExpires();
-        }
-        if (baseline == null && previous != null && previous.endReason() != null) {
-            reference = previous.referenceSessionId();
-            endReason = previous.endReason();
-        }
+        Observation previous = entries.get(key);
+        long deadline = deadline();
+        put(key, new Observation(session, previous.baseline(), previous.confirmedReceipt(), new Candidate(receipt, snapshot, deadline),
+                previous.referenceSessionId(), previous.endReason(), deadline, previous.baselineExpires()));
+    }
+
+    GuiRevisions.Snapshot acknowledge(Observer observer, String player, UUID session, UUID receipt) {
+        Observation previous = get(observer, player);
+        if (previous == null || !previous.sessionId().equals(session)) return null;
+        if (receipt.equals(previous.confirmedReceipt())) return previous.baseline();
+        if (previous.candidate() == null || !previous.candidate().receipt().equals(receipt)) return null;
+        var snapshot = previous.candidate().snapshot();
+        long deadline = deadline();
+        put(key(observer, player), new Observation(session, snapshot, receipt, null, session, null, deadline, deadline));
+        return snapshot;
+    }
+
+    private void put(Key key, Observation observation) {
+        entries.remove(key);
         if (entries.size() == limit) entries.pollFirstEntry();
-        entries.put(key, new Observation(session, version, baseline, reference, endReason, deadline, baselineDeadline));
+        entries.put(key, observation);
+    }
+
+    private long deadline() {
+        return clock.getAsLong() + ttl;
     }
 
     void endSession(UUID session, String reason) {
-        long deadline = clock.getAsLong() + ttl;
+        long deadline = deadline();
         entries.replaceAll((key, prior) -> prior.sessionId().equals(session)
-                ? new Observation(session, null, null, session, reason, deadline, 0) : prior);
+                ? new Observation(session, null, null, null, session, reason, deadline, 0) : prior);
     }
 
     void disconnect(Observer observer) {
         entries.keySet().removeIf(key -> key.observer().equals(observer));
         disconnected.remove(observer);
         if (disconnected.size() == limit) disconnected.pollFirstEntry();
-        disconnected.put(observer, clock.getAsLong() + ttl);
+        disconnected.put(observer, deadline());
     }
 
     boolean isDisconnected(Observer observer) {
@@ -84,10 +103,16 @@ final class GuiObservers {
         long now = clock.getAsLong();
         entries.values().removeIf(entry -> now - entry.expires() >= 0);
         disconnected.values().removeIf(deadline -> now - deadline >= 0);
-        entries.replaceAll((key, entry) -> entry.baseline() != null && now - entry.baselineExpires() >= 0
-                ? new Observation(entry.sessionId(), entry.writeVersion(), null,
-                    entry.referenceSessionId(), entry.endReason(), entry.expires(), 0)
-                : entry);
+        entries.replaceAll((key, entry) -> {
+            Candidate candidate = entry.candidate();
+            if (candidate != null && now - candidate.expires() >= 0) candidate = null;
+            GuiRevisions.Snapshot baseline = entry.baseline();
+            if (baseline != null && now - entry.baselineExpires() >= 0) baseline = null;
+            if (baseline == entry.baseline() && candidate == entry.candidate()) return entry;
+            return new Observation(entry.sessionId(), baseline, baseline == null ? null : entry.confirmedReceipt(),
+                    candidate, entry.referenceSessionId(),
+                    entry.endReason(), entry.expires(), entry.baselineExpires());
+        });
     }
 
     void clear() {

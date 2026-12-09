@@ -22,12 +22,18 @@ repositories {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT")
+    val paperApi = "io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT"
+    compileOnly(paperApi)
     compileOnly("org.apache.logging.log4j:log4j-core:2.24.3")
     compileOnly("com.github.SkriptLang:Skript:2.17.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("net.java.dev.jna:jna:5.15.0")
     testImplementation("com.google.code.gson:gson:2.11.0")
+    // The GUI preflight test uses an ItemStack double, with no running Bukkit server.
+    testImplementation(paperApi) { isTransitive = false }
+    testImplementation("com.google.guava:guava:33.3.1-jre")
+    testImplementation("net.kyori:adventure-text-serializer-legacy:4.20.0")
+    testImplementation("net.kyori:adventure-text-serializer-plain:4.20.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }

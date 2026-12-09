@@ -7,7 +7,8 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -104,25 +105,78 @@ class ServerMetricsTest {
     }
 
     @Test
-    void capturesOnlyOnTheScheduledExecutorAndCancelsTimedOutWork() {
+    void capturesOnlyOnTheScheduledExecutorAndCancelsTimedOutWork() throws Exception {
         AtomicReference<Runnable> scheduled = new AtomicReference<>();
         AtomicBoolean cancelled = new AtomicBoolean();
         JsonObject sample = new JsonObject();
-        var reply = ServerMetrics.capture(task -> {
+        Object socket = new Object();
+        var requests = new MetricsRequests(1, 2000);
+        var reply = new CompletableFuture<JsonObject>();
+        assertTrue(requests.start(socket, "ok", () -> true, task -> {
             scheduled.set(task);
             return () -> cancelled.set(true);
-        }, () -> sample, 3000);
+        }, () -> sample, (value, error) -> reply.complete(value)));
         assertFalse(reply.isDone());
         scheduled.get().run();
         assertSame(sample, reply.join());
         assertFalse(cancelled.get());
 
-        var timeout = ServerMetrics.capture(task -> {
+        var timeouts = new MetricsRequests(1, 10);
+        var timeout = new CompletableFuture<Throwable>();
+        assertTrue(timeouts.start(socket, "timeout", () -> true, task -> {
             scheduled.set(task);
             return () -> cancelled.set(true);
-        }, () -> fail("Expired snapshot must not sample Bukkit"), 10);
-        assertInstanceOf(TimeoutException.class, assertThrows(CompletionException.class, timeout::join).getCause());
+        }, () -> fail("Expired snapshot must not sample Bukkit"), (value, error) -> timeout.complete(error)));
+        assertInstanceOf(TimeoutException.class, timeout.get(2, TimeUnit.SECONDS));
         assertTrue(cancelled.get());
+        assertFalse(timeouts.cancel(socket, "timeout"));
         scheduled.get().run();
+    }
+
+    @Test
+    void requestsReleaseAllFourSlotsForCancellationAndRetirement() {
+        var requests = new MetricsRequests(4, 10_000);
+        Object first = new Object();
+        Object second = new Object();
+        List<Runnable> queued = new ArrayList<>();
+        List<String> cancelled = new ArrayList<>();
+        for (int wave = 0; wave < 2; wave++) {
+            Object socket = wave == 0 ? first : second;
+            for (int i = 0; i < 4; i++) {
+                String id = "metric-" + i;
+                assertTrue(requests.start(socket, id, () -> true, task -> {
+                    queued.add(task);
+                    return () -> cancelled.add(id);
+                }, () -> fail("Cancelled work must never sample Bukkit"), (value, error) -> fail("Cancelled RPC replied")));
+            }
+            assertFalse(requests.start(socket, "fifth", () -> true, task -> fail("Admitted five metrics captures"),
+                    JsonObject::new, (value, error) -> fail("Rejected RPC completed")));
+            if (wave == 0) {
+                for (int i = 0; i < 4; i++) {
+                    assertTrue(requests.cancel(first, "metric-" + i));
+                    assertFalse(requests.cancel(first, "metric-" + i));
+                }
+            } else {
+                List<String> discarded = new ArrayList<>();
+                requests.retire(second, discarded::add);
+                assertEquals(4, discarded.size());
+            }
+            assertEquals((wave + 1) * 4, cancelled.size());
+        }
+        queued.forEach(Runnable::run);
+    }
+
+    @Test
+    void cancellationBeforeSchedulerReturnsStillCancelsTheTask() {
+        var requests = new MetricsRequests(1, 10_000);
+        Object connection = new Object();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        assertTrue(requests.start(connection, "racy", () -> true, task -> {
+            assertTrue(requests.cancel(connection, "racy"));
+            task.run();
+            return () -> cancelled.set(true);
+        }, () -> fail("Cancelled work was sampled"), (value, error) -> fail("Cancelled RPC replied")));
+        assertTrue(cancelled.get());
+        assertFalse(requests.cancel(connection, "racy"));
     }
 }

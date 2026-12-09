@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import secrets
 import shutil
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -25,6 +28,51 @@ def text_tool(mcp, tool, **kwargs):
     result = mcp.collect(request)[request]
     assert not result.get("isError"), result
     return json.loads(result["content"][0]["text"])
+
+
+def baseline(mcp, *, player=PLAYER):
+    seen = text_tool(mcp, "gui_read", player=player)
+    mcp.tool("gui_acknowledge", player=player, read_receipt=seen["read_receipt"])
+    return seen
+
+
+class HeldReply(ThreadingHTTPServer):
+    def __init__(self, target):
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        self.target = target
+        self.armed = Event()
+        self.held = Event()
+        self.drop = Event()
+        Thread(target=self.serve_forever, daemon=True).start()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            request = Request(self.server.target + self.path, data=body, headers={
+                "Content-Type": self.headers["Content-Type"], "X-Token-Hash": self.headers["X-Token-Hash"],
+            })
+            try:
+                reply = urlopen(request, timeout=32)
+            except HTTPError as error:
+                reply = error
+            with reply:
+                payload = reply.read()
+                if self.server.armed.is_set():
+                    self.server.armed.clear()
+                    self.server.held.set()
+                    self.server.drop.wait(timeout=10)
+                    return
+                self.send_response(reply.status)
+                self.send_header("Content-Type", reply.headers["Content-Type"])
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def log_message(self, *_):
+            pass
 
 
 def locate_server(env):
@@ -97,12 +145,25 @@ class Player:
             self.expect("ok")
 
 
-def check_gui(a, b, player, command, paper_log, raw):
+def check_gui(a, b, player, command, paper_log, raw, held):
+    revisions = {}
+
     def render(tool, mcp=a, **params):
         return text_tool(mcp, tool, player=PLAYER, **params)
 
+    def read(mcp=a):
+        seen = baseline(mcp)
+        revisions[mcp] = seen["write_revision"]
+        return seen
+
     def edit(slots, mcp=a):
-        return render("gui_set", mcp, slots=json.dumps(slots))
+        params = {"slots": json.dumps(slots)}
+        if revisions.get(mcp):
+            params["expected_revision"] = revisions[mcp]
+        result = render("gui_set", mcp, **params)
+        if not result["conflict"]:
+            revisions[mcp] = result["write_revision"]
+        return result
 
     def diff(mcp=a, **params):
         return mcp.tool("gui_diff", player=PLAYER, **params)
@@ -112,11 +173,14 @@ def check_gui(a, b, player, command, paper_log, raw):
     first = render("gui_open", title="Feature 4 Smoke", rows=6, slots=json.dumps(initial))
     session = first["session_id"]
     assert diff()["status"] == "no_snapshot"
-    assert render("gui_read")["version"] == 0
+    seen = render("gui_read")
+    assert diff()["status"] == "no_snapshot" and seen["version"] == 0
+    a.tool("gui_acknowledge", player=PLAYER, read_receipt=seen["read_receipt"])
+    revisions[a] = seen["write_revision"]
     assert diff()["status"] == "unchanged"
     assert not edit([{"slot": 0, "type": "diamond", "amount": 2}, {"slot": 1, "type": "air"},
                      {"slot": 2, "type": "gold_ingot"}])["conflict"]
-    beta = render("gui_read", b)
+    beta = read(b)
     result = diff(session_id=session)
     assert [row["slot"] for row in result["added"]] == [2]
     assert [row["slot"] for row in result["removed"]] == [1]
@@ -127,27 +191,27 @@ def check_gui(a, b, player, command, paper_log, raw):
     assert result == diff(session_id=session) and diff(b)["status"] == "unchanged"
     assert beta["version"] == result["version"]
     assert not edit([{"slot": 3, "type": "stone"}], b)["conflict"]
-    rejected = edit([{"slot": 5, "type": "stone"}])
-    assert rejected["conflict"] and rejected["last_read_version"] == beta["version"]
-    assert diff()["baseline_version"] == 0
 
-    render("gui_read")
+    # Hold the reply after Paper and the relay have completed it, then cancel before MCP receives bytes.
+    held.armed.set()
+    lost = a.send_tool("gui_read", player=PLAYER)
+    assert held.held.wait(timeout=10)
+    a.send("notifications/cancelled", {"requestId": lost}, notification=True)
+    assert diff()["baseline_version"] == 0
+    assert edit([{"slot": 5, "type": "stone"}])["conflict"]
+    held.drop.set()
+
+    read()
     assert diff()["status"] == "unchanged"
     player.send("move", 0, 4)
-    moved = wait_for(lambda: (result if (result := diff())["status"] == "changed" else None), "player move")
+    moved = wait_for(lambda: result if (result := diff())["status"] == "changed" else None, "player move")
     assert moved["player_interaction_since_baseline"]
     assert moved["removed"][0]["slot"] == 0 and moved["added"][0]["slot"] == 4, moved
     assert moved["added"][0]["source"] == moved["removed"][0]["source"] == "player_interaction", moved
-    render("gui_read", b)
+    read(b)
     assert edit([{"slot": 5, "type": "stone"}])["conflict"]
-    render("gui_read")
-    command(f"mcclaude-smoke-gui-metrics meta {PLAYER} 2")
-    wait_for(lambda: "gui-meta-changed" in paper_log(), "hidden item mutation")
-    hidden = diff()["changed"][0]
-    assert hidden["slot"] == 2 and hidden["source"] == "unknown" and hidden["unrepresented_change"], hidden
-    assert edit([{"slot": 5, "type": "stone"}])["conflict"]
-    render("gui_read")
 
+    read()
     player.send("close")
     assert diff()["status"] == "unchanged"
     command(f"op {PLAYER}")
@@ -155,34 +219,92 @@ def check_gui(a, b, player, command, paper_log, raw):
     player.send("chat", "/mcclaude gui")
     player.send("move", 4, 6)
     wait_for(lambda: diff()["status"] == "changed", "player move after reopening the window")
-    render("gui_read")
-    large_items = [{"slot": i, "type": "paper", "lore": ["X" * 1400]} for i in range(54)]
-    assert not edit(large_items)["conflict"]
+    read()
+    command(f"mcclaude-smoke-gui-metrics same-tick {PLAYER}")
+    wait_for(lambda: "gui-same-tick-complete" in paper_log(), "same-tick click and drag")
+    simultaneous = diff()
+    assert simultaneous["removed"][0]["slot"] == 6 and simultaneous["removed"][0]["source"] == "player_interaction"
+    assert {row["slot"]: row["source"] for row in simultaneous["added"]} == {
+        14: "unknown", 15: "player_interaction", 16: "player_interaction", 17: "unknown",
+    }, simultaneous
+
+    def book(page):
+        return {"slot": 9, "type": "written_book", "book_title": "Fixture", "book_author": "Smoke",
+                "book_pages": [page]}
+
+    def box(item):
+        return {"slot": 10, "type": "shulker_box", "container_items": [{"slot": 0, "type": item}]}
+
+    read()
+    assert not edit([book("page A"), box("diamond"),
+                     {"slot": 11, "type": "paper", "custom_data": {"an": "one", "c0": "two"}}])["conflict"]
+    read()
+    command(f"mcclaude-smoke-gui-metrics reordered {PLAYER}")
+    wait_for(lambda: "gui-reordered-metadata" in paper_log(), "reordered item data")
+    assert diff()["status"] == "unchanged"
+    assert not edit([book("page B"), box("emerald")])["conflict"]
+    modified = diff()
+    assert [row["slot"] for row in modified["changed"]] == [9, 10], modified
+    assert modified["changed"][0]["after"]["book_pages"] == ["page B"]
+    assert modified["changed"][1]["after"]["container_items"][0]["type"] == "emerald"
+
+    read()
+    large = {"slot": 5, "type": "paper", "lore": ["X" * 500, "Y" * 500]}
+    assert not edit([large])["conflict"]
     bounded = diff()
-    assert len(bounded["added"]) + len(bounded["changed"]) == 54, bounded["status"]
-    assert all(row["after"].get("details_truncated") for field in ("added", "changed") for row in bounded[field])
+    assert bounded["added"][0]["after"]["details_truncated"]
     assert len(json.dumps(bounded).encode()) < 128 * 1024
+    a.tool("gui_set", player=PLAYER, error="gui_invalid_request", expected_revision=revisions[a],
+           slots=json.dumps([{"slot": 5, "type": "paper", "name": "X" * 66_000}]))
+    nested = {"slot": 0, "type": "paper"}
+    for _ in range(4):
+        nested = {"slot": 0, "type": "shulker_box", "container_items": [nested]}
+    a.tool("gui_set", player=PLAYER, error="gui_invalid_request", expected_revision=revisions[a],
+           slots=json.dumps([nested]))
 
     raw_id = str(uuid4())
-    raw("gui_read", player=PLAYER, client_id=raw_id)
+    raw_read = raw("gui_read", player=PLAYER, client_id=raw_id)["result"]
+    assert raw("gui_diff", player=PLAYER, client_id=raw_id)["result"]["status"] == "no_snapshot"
+    assert raw("gui_acknowledge", player=PLAYER, client_id=raw_id,
+               read_receipt=raw_read["read_receipt"])["result"]["success"]
     assert raw("gui_diff", player=PLAYER, client_id=raw_id)["result"]["status"] == "unchanged"
     assert raw("gui_read", player=PLAYER)["result"]["session_id"] == session
     assert raw("gui_observer_close", client_id=raw_id)["result"]["success"]
     assert raw("gui_diff", player=PLAYER, client_id=raw_id)["result"]["error"]["code"] == "gui_observer_closed"
     assert raw("gui_diff", player=PLAYER)["result"]["error"]["code"] == "gui_invalid_request"
     assert raw("get_server_metrics", world_limit=65)["result"]["error"]["code"] == "metrics_invalid_request"
-    assert diff()["status"] == "changed"
+
+    read()
+    command(f"mcclaude-smoke-gui-metrics meta {PLAYER} 2")
+    wait_for(lambda: "gui-meta-changed" in paper_log(), "unknown item data")
+    command(f"mcclaude-smoke-gui-metrics remember {PLAYER}")
+    wait_for(lambda: "gui-hidden-remembered" in paper_log(), "design fixture reference")
+    player.send("close")
+    command("mcclaude-smoke-gui-metrics oversized")
+    wait_for(lambda: "gui-hidden-oversized" in paper_log(), "external oversized items")
+    partial = diff()
+    assert partial["status"] == "comparison_unavailable" and not partial["comparison_complete"], partial
+    assert [row["slot"] for row in partial["unavailable_slots"]] == [2, 19, 20], partial
+    assert all("source" not in row for row in partial["unavailable_slots"])
+    a.tool("gui_set", player=PLAYER, error="gui_comparison_unavailable", expected_revision=revisions[a],
+           slots='[{"slot":5,"type":"stone"}]')
+    partial_read = read()
+    assert partial_read["write_revision"] is None and not partial_read["comparison_complete"], partial_read
+    assert diff()["status"] == "comparison_unavailable"
+    assert "Failed to encode packet" not in paper_log()
 
     assert render("gui_close")["session_id"] == session
     closed = diff()
     assert closed["status"] == "session_closed" and closed["end_reason"] == "gui_closed", closed
-    reopened = render("gui_open", title="Second design")["session_id"]
+    next_design = render("gui_open", title="Second design")
+    reopened = next_design["session_id"]
+    revisions[a] = next_design["write_revision"]
     assert reopened != session and diff()["status"] == "session_reset"
     assert diff(b, session_id=session)["status"] == "session_reset"
     assert diff(session_id=reopened)["status"] == "no_snapshot"
     assert not edit([{"slot": 0, "type": "apple"}])["conflict"]
     assert diff()["status"] == "session_reset"
-    render("gui_read")
+    read()
     return reopened
 
 
@@ -243,8 +365,8 @@ def main():
             paper_path.open("w", encoding="utf-8") as paper_log, \
             (work / "mcp.log").open("w", encoding="utf-8") as mcp_log, \
             (work / "player.log").open("w", encoding="utf-8") as player_log:
-        def start(command, output, *, stdin=None, stdout=None, cwd=work):
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, stdout=stdout or output,
+        def start(command, output, *, stdin=None, stdout=None, cwd=work, options=env):
+            process = subprocess.Popen(command, cwd=cwd, env=options, stdin=stdin, stdout=stdout or output,
                                        stderr=output, text=True, encoding="utf-8")
             processes.append(process)
             return process
@@ -258,9 +380,10 @@ def main():
                           "-Dsmoke.arg=smoke-private-argument", "-jar", str(args.paper.resolve()), "--nogui"],
                          paper_log, stdin=subprocess.PIPE, cwd=server)
 
-        def mcp():
+        def mcp(url=None):
+            options = {**env, "MCCLAUDE_URL": url} if url else env
             return Mcp(start([args.node, str(args.mcp_entry.resolve())], mcp_log,
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, options=options))
 
         def player():
             return Player(start([args.node, str(ROOT / "tests/gui_smoke_player.mjs"), str(args.mineflayer.resolve()),
@@ -272,12 +395,13 @@ def main():
 
         relay = start_relay()
         paper = start_paper()
+        held = HeldReply(env["MCCLAUDE_URL"])
         try:
-            a, b = mcp(), mcp()
+            a, b = mcp(f"http://127.0.0.1:{held.server_port}"), mcp()
             a.server = b.server = wait_for(lambda: locate_server(env), "relay registration")
             wait_for(lambda: 'Done (' in paper_text(), "Paper startup")
             public = {tool["name"]: tool for tool in a.call("tools/list")["tools"]}
-            assert public["get_server_metrics"]["outputSchema"] and public["gui_diff"]["outputSchema"]
+            assert all(public[tool]["outputSchema"] for tool in ("get_server_metrics", "gui_diff", "gui_acknowledge"))
             original = check_metrics(a)
 
             def command(value):
@@ -289,36 +413,51 @@ def main():
 
             actor = player()
             check_metrics(a, online=1)
-            session = check_gui(a, b, actor, command, paper_text, raw)
+            session = check_gui(a, b, actor, command, paper_text, raw, held)
+            print("PASS GUI receipts, checked writes, same-tick provenance, bounded item semantics and cleanup", flush=True)
+
+            page = b.tool("get_server_metrics", world_limit=2)["worlds"]
+            assert page["total"] == 3 and page["next_offset"] == 2, page
+            command("mcclaude-smoke-gui-metrics unload world_nether")
+            wait_for(lambda: "metrics-world-unloaded=true" in paper_text(), "nether unload")
+            continued = b.tool("get_server_metrics", world_offset=page["next_offset"])["worlds"]
+            assert continued["total"] == 2 and continued["returned"] == 0 and continued["next_offset"] is None
+
+            command("mcclaude-smoke-gui-metrics stall")
+            wait_for(lambda: "metrics-stall-start" in paper_text(), "server-thread stall")
+            calls = [b.send_tool("get_server_metrics") for _ in range(5)]
+            errors = [reply["structuredContent"]["error"]["code"] for reply in b.collect(*calls).values()]
+            assert sorted(errors) == ["metrics_busy"] + ["metrics_timeout"] * 4, errors
+            wait_for(lambda: "metrics-stall-end" in paper_text(), "server-thread recovery")
+
+            command("mcclaude-smoke-gui-metrics short-stall")
+            wait_for(lambda: "metrics-short-stall-start" in paper_text(), "short server-thread stall")
+            abandoned = [b.send_tool("get_server_metrics") for _ in range(4)]
+            time.sleep(0.25)
+            b.tool("get_server_metrics", error="metrics_busy")
+            for request in abandoned:
+                b.send("notifications/cancelled", {"requestId": request}, notification=True)
+            time.sleep(0.25)
+            replacements = [b.send_tool("get_server_metrics") for _ in range(4)]
+            assert all(reply["structuredContent"]["success"] for reply in b.collect(*replacements).values())
+
+            for index in range(130):
+                request = b.send("tools/call", {
+                    "name": "gui_read", "arguments": {"server": f"missing-{index}", "player": PLAYER},
+                })
+                assert b.collect(request)[request]["isError"]
+            relay_path = work / "relay.log"
+            previous = relay_path.read_text(encoding="utf-8", errors="replace").count("RPC request:")
             b.process.stdin.close()
             b.process.wait(timeout=10)
             assert b.process.returncode == 0
-            print("PASS GUI diffs, full item comparisons, observer isolation, conflicts, and explicit cleanup", flush=True)
-
-            text_tool(a, "gui_set", player=PLAYER, slots='[{"slot":1,"type":"stone"}]')
-            before_cancel = a.tool("gui_diff", player=PLAYER)
-            assert before_cancel["status"] == "changed", before_cancel
-            command("mcclaude-smoke-gui-metrics stall")
-            wait_for(lambda: "metrics-stall-start" in paper_text(), "server-thread stall")
-
-            def relay_requests():
-                return (work / "relay.log").read_text(encoding="utf-8").count("RPC request:")
-
-            count = relay_requests()
-            cancelled = a.send_tool("gui_read", player=PLAYER)
-            wait_for(lambda: relay_requests() > count, "scheduled GUI read", timeout=1)
-            a.send("notifications/cancelled", {"requestId": cancelled}, notification=True)
-            calls = [a.send_tool("get_server_metrics") for _ in range(5)]
-            errors = [reply["structuredContent"]["error"]["code"] for reply in a.collect(*calls).values()]
-            assert sorted(errors) == ["metrics_busy"] + ["metrics_timeout"] * 4, errors
-            wait_for(lambda: "metrics-stall-end" in paper_text(), "server-thread recovery")
-            assert a.tool("gui_diff", player=PLAYER) == before_cancel
+            assert relay_path.read_text(encoding="utf-8", errors="replace").count("RPC request:") == previous + 1
 
             stop(relay)
             relay = start_relay()
             a.server = wait_for(lambda: locate_server(env), "relay reconnection")
             assert a.tool("gui_diff", player=PLAYER, session_id=session)["status"] == "no_snapshot"
-            text_tool(a, "gui_read", player=PLAYER)
+            baseline(a)
             actor.send("quit")
             actor.process.wait(timeout=10)
             closed = wait_for(lambda: current if (current := a.tool("gui_diff", player=PLAYER))["status"]
@@ -330,7 +469,7 @@ def main():
             current = a.tool("get_server_metrics")
             assert current["plugins"]["total"] == original["plugins"]["total"]
             assert current["plugins"]["enabled"] + 1 == original["plugins"]["enabled"]
-            print("PASS metrics units, world pages, disabled plugin, timeout recovery, and cancelled GUI read", flush=True)
+            print("PASS metrics units, world unload, disabled plugin, timeout and reuse of all four cancelled slots", flush=True)
 
             if args.legacy_plugin:
                 stop(paper, "stop\n")
@@ -341,14 +480,21 @@ def main():
                 actor = player()
                 a.tool("get_server_metrics", error="metrics_capability_unavailable")
                 a.tool("gui_diff", player=PLAYER, error="gui_diff_capability_unavailable")
+                a.tool("gui_acknowledge", player=PLAYER, read_receipt=str(uuid4()),
+                       error="gui_acknowledge_capability_unavailable")
                 assert text_tool(a, "get_server_info")["players"] == 1
                 assert text_tool(a, "gui_open", player=PLAYER, title="Legacy")["title"] == "Legacy"
                 assert "session_id" not in text_tool(a, "gui_read", player=PLAYER)
+                a.tool("gui_set", player=PLAYER, slots='[{"slot":0,"type":"stone"}]',
+                       expected_revision=str(uuid4()), error="gui_set_capability_unavailable")
                 assert text_tool(a, "gui_set", player=PLAYER, slots='[{"slot":0,"type":"diamond"}]')["success"]
                 assert text_tool(a, "gui_close", player=PLAYER)["final_layout"][0]["type"] == "diamond"
                 actor.send("quit")
                 print("PASS older plugin capability errors and legacy GUI/server info compatibility", flush=True)
         finally:
+            held.drop.set()
+            held.shutdown()
+            held.server_close()
             stop(paper, "stop\n")
             for process in reversed(processes):
                 stop(process)

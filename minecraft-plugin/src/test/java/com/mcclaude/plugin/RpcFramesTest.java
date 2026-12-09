@@ -57,6 +57,20 @@ class RpcFramesTest {
         assertFalse(socket.closed);
     }
 
+    @Test
+    void encodingUsesTheRemainingUtf8BudgetForLongStrings() {
+        Socket socket = new Socket();
+        socket.queued = RpcFrames.NORMAL_QUEUE_BYTES - 2500;
+        JsonObject response = new JsonObject();
+        response.addProperty("result", "日".repeat(1500));
+        assertEquals(RpcFrames.Outcome.LIMITED, RpcFrames.send(socket, "id", response, crypto));
+        assertTrue(decrypt(socket).has("error"));
+        socket.frames.clear();
+        response.addProperty("result", "x".repeat(1 << 20));
+        assertEquals(RpcFrames.Outcome.LIMITED, RpcFrames.send(socket, "id", response, crypto));
+        assertTrue(decrypt(socket).has("error"));
+    }
+
     private JsonObject decrypt(Socket socket) {
         byte[] raw = ((ByteString) socket.frames.get(1)).toByteArray();
         return JsonParser.parseString(new String(crypto.decryptRaw(raw), StandardCharsets.UTF_8)).getAsJsonObject();

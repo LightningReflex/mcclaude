@@ -299,6 +299,7 @@ public class WebSocketClient extends WebSocketListener {
         pendingBinaryWritePath = null;
         activeRpcIds.removeAll(activeGuiReads);
         activeGuiReads.clear();
+        serverMetricsHandler.retire(connection, this::discardResponse);
         consoleHandler.closeConnection(connection);
         guiDesigner.disconnectConnection(connection);
     }
@@ -331,6 +332,7 @@ public class WebSocketClient extends WebSocketListener {
         if ("rpc_cancel".equals(type)) {
             consoleHandler.cancelWait(connection, id);
             cancelGuiRead(connection, id);
+            if (serverMetricsHandler.cancel(connection, id)) discardResponse(id);
             return;
         }
         plugin.getLogger().fine("Handling message type: " + type + " (id: " + id + ")");
@@ -357,13 +359,14 @@ public class WebSocketClient extends WebSocketListener {
             }
             case "get_server_metrics" -> {
                 if (isRpcMode(id)) {
-                    serverMetricsHandler.handle(payload, result -> sendResultFor(connection, id, result));
+                    serverMetricsHandler.handle(connection, id, () -> webSocket == connection && connected,
+                            payload, result -> sendResultFor(connection, id, result));
                 } else {
                     sendErrorFor(connection, id, "Server metrics require an encrypted RPC request");
                 }
                 return;
             }
-            case "gui_open", "gui_read", "gui_set", "gui_close", "gui_diff", "gui_observer_close" -> {
+            case "gui_open", "gui_read", "gui_set", "gui_set_checked", "gui_close", "gui_diff", "gui_acknowledge", "gui_observer_close" -> {
                 boolean trackedRead = type.equals("gui_read") && isRpcMode(id);
                 if (!trackedRead || registerGuiRead(connection, id)) {
                     guiDesigner.handle(type, id, payload, this, connection, trackedRead);

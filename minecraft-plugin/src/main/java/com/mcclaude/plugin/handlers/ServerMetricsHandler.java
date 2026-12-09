@@ -8,21 +8,22 @@ import org.bukkit.plugin.Plugin;
 
 import java.time.Instant;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
 public final class ServerMetricsHandler {
     private final Plugin plugin;
-    private final Semaphore inFlight = new Semaphore(4);
+    private final MetricsRequests requests = new MetricsRequests(4, ServerMetrics.TIMEOUT_MS);
 
     public ServerMetricsHandler(Plugin plugin) {
         this.plugin = plugin;
     }
 
-    public void handle(JsonElement payload, Consumer<JsonObject> respond) {
+    public void handle(Object connection, String id, BooleanSupplier current, JsonElement payload,
+                       Consumer<JsonObject> respond) {
         ServerMetrics.Query query;
         try {
             query = ServerMetrics.Query.parse(payload);
@@ -30,15 +31,10 @@ public final class ServerMetricsHandler {
             respond.accept(ToolResponse.error("metrics_invalid_request", e.getMessage()));
             return;
         }
-        if (!inFlight.tryAcquire()) {
-            respond.accept(ToolResponse.error("metrics_busy", "Too many server metrics requests are in progress"));
-            return;
-        }
         try {
             JsonObject jvm = ServerMetrics.jvm();
-            ServerMetrics.capture(task -> Bukkit.getScheduler().runTask(plugin, task)::cancel,
-                    () -> captureServer(query), ServerMetrics.TIMEOUT_MS).whenComplete((result, error) -> {
-                inFlight.release();
+            boolean accepted = requests.start(connection, id, current, task -> Bukkit.getScheduler().runTask(plugin, task)::cancel,
+                    () -> captureServer(query), (result, error) -> {
                 if (error == null) {
                     result.add("jvm", jvm);
                     respond.accept(ServerMetrics.boundedResponse(result));
@@ -46,10 +42,20 @@ public final class ServerMetricsHandler {
                     respond.accept(error(error));
                 }
             });
+            if (!accepted) {
+                respond.accept(ToolResponse.error("metrics_busy", "Too many server metrics requests are in progress"));
+            }
         } catch (RuntimeException e) {
-            inFlight.release();
             respond.accept(error(e));
         }
+    }
+
+    public boolean cancel(Object connection, String id) {
+        return requests.cancel(connection, id);
+    }
+
+    public void retire(Object connection, Consumer<String> discard) {
+        requests.retire(connection, discard);
     }
 
     private static JsonObject captureServer(ServerMetrics.Query query) {

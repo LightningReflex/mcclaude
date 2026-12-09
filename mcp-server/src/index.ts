@@ -18,6 +18,7 @@ import {
   guiOpen,
   guiRead,
   guiDiff,
+  guiAcknowledge,
   guiSet,
   guiClose,
   closeGuiObservers,
@@ -25,7 +26,9 @@ import {
   skriptEval,
   skriptRuntime,
 } from "./api.js";
-import { guiDiffInput, guiDiffOutput, metricsInput, metricsOutput } from "./feature-schemas.js";
+import {
+  guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
+} from "./feature-schemas.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
@@ -58,11 +61,14 @@ function featureError(code: string, message: string) {
   return structuredResult({ success: false, error: { code, message } });
 }
 
-async function handleFeature(tool: "gui_diff" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
-  const prefix = tool === "gui_diff" ? "gui_diff" : "metrics";
+async function handleFeature(tool: "gui_diff" | "gui_acknowledge" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
+  const prefix = tool === "get_server_metrics" ? "metrics" : tool;
   try {
     const res = await fn();
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      if (tool === "gui_diff" && res.data.success === true && !("comparison_complete" in res.data)) {
+        return featureError("gui_diff_capability_unavailable", "The server plugin needs the GUI read receipt protocol");
+      }
       return structuredResult(res.data as Record<string, unknown>);
     }
     if (typeof res.data === "object" && res.data !== null && "error" in res.data
@@ -319,9 +325,9 @@ server.tool(
     server: z.string().describe("Server ID"),
     player: z.string().describe("Online player to open the design GUI for"),
     type: z.string().optional().describe("Inventory type (default 'chest'). Options: chest (rows×9 slots), hopper (5), dispenser/dropper (9), furnace/blast_furnace/smoker (3), anvil (3), brewing (5), enchanting (2), workbench (10), beacon (1), grindstone (3), smithing (3), stonecutter (2), cartography (3), loom (4)"),
-    rows: z.number().min(1).max(6).optional().describe("Number of rows for chest type (default 3). Ignored for hopper/dispenser."),
-    title: z.string().describe("GUI title with &-codes (e.g. '&6Shop Menu')"),
-    slots: z.string().optional().describe("JSON array of initial slot objects: [{slot: number, type: string, amount?: number, name?: string, name_styled?: string, lore?: string[], lore_styled?: string[], enchantments?: {name: level}}]. Same format as gui_read output."),
+    rows: z.number().int().min(1).max(6).optional().describe("Number of rows for chest type (default 3). Ignored for hopper/dispenser."),
+    title: z.string().max(256).describe("GUI title with &-codes (e.g. '&6Shop Menu')"),
+    slots: z.string().max(524288).optional().describe("JSON array of initial slot objects. Uses the same format as gui_set."),
   },
   async ({ server: serverId, player, type, rows, title, slots }) => {
     const parsedSlots = slots ? JSON.parse(slots) : undefined;
@@ -331,8 +337,7 @@ server.tool(
 
 server.tool(
   "gui_read",
-  "Read the current state of a player's design GUI. Returns all non-empty slots with type, name, name_styled (&-codes), lore, lore_styled, and enchantments. " +
-    "Refreshes your gui_diff baseline and acknowledges the version for gui_set conflict checks.",
+  "Read the current state of a player's design GUI, including a bounded item projection. Pass read_receipt to gui_acknowledge to refresh the diff baseline. Pass write_revision to gui_set to edit this revision.",
   {
     server: z.string().describe("Server ID"),
     player: z.string().describe("Player with an active design session"),
@@ -342,9 +347,20 @@ server.tool(
 );
 
 server.registerTool(
+  "gui_acknowledge",
+  {
+    description: "Confirm a received GUI read receipt and use exactly that snapshot as your diff baseline.",
+    inputSchema: guiAcknowledgeInput,
+    outputSchema: guiAcknowledgeOutput,
+  },
+  async ({ server: serverId, player, read_receipt }, { signal }) =>
+    handleFeature("gui_acknowledge", () => guiAcknowledge(serverId, player, read_receipt, signal))
+);
+
+server.registerTool(
   "gui_diff",
   {
-    description: "Compare this design session with your last successful gui_read. Returns sorted added, removed and changed slots, or a session/baseline status. Call gui_read to refresh the baseline and acknowledge edits for gui_set.",
+    description: "Compare this design session with your last acknowledged read. Returns sorted added, removed, changed and unavailable slots, or a session/baseline status.",
     inputSchema: guiDiffInput,
     outputSchema: guiDiffOutput,
     annotations: { readOnlyHint: true },
@@ -356,17 +372,18 @@ server.registerTool(
 server.tool(
   "gui_set",
   "Set specific slots in a player's design GUI (incremental — unspecified slots are untouched). " +
-    "If the GUI changed since your last acknowledged version, this returns {conflict: true} with the current layout. Call gui_read to acknowledge it before editing. " +
+    "Pass expected_revision from a delivered gui_open, gui_read or gui_set response. A stale revision returns {conflict: true}. An incomplete comparison blocks the write. " +
     "Think of this as the Edit tool for GUI design. Set type to 'air' to clear a slot. " +
     "Item format is the same as gui_read output — you can take items from a read and pass them back with modifications.",
   {
     server: z.string().describe("Server ID"),
     player: z.string().describe("Player with an active design session"),
-    slots: z.string().describe("JSON array of slot objects to set: [{slot: number, type: string, amount?: number, name?: string, name_styled?: string, lore?: string[], lore_styled?: string[], enchantments?: {name: level}}]. Only specified slots change."),
+    expected_revision: z.string().uuid().optional().describe("write_revision from the delivered GUI response. Omit only with a legacy plugin."),
+    slots: z.string().max(524288).describe("JSON array of slot objects. Each has slot and type, with optional amount, name, lore, styled fields, enchantments, written-book fields, container_items for shulkers, or custom_data string values."),
   },
-  async ({ server: serverId, player, slots }) => {
+  async ({ server: serverId, player, slots, expected_revision }) => {
     const parsedSlots = JSON.parse(slots);
-    return handleGui(() => guiSet(serverId, player, parsedSlots));
+    return handleGui(() => guiSet(serverId, player, parsedSlots, expected_revision));
   }
 );
 

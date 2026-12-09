@@ -8,11 +8,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.function.IntFunction;
-import java.util.function.Supplier;
 
 final class ServerMetrics {
     static final int TIMEOUT_MS = 5000;
@@ -39,22 +35,6 @@ final class ServerMetrics {
     }
 
     private ServerMetrics() {}
-
-    static CompletableFuture<JsonObject> capture(Function<Runnable, Runnable> schedule, Supplier<JsonObject> sample,
-                                                  long timeoutMs) {
-        var result = new CompletableFuture<JsonObject>();
-        Runnable cancel = schedule.apply(() -> {
-            if (result.isDone()) return;
-            try {
-                result.complete(sample.get());
-            } catch (RuntimeException e) {
-                result.completeExceptionally(e);
-            }
-        });
-        return result.orTimeout(timeoutMs, TimeUnit.MILLISECONDS).whenComplete((value, error) -> {
-            if (error != null) cancel.run();
-        });
-    }
 
     static JsonObject jvm() {
         JsonObject runtime = new JsonObject();

@@ -97,6 +97,12 @@ const item = z.object({
   lore_styled: z.array(z.string()).optional(),
   enchantments: z.record(z.string(), z.number().int()).optional(),
   details_truncated: z.literal(true).optional(),
+  comparison_unavailable: z.literal("item_metadata_unverified").optional(),
+  book_title: z.string().optional(),
+  book_author: z.string().optional(),
+  book_pages: z.array(z.string()).optional(),
+  container_items: z.array(z.record(z.string(), z.unknown())).optional(),
+  custom_data: z.record(z.string(), z.string()).optional(),
 });
 const change = z.object({
   slot: count.max(53),
@@ -105,12 +111,13 @@ const change = z.object({
 
 export const guiDiffOutput = z.object({
   success: z.literal(true),
-  status: z.enum(["changed", "unchanged", "no_snapshot", "session_reset", "session_closed", "no_session", "player_offline"]),
+  status: z.enum(["changed", "unchanged", "comparison_unavailable", "no_snapshot", "session_reset", "session_closed", "no_session", "player_offline"]),
   player,
   session_id: sessionId.nullable(),
   reference_session_id: sessionId.nullable(),
   version: count.nullable(),
   baseline_version: count.nullable(),
+  comparison_complete: z.boolean(),
   title: z.string().optional(),
   type: z.string().optional(),
   rows: count.optional(),
@@ -120,4 +127,18 @@ export const guiDiffOutput = z.object({
   added: z.array(change.extend({ before: z.null(), after: item })).optional(),
   removed: z.array(change.extend({ before: item, after: z.null() })).optional(),
   changed: z.array(change.extend({ before: item, after: item, unrepresented_change: z.boolean() })).optional(),
+  unavailable_slots: z.array(z.object({
+    slot: count.max(53),
+    before: item.nullable(),
+    after: item.nullable(),
+    reason: z.literal("item_metadata_unverified"),
+  })).optional(),
+});
+
+export const guiAcknowledgeInput = z.object({ server, player, read_receipt: sessionId }).strict();
+export const guiAcknowledgeOutput = z.object({
+  success: z.literal(true),
+  session_id: sessionId,
+  baseline_version: count,
+  comparison_complete: z.boolean(),
 });
