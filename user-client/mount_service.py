@@ -213,12 +213,13 @@ class WindowsDrive:
 
         if not mapping.matches(self.target(mapping.drive)):
             return False
-        item, _ = shell.SHILCreateFromPath(f"{mapping.drive}:\\", 0)
-        # Revalidate after resolving the item and dispatch with its captured ID.
+        drive_item, _ = shell.SHILCreateFromPath(f"{mapping.drive}:\\", 0)
+        # A root PIDL is scoped to the letter. Queued delivery is a best-effort repaint.
+        # Revalidate the exact mapped target immediately before dispatch.
         if not mapping.matches(self.target(mapping.drive)):
             return False
         shell.SHChangeNotify(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_IDLIST | shellcon.SHCNF_FLUSHNOWAIT,
-                             item, None)
+                             drive_item, None)
         return True
 
     @staticmethod
@@ -477,11 +478,12 @@ class MountService:
         if target and not owned:
             raise DaemonError("drive_conflict", f"{settings.drive}: is already in use. Choose another drive letter.")
         readiness = self._require_relay(settings)
-        if previous and (previous.drive, previous.port) == (settings.drive, settings.port):
-            mapping = previous
-            self._resume_mapping(previous, settings, readiness, owned)
-        else:
-            mapping = self._replace_mapping(previous, settings, readiness)
+        with self.labels.mapping_change(self.native, self._label_mappings):
+            if previous and (previous.drive, previous.port) == (settings.drive, settings.port):
+                mapping = previous
+                self._resume_mapping(previous, settings, readiness, owned)
+            else:
+                mapping = self._replace_mapping(previous, settings, readiness)
         if update_label:
             self.label_status({}, force=mapping.explorer_remote)
         return mapping
@@ -610,17 +612,18 @@ class MountService:
 
     def unmount(self, *, update_label=True) -> None:
         if self.native:
-            # When a crash interrupted a replacement, both exact UNCs may
-            # belong to us. Keep each intent until its cleanup is verified.
-            pending = read_mapping(self.pending)
-            active = read_mapping(self.journal)
-            if pending and pending != active:
-                self._remove_mapping(pending)
-            if pending:
-                self.pending.unlink(missing_ok=True)
-            if active:
-                self._remove_mapping(active)
-                self.journal.unlink(missing_ok=True)
+            with self.labels.mapping_change(self.native, self._label_mappings):
+                # When a crash interrupted a replacement, both exact UNCs may
+                # belong to us. Keep each intent until its cleanup is verified.
+                pending = read_mapping(self.pending)
+                active = read_mapping(self.journal)
+                if pending and pending != active:
+                    self._remove_mapping(pending)
+                if pending:
+                    self.pending.unlink(missing_ok=True)
+                if active:
+                    self._remove_mapping(active)
+                    self.journal.unlink(missing_ok=True)
         self._stop_dav()
         if update_label:
             self.label_status({}, retry_expired=True)

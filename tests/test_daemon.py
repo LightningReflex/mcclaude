@@ -427,6 +427,16 @@ class MountLifecycleTests(unittest.TestCase):
         self.service.unmount()
         self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
 
+    def wait_label_batches(self):
+        labels = self.service.labels
+        deadline = time.monotonic() + 5
+        while True:
+            with labels._lock:
+                done = labels._done
+                if done.is_set():
+                    return
+            self.assertTrue(done.wait(max(0, deadline - time.monotonic())))
+
     def test_mount_is_idempotent_and_remount_recovers_lost_mapping(self):
         self.service.mount()
         journal = read_mapping(self.service.journal)
@@ -599,7 +609,7 @@ class MountLifecycleTests(unittest.TestCase):
 
     def test_blocked_registry_reconciliation_releases_the_daemon_operation_lane(self):
         self.service.mount()
-        self.assertTrue(self.service.labels._done.wait(5))
+        self.wait_label_batches()
         native = self.service.native
         mapping = read_mapping(self.service.journal)
         self.assertIn(mapping.explorer_remote, native.labels)
@@ -630,9 +640,116 @@ class MountLifecycleTests(unittest.TestCase):
                 self.assertIsNone(self.service.server)
             finally:
                 release.set()
-            self.assertTrue(self.service.labels._done.wait(2))
+            self.wait_label_batches()
         self.assertEqual(native.notifications, [])
-        self.assertNotIn("warnings", self.service.status(True, reconcile_labels=True))
+        self.assertEqual(native.labels, {})
+        self.assertFalse(self.service.label_journal.exists())
+
+    def test_unmount_during_label_read_skips_the_stale_write_and_converges(self):
+        self.service.mount()
+        self.wait_label_batches()
+        native = self.service.native
+        mapping = read_mapping(self.service.journal)
+        native.labels.pop(mapping.explorer_remote)
+        entered, release = threading.Event(), threading.Event()
+
+        def block_read(_target):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return False
+
+        with daemon.ControlServer(self.root, "test") as control, \
+                patch.object(native, "has_label", side_effect=block_read), \
+                patch.object(native, "set_label", wraps=native.set_label) as write, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            control.mount_service = self.service
+            pending = pool.submit(control.dispatch, {"action": "status", "logon": "test", "deadline": time.monotonic() + 3})
+            try:
+                self.assertTrue(entered.wait(2))
+                reply, _ = control.dispatch({"action": "unmount", "logon": "test", "deadline": time.monotonic() + 3})
+                self.assertEqual(reply["mount"], "unmounted")
+                self.assertFalse(self.service.journal.exists())
+            finally:
+                release.set()
+            pending.result(2)
+            self.wait_label_batches()
+            write.assert_not_called()
+        self.assertFalse(self.service.label_journal.exists())
+        self.assertEqual(native.labels, {})
+
+    def test_same_mapping_new_generation_rechecks_before_restoring_its_label(self):
+        self.service.mount()
+        self.wait_label_batches()
+        native = self.service.native
+        mapping = read_mapping(self.service.journal)
+        native.labels.clear()
+        native.notifications.clear()
+        entered, release = threading.Event(), threading.Event()
+        set_label = native.set_label
+        reads = []
+        reads_at_write = []
+
+        def pause_first_read(target):
+            reads.append(target)
+            if len(reads) == 1:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return False
+
+        def record_write(target):
+            reads_at_write.append(len(reads))
+            set_label(target)
+
+        with patch.object(native, "has_label", side_effect=pause_first_read), \
+                patch.object(native, "set_label", side_effect=record_write), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.service.status, True, reconcile_labels=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.service.mount(), mapping)
+            finally:
+                release.set()
+            pending.result(2)
+            self.wait_label_batches()
+        self.assertEqual(reads, [mapping.explorer_remote] * 2)
+        self.assertEqual(reads_at_write, [2])
+        self.assertEqual(native.notifications, [mapping])
+        self.assertEqual(native.labels, {mapping.explorer_remote: "McClaude"})
+
+    def test_expired_cleanup_requests_join_one_bounded_followup(self):
+        target = Mapping("Z", 8766, "mc-" + "0" * 32).explorer_remote
+        label = ExplorerLabel(target, "test", "Z", retired=int(time.time()) - explorer_labels.LABEL_RETRY_AGE - 1)
+        write_private_json(self.service.label_journal, {"entries": [asdict(label)]})
+        native = self.service.native
+        native.labels[target] = "McClaude"
+        entered, release = threading.Event(), threading.Event()
+        read_journal = explorer_labels.read_explorer_labels
+
+        def pause_first_read(path):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return read_journal(path)
+
+        labels = self.service.labels
+        with patch.object(explorer_labels, "read_explorer_labels", side_effect=pause_first_read), \
+                patch.object(labels, "_run", wraps=labels._run) as batch, \
+                patch.object(native, "remove_label", wraps=native.remove_label) as remove, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.service.status, True, reconcile_labels=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                for _ in range(2):
+                    result = self.service.label_status({}, retry_expired=True)
+                    self.assertEqual(result["warnings"][0]["code"], "explorer_label_work_pending")
+            finally:
+                release.set()
+            pending.result(2)
+            self.wait_label_batches()
+            self.assertEqual([call.args[3] for call in batch.call_args_list], [False, True])
+            remove.assert_called_once_with(target)
+        self.assertFalse(self.service.label_journal.exists())
+        self.assertEqual(native.labels, {})
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only stopped cleanup")
     def test_stopped_status_reports_pending_label_work_without_writing_registry(self):
@@ -1001,6 +1118,33 @@ class WindowsMappingSafetyTests(unittest.TestCase):
             self.assertTrue(native.notify_label(self.mapping))
             notify.assert_called_once_with(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_IDLIST | shellcon.SHCNF_FLUSHNOWAIT,
                                            item, None)
+
+    def test_same_letter_reassignment_after_validation_only_receives_a_repaint(self):
+        import winreg
+        from win32com.shell import shell, shellcon
+
+        original = self.mapping
+        replacement = Mapping(original.drive, original.port + 1, "mc-" + secrets.token_hex(16))
+        current = original.remote
+        drive_item = [b"the-same-root-pidl-for-both-shares"]
+        native = WindowsDrive()
+
+        def repaint(*_args):
+            nonlocal current
+            current = replacement.remote
+
+        with patch.object(native, "target", side_effect=lambda _drive: current) as target, \
+                patch.object(shell, "SHILCreateFromPath", return_value=(drive_item, 0)), \
+                patch.object(shell, "SHChangeNotify", side_effect=repaint) as notify, \
+                patch.object(winreg, "SetValueEx") as write, patch.object(winreg, "DeleteValue") as remove:
+            self.assertTrue(native.notify_label(original))
+            self.assertEqual(current, replacement.remote)
+            self.assertFalse(native.notify_label(original))
+            self.assertEqual(target.call_count, 3)
+            notify.assert_called_once_with(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_IDLIST | shellcon.SHCNF_FLUSHNOWAIT,
+                                           drive_item, None)
+            write.assert_not_called()
+            remove.assert_not_called()
 
     def test_cleanup_removes_only_the_owned_label_and_preserves_other_registry_data(self):
         import winreg

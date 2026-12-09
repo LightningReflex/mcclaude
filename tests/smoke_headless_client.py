@@ -131,7 +131,7 @@ def check_shell_refresh(drive, reconcile):
                 time.sleep(0.01)
             assert received, "The existing shell subscriber received no drive update."
             result, info = shell.SHGetFileInfo(path, 0, shellcon.SHGFI_DISPLAYNAME)
-            assert result and info[3] == f"McClaude ({drive}:)", info
+            return info[3] if result else None
         finally:
             shell.SHChangeNotifyDeregister(registration)
     finally:
@@ -153,6 +153,7 @@ def main():
         from mount_service import WindowsDrive, explorer_mount_point_key, read_mapping, windows_logon
         import win32serviceutil
         import winreg
+        from win32com.shell import shell
 
         assert CONFIG_DIR == root
         assert win32serviceutil.QueryServiceStatus("WebClient")[1] == 4, "Native smoke needs WebClient already running."
@@ -212,6 +213,17 @@ def main():
                                          text=True, timeout=5, check=True, **WINDOWLESS)
                 assert display.stdout.strip() == f"McClaude ({drive}:)", display.stdout
 
+            def observe_label_repair(path):
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, access=winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, "_LabelFromReg")
+
+                def reconcile():
+                    assert not cli("daemon", "status").get("warnings")
+
+                name = check_shell_refresh(drive, reconcile)
+                check_label(path)
+                return name
+
             try:
                 # A listener-free relay and a valid empty server list have different outcomes.
                 with socket.socket() as unavailable:
@@ -229,14 +241,8 @@ def main():
                 assert not mounted.get("warnings"), mounted
                 old_key = label_key()
                 check_label(old_key)
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, old_key, access=winreg.KEY_SET_VALUE) as key:
-                    winreg.DeleteValue(key, "_LabelFromReg")
-
-                def reconcile():
-                    assert not cli("daemon", "status").get("warnings")
-
-                check_shell_refresh(drive, reconcile)
-                check_label(old_key)
+                old_item, _ = shell.SHILCreateFromPath(f"{drive}:\\", 0)
+                assert observe_label_repair(old_key) == f"McClaude ({drive}:)"
                 assert cli("daemon", "start")["pid"] == mounted["pid"]
                 mapped_root = Path(f"{drive}:\\")
                 assert "Fixture" in (mapped_root / "AGENTS.md").read_text(encoding="utf-8")
@@ -276,7 +282,11 @@ def main():
                 assert cli("mount")["mount"] == "mounted"
                 new_key = label_key()
                 assert new_key != old_key
-                check_label(new_key)
+                new_item, _ = shell.SHILCreateFromPath(f"{drive}:\\", 0)
+                if new_item == old_item:
+                    print("Observed the same root PIDL for two distinct mappings on the drive letter", flush=True)
+                # This observer process can retain the letter's previous shell cache.
+                observe_label_repair(new_key)
                 print("PASS native reconnect, existing Shell observer refresh and exact-value cleanup", flush=True)
 
                 asyncio.run(dashboard(bundle["McclaudeApp"], explicit=True))

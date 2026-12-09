@@ -8,6 +8,7 @@ import stat
 import threading
 import time
 from bisect import bisect_right
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -123,6 +124,9 @@ class ExplorerLabels:
         self._lock = threading.Lock()
         self._done = threading.Event()
         self._done.set()
+        self._generation = 0
+        self._queued = False
+        self._retry_expired = False
         self._force = None
         self._cursor = ""
         self._warnings = []
@@ -144,53 +148,78 @@ class ExplorerLabels:
             codes.add("explorer_label_unavailable")
         return _label_details(codes)
 
-    def reconcile(self, native, mappings, *, force=None, retry_expired=False) -> list[dict[str, str]]:
-        """Join at most one batch briefly. A blocked native call stays off the control lane."""
-        done = self._done
+    @contextmanager
+    def mapping_change(self, native, mappings):
+        """Track the daemon's serialized drive mutations without holding a lock across I/O."""
+        with self._lock:
+            self._generation += 1
+            if not self._done.is_set():
+                self._queued = True
         try:
+            yield
+        finally:
             with self._lock:
-                if force is not None:
-                    self._force = (force, object())
-                done = self._done
-                if done.is_set():
-                    done = self._done = threading.Event()
-                    self._start(native, mappings, done, retry_expired)
-        except Exception:
-            done.set()
-            return _label_details({"explorer_label_state_unavailable"})
-        if done.wait(LABEL_WORK_SECONDS):
+                self._generation += 1
+                self._start_if_ready(native, mappings)
+
+    def reconcile(self, native, mappings, *, force=None, retry_expired=False) -> list[dict[str, str]]:
+        """Coalesce explicit work and allow the follow-up to finish within the same wait budget."""
+        deadline = time.monotonic() + LABEL_WORK_SECONDS
+        with self._lock:
+            if force is not None:
+                self._force = (force, object())
+            if self._done.is_set() or force is not None or retry_expired:
+                self._queued = True
+            self._retry_expired |= retry_expired
+            self._start_if_ready(native, mappings)
+            done = self._done
+        if done.wait(max(0, deadline - time.monotonic())):
             with self._lock:
-                if self._done.is_set():
+                followup = self._done
+            followup.wait(max(0, deadline - time.monotonic()))
+            with self._lock:
+                if self._done.is_set() and not self._generation % 2:
                     return self._warnings
         return _label_details({"explorer_label_work_pending"})
 
-    def _start(self, native, mappings, done: threading.Event, retry_expired: bool) -> None:
-        threading.Thread(target=self._run, args=(native, mappings, done, retry_expired, self._force),
-                         name="mcclaude-explorer-labels", daemon=True).start()
+    def _start_if_ready(self, native, mappings) -> None:
+        # Called under the short scheduler lock. An odd generation is a drive mutation.
+        if not self._queued or not self._done.is_set() or self._generation % 2:
+            return
+        done = self._done = threading.Event()
+        try:
+            threading.Thread(target=self._run, args=(native, mappings, done, self._retry_expired, self._generation),
+                             name="mcclaude-explorer-labels", daemon=True).start()
+        except Exception:
+            self._warnings = _label_details({"explorer_label_state_unavailable"})
+            done.set()
+        else:
+            self._queued = self._retry_expired = False
 
-    def _run(self, native, mappings, done: threading.Event, retry_expired: bool, initial_force) -> None:
+    def _same_generation(self, generation: int) -> bool:
+        with self._lock:
+            return self._generation == generation
+
+    def _run(self, native, mappings, done: threading.Event, retry_expired: bool, generation: int) -> None:
         codes = set()
         try:
             deadline = time.monotonic() + LABEL_WORK_SECONDS
             entries = read_explorer_labels(self.path)
             current, pending = mappings()
-            self._apply_current(native, current, pending, entries, codes)
-            self._cleanup(native, mappings, current, pending, entries, codes, deadline, retry_expired)
+            if self._same_generation(generation):
+                self._apply_current(native, mappings, current, pending, generation, entries, codes)
+            if self._same_generation(generation):
+                self._cleanup(native, mappings, current, pending, entries, codes, deadline, retry_expired, generation)
         except Exception:
             # Label I/O includes pywin32 errors and user-controlled JSON decoding.
             codes.add("explorer_label_state_unavailable")
         finally:
             with self._lock:
                 self._warnings = _label_details(codes)
+                if retry_expired and self._generation != generation:
+                    self._queued = self._retry_expired = True
                 done.set()
-                if self._force is not None and self._force is not initial_force:
-                    # A mount committed while this batch was running.
-                    followup = self._done = threading.Event()
-                    try:
-                        self._start(native, mappings, followup, False)
-                    except Exception:
-                        self._warnings = _label_details({"explorer_label_state_unavailable"})
-                        followup.set()
+                self._start_if_ready(native, mappings)
 
     def _save(self, entries: dict[str, ExplorerLabel]) -> None:
         if entries:
@@ -198,7 +227,7 @@ class ExplorerLabels:
         else:
             self.path.unlink(missing_ok=True)
 
-    def _apply_current(self, native, mapping, pending, entries, codes) -> None:
+    def _apply_current(self, native, mappings, mapping, pending, generation, entries, codes) -> None:
         if mapping is None or (pending and pending != mapping):
             return
         target = mapping.explorer_remote
@@ -226,6 +255,15 @@ class ExplorerLabels:
             entries[target] = intent
             self._save(entries)
         try:
+            current, pending = mappings()
+            if current != mapping or (pending and pending != mapping):
+                return
+            if not mapping.matches(native.target(mapping.drive)):
+                codes.add("explorer_label_unavailable")
+                return
+            # Check the committed generation after journal and drive I/O, just before the write.
+            if not self._same_generation(generation):
+                return
             if not has_label:
                 native.set_label(target)
             if not native.notify_label(mapping):
@@ -241,7 +279,7 @@ class ExplorerLabels:
                 if self._force is request:
                     self._force = None
 
-    def _cleanup(self, native, mappings, current, pending, entries, codes, deadline, retry_expired) -> None:
+    def _cleanup(self, native, mappings, current, pending, entries, codes, deadline, retry_expired, generation) -> None:
         protected = {mapping.explorer_remote for mapping in (current, pending) if mapping}
         candidates = sorted(entries.keys() - protected)
         if not candidates:
@@ -289,6 +327,8 @@ class ExplorerLabels:
                     if entry.matches(native.target(entry.drive)):
                         codes.add("explorer_label_ownership_unknown")
                         continue
+                if not self._same_generation(generation):
+                    break
                 native.remove_label(target)
             except Exception:
                 codes.add("explorer_label_cleanup_pending")
