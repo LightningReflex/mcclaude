@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import asdict
@@ -24,7 +25,8 @@ import config
 import daemon
 from config import private_directory, write_private_json
 from mount_service import (
-    EXPLORER_MOUNT_POINTS, DaemonError, LabelOutcome, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive,
+    EXPLORER_MOUNT_POINTS, FRIENDLY_MAPPING_VERSION, LEGACY_MAPPING_VERSION,
+    DaemonError, LabelOutcome, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive,
     explorer_mount_point_key, read_mapping, wait_dav_drains,
 )
 from process_test_support import WINDOWLESS, assert_fixture_process
@@ -430,6 +432,117 @@ class MountLifecycleTests(unittest.TestCase):
                 self.assertTrue(control.stopped.wait(1))
             return reply
 
+    def legacy_mapping(self):
+        state = {"drive": self.saved.drive, "port": self.port, "share": "mc-" + secrets.token_hex(16)}
+        write_private_json(self.service.journal, state)
+        mapping = read_mapping(self.service.journal)
+        self.service.native.mount(mapping)
+        return mapping
+
+    def dav(self, mapping, method, path, *, headers=None, body=None):
+        connection = HTTPConnection("127.0.0.1", mapping.port, timeout=5)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            reply = connection.getresponse()
+            return reply.status, reply.read()
+        finally:
+            connection.close()
+
+    def assert_dav_root(self, mapping):
+        status, body = self.dav(mapping, "PROPFIND", mapping.dav_path, headers={"Depth": "0"})
+        self.assertEqual(status, 207)
+        self.assertEqual(ET.fromstring(body).findtext(".//{DAV:}href"), mapping.dav_path + "/")
+        self.assertNotIn(self.saved.token.encode(), body)
+
+    def test_migration_serves_legacy_then_commits_a_fresh_friendly_leaf(self):
+        legacy = self.legacy_mapping()
+        native = self.service.native
+        old_unmount = native.unmount
+        self.assertEqual(self.service.status(True)["mount"], "orphaned")
+
+        def verify_legacy_before_unmap(mapping):
+            self.assertEqual(mapping, legacy)
+            self.assert_dav_root(legacy)
+            self.assertEqual(read_mapping(self.service.journal), legacy)
+            old_unmount(mapping)
+
+        with patch.object(native, "unmount", side_effect=verify_legacy_before_unmap):
+            reply = self.request("mount")
+        self.assertEqual(reply["mount"], "mounted")
+        self.assertEqual(reply["mapping_version"], FRIENDLY_MAPPING_VERSION)
+        upgraded = read_mapping(self.service.journal)
+        self.assertNotEqual(upgraded.share, legacy.share)
+        self.assertEqual(native.target("Z"), upgraded.remote)
+        self.assertEqual(native.labels[upgraded.explorer_remote], "McClaude")
+        self.assertFalse(self.service.pending.exists())
+        self.assert_dav_root(upgraded)
+        for path in (legacy.dav_path, legacy.dav_path + "/McClaude", upgraded.dav_path.rsplit("/", 1)[0]):
+            self.assertEqual(self.dav(upgraded, "PROPFIND", path, headers={"Depth": "0"})[0], 404)
+        self.assertEqual(self.service.mount(), upgraded)
+
+    def test_failed_migration_restores_the_original_legacy_unc_and_unversioned_journal(self):
+        legacy = self.legacy_mapping()
+        journal = self.service.journal.read_bytes()
+        native = self.service.native
+        real_mount = native.mount
+        candidates = []
+
+        def fail_friendly(mapping):
+            if mapping.version == FRIENDLY_MAPPING_VERSION:
+                candidates.append(mapping)
+                self.assert_dav_root(legacy)
+                self.assert_dav_root(mapping)
+                raise DaemonError("mount_failed", "Fixture mapping failure")
+            real_mount(mapping)
+
+        with patch.object(native, "mount", side_effect=fail_friendly):
+            with self.assertRaises(DaemonError) as error:
+                self.service.mount()
+        self.assertEqual(error.exception.code, "mount_failed")
+        self.assertEqual(native.target("Z"), legacy.remote)
+        self.assertEqual(self.service.journal.read_bytes(), journal)
+        self.assertFalse(self.service.pending.exists())
+        self.assertEqual(self.service.status(True)["mount"], "mounted")
+        self.assert_dav_root(legacy)
+        self.assertEqual(self.dav(legacy, "PROPFIND", candidates[0].dav_path, headers={"Depth": "0"})[0], 404)
+
+    def test_relay_failure_keeps_the_recovered_legacy_route_available(self):
+        legacy = self.legacy_mapping()
+        with patch.object(RelayCheck, "run", lambda check: check.done.set()):
+            with self.assertRaises(DaemonError) as error:
+                self.service.mount()
+        self.assertEqual(error.exception.code, "relay_unavailable")
+        self.assertEqual(self.service.status(True)["mapping_version"], LEGACY_MAPPING_VERSION)
+        self.assertEqual(self.service.native.target(legacy.drive), legacy.remote)
+        self.assert_dav_root(legacy)
+
+    def test_friendly_mapping_does_not_claim_its_opaque_parent(self):
+        mapping = self.service.mount()
+        bare_parent = Mapping(mapping.drive, mapping.port, mapping.share).remote
+        self.service.native.targets[mapping.drive] = bare_parent
+        self.assertEqual(self.service.status(True)["mount"], "drive_conflict")
+        with self.assertRaises(DaemonError) as error:
+            self.service.mount()
+        self.assertEqual(error.exception.code, "drive_conflict")
+        self.service.unmount()
+        self.assertEqual(self.service.native.target(mapping.drive), bare_parent)
+        self.assertEqual(self.service.native.cancelled, [])
+
+    def test_port_replacement_serves_the_new_leaf_and_retires_the_old_listener(self):
+        original = self.service.mount()
+        old_server = self.service.server
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            new_port = available.getsockname()[1]
+        self.saved = MountConfig("Z", new_port, self.saved.url, self.saved.token)
+        replacement = self.service.mount()
+        self.assertNotEqual(replacement.share, original.share)
+        self.assertEqual(self.service.native.target("Z"), replacement.remote)
+        self.assertIsNot(self.service.server, old_server)
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+        self.assert_dav_root(replacement)
+        self.assertEqual(self.dav(replacement, "PROPFIND", original.dav_path, headers={"Depth": "0"})[0], 404)
+
     def test_mount_is_idempotent_and_remount_recovers_lost_mapping(self):
         self.assertEqual(self.request("mount")["mount"], "mounted")
         journal = read_mapping(self.service.journal)
@@ -452,15 +565,21 @@ class MountLifecycleTests(unittest.TestCase):
     def test_crash_recovery_adopts_only_matching_journal_and_windows_session(self):
         self.request("mount")
         journal = read_mapping(self.service.journal)
+        write_private_json(self.service.pending, asdict(journal))  # Crash after committing the candidate.
         self.service._stop_dav()  # A crash can leave the Windows mapping in place.
         self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
         self.assertEqual(self.service.status(True)["mount"], "orphaned")
         self.service.native.labels.clear()
         self.assertEqual(self.request("status", logon="other")["mount"], "other_session")
         self.assertEqual(self.service.native.labels, {})
+        recovered = MountService(self.root, "test")
+        recovered.native = self.service.native
+        self.service = recovered
         self.assertEqual(self.request("mount")["mount"], "mounted")
         self.assertEqual(read_mapping(self.service.journal), journal)
+        self.assertFalse(self.service.pending.exists())
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
+        self.assert_dav_root(journal)
 
     def test_running_status_reconciles_only_the_current_windows_target(self):
         self.request("mount")
@@ -579,6 +698,8 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertNotIn("explorer_label", mounted)
         replacement = read_mapping(self.service.journal)
         self.assertNotEqual(replacement.explorer_remote, original.explorer_remote)
+        self.assert_dav_root(replacement)
+        self.assertEqual(self.dav(replacement, "PROPFIND", original.dav_path, headers={"Depth": "0"})[0], 404)
         expected = {original.explorer_remote: "My files", replacement.explorer_remote: "McClaude"}
         self.assertEqual(native.labels, expected)
         with patch.object(native, "set_label") as write, patch.object(native, "notify_label") as repaint:
@@ -787,14 +908,14 @@ class MountLifecycleTests(unittest.TestCase):
                 self.assertEqual(read_mapping(self.service.journal), original)
                 self.assertFalse(self.service.pending.exists())
 
-    def test_dav_lock_refresh_survives_failed_same_port_replacement(self):
+    def test_dav_lock_refresh_survives_failed_same_port_migration(self):
         relay = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), fixture_handler(self.saved.token)))
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         self.addCleanup(relay.shutdown)
         self.saved = MountConfig("Z", self.port, f"http://127.0.0.1:{relay.server_port}", self.saved.token)
-        self.service.mount()
-        original = read_mapping(self.service.journal)
-        original_path = f"/{original.share}/Fixture/example.txt"
+        original = self.legacy_mapping()
+        self.service._resume_mapping(original, self.saved, None, owned=True)
+        original_path = f"{original.dav_path}/Fixture/example.txt"
 
         def dav(method, path, body=None, headers=None):
             connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -831,8 +952,12 @@ class MountLifecycleTests(unittest.TestCase):
                 result = pool.submit(self.service.mount)
                 try:
                     self.assertTrue(started.wait(5))
-                    candidate_path = f"/{candidates[0].share}/Fixture/example.txt"
+                    candidate = candidates[0]
+                    candidate_path = f"{candidate.dav_path}/Fixture/example.txt"
                     self.assertEqual(dav("PROPFIND", candidate_path, headers={"Depth": "0"})[0], 207)
+                    self.assertEqual(dav("PROPFIND", candidate.dav_path.rsplit("/", 1)[0], headers={"Depth": "0"})[0], 404)
+                    self.assertEqual(dav("MOVE", candidate_path, headers={"Destination": original_path})[0], 502)
+                    self.assertEqual(dav("MOVE", original_path, headers={"Destination": candidate_path})[0], 502)
                     self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
                 finally:
                     release.set()
@@ -863,12 +988,17 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertFalse(self.service.pending.exists())
 
     def test_unmount_cleans_both_intents_after_interrupted_replacement(self):
-        self.service.mount()
-        original = read_mapping(self.service.journal)
-        candidate = Mapping("Y", original.port, "mc-" + secrets.token_hex(16))
+        original = self.legacy_mapping()
+        candidate = Mapping("Y", original.port, "mc-" + secrets.token_hex(16), FRIENDLY_MAPPING_VERSION)
         write_private_json(self.service.pending, asdict(candidate))
         self.service.native.mount(candidate)
-        self.assertEqual(self.service.status(True)["mount"], "recovery_required")
+        status = self.service.status(True)
+        self.assertEqual(status["mount"], "recovery_required")
+        self.assertEqual(status["mapping_version"], LEGACY_MAPPING_VERSION)
+        self.assertEqual(status["pending_mapping_version"], FRIENDLY_MAPPING_VERSION)
+        with self.assertRaises(DaemonError) as error:
+            self.service.mount()
+        self.assertEqual(error.exception.code, "mount_recovery_required")
         self.service.unmount()
         self.assertEqual(self.service.native.targets, {})
         self.assertEqual(self.service.native.labels, {})
@@ -913,6 +1043,36 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertEqual(self.service.native.target("Z"), original.remote)
 
 
+class MappingVersionTests(unittest.TestCase):
+    def test_unversioned_legacy_and_versioned_friendly_journals(self):
+        state = {"drive": "Z", "port": 8766, "share": "mc-" + "0" * 32}
+        with tempfile.TemporaryDirectory() as root:
+            journal = Path(root) / "mapping.json"
+            write_private_json(journal, state)
+            self.assertEqual(read_mapping(journal), Mapping(**state))
+            write_private_json(journal, {**state, "version": FRIENDLY_MAPPING_VERSION})
+            self.assertEqual(read_mapping(journal), Mapping(**state, version=FRIENDLY_MAPPING_VERSION))
+            for version in (None, True, 1, 3, "2", 2.0):
+                with self.subTest(version=version):
+                    write_private_json(journal, {**state, "version": version})
+                    with self.assertRaises(DaemonError) as error:
+                        read_mapping(journal)
+                    self.assertEqual(error.exception.code, "mapping_state_invalid")
+
+    def test_exact_unc_identity_includes_the_fixed_leaf_for_friendly_mappings(self):
+        legacy = Mapping("Z", 8766, "mc-" + "0" * 32)
+        friendly = Mapping(legacy.drive, legacy.port, legacy.share, FRIENDLY_MAPPING_VERSION)
+        self.assertEqual(friendly.remote, legacy.remote + "\\McClaude")
+        self.assertEqual(friendly.explorer_remote, legacy.explorer_remote + "\\McClaude")
+        for mapping in (legacy, friendly):
+            self.assertTrue(mapping.matches(mapping.remote))
+            self.assertTrue(mapping.matches(mapping.explorer_remote.upper() + "\\"))
+        self.assertFalse(legacy.matches(friendly.remote))
+        for wrong in (legacy.remote, legacy.explorer_remote, friendly.remote + "Other",
+                      friendly.remote + "\\Fixture", friendly.remote.replace("@8766", "@8767")):
+            self.assertFalse(friendly.matches(wrong), wrong)
+
+
 class ExplorerLabelKeyTests(unittest.TestCase):
     def test_encodes_the_full_installed_style_unc(self):
         mapping = Mapping("M", 8766, "mc-47a754173492493b1158b874f6471bc5")
@@ -921,10 +1081,13 @@ class ExplorerLabelKeyTests(unittest.TestCase):
         self.assertTrue(mapping.matches(mapping.explorer_remote))
         self.assertEqual(explorer_mount_point_key(mapping.explorer_remote),
                          EXPLORER_MOUNT_POINTS + r"\##127.0.0.1@8766#mc-47a754173492493b1158b874f6471bc5")
+        friendly = Mapping(mapping.drive, mapping.port, mapping.share, FRIENDLY_MAPPING_VERSION)
+        self.assertEqual(explorer_mount_point_key(friendly.explorer_remote),
+                         EXPLORER_MOUNT_POINTS + r"\##127.0.0.1@8766#mc-47a754173492493b1158b874f6471bc5#McClaude")
 
     @unittest.skipIf(sys.platform == "win32", "Registry functions are no-ops outside Windows")
     def test_registry_operations_no_op_on_non_windows(self):
-        mapping = Mapping("Z", 8766, "mc-" + "0" * 32)
+        mapping = Mapping("Z", 8766, "mc-" + "0" * 32, FRIENDLY_MAPPING_VERSION)
         native = WindowsDrive()
         self.assertIs(native.set_label(mapping), LabelOutcome.SKIPPED)
         self.assertFalse(native.notify_label(mapping))
@@ -933,7 +1096,19 @@ class ExplorerLabelKeyTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "win32", "Native Windows API mocks")
 class WindowsMappingSafetyTests(unittest.TestCase):
     def setUp(self):
-        self.mapping = Mapping("Z", 8766, "mc-" + secrets.token_hex(16))
+        self.mapping = Mapping("Z", 8766, "mc-" + secrets.token_hex(16), FRIENDLY_MAPPING_VERSION)
+
+    def test_mount_passes_the_full_friendly_leaf_unc_to_windows(self):
+        import win32serviceutil
+        import win32wnet
+
+        with patch.object(win32serviceutil, "QueryServiceStatus", return_value=(0, 4)), \
+                patch.object(win32wnet, "WNetAddConnection2") as add:
+            WindowsDrive.mount(self.mapping)
+        resource, _, _, flags = add.call_args.args
+        self.assertEqual(resource.lpLocalName, "Z:")
+        self.assertEqual(resource.lpRemoteName, self.mapping.remote)
+        self.assertEqual(flags, 4)
 
     def test_label_uses_exact_hkcu_key_and_refreshes_only_the_drive(self):
         import winreg
@@ -963,7 +1138,7 @@ class WindowsMappingSafetyTests(unittest.TestCase):
         from win32com.shell import shell, shellcon
 
         original = self.mapping
-        replacement = Mapping(original.drive, original.port + 1, "mc-" + secrets.token_hex(16))
+        replacement = Mapping(original.drive, original.port + 1, "mc-" + secrets.token_hex(16), original.version)
         current = original.remote
         drive_item = [b"the-same-root-pidl-for-both-shares"]
         native = WindowsDrive()

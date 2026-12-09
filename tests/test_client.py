@@ -7,14 +7,17 @@ import secrets
 import tempfile
 import threading
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from wsgiref.util import setup_testing_defaults
 
 import client_test_env
 
 import drive
 import tui
 from api import ApiError, McclaudeAPI
+from mount_service import FRIENDLY_MAPPING_VERSION, Mapping, MountConfig, MountService
 from textual.app import App
 from textual.events import Key
 from textual.widgets import Checkbox, Input, Static
@@ -80,6 +83,64 @@ class InstructionTests(unittest.TestCase):
         resource = self.resource("/test/plugins/AGENTS.md")
         self.assertIsInstance(resource, drive.McclaudeFile)
         self.assertEqual(resource.get_content().read(), b"remote instructions")
+
+
+class FriendlyDavRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.api = MagicMock()
+        self.api.list_servers.return_value = [{"id": "test", "name": "Fixture", "online": True}]
+        self.api.list_files.return_value = [{"name": "example.txt", "type": "file", "size": 7}]
+        self.api.read_file_bytes.return_value = b"example"
+        self.api._rpc.return_value = {"plugins": []}
+        self.token = secrets.token_hex(24)
+        settings = MountConfig("Z", 8766, "http://127.0.0.1:1", self.token)
+        self.mapping = Mapping("Z", settings.port, "mc-" + "0" * 32, FRIENDLY_MAPPING_VERSION)
+        with patch("mount_service.McclaudeAPI", return_value=self.api):
+            self.app = MountService(client_test_env.SUITE_CONFIG, "test")._dav_app(self.mapping, settings)
+
+    def request(self, method, path, *, depth="0", destination=None):
+        environ = {}
+        setup_testing_defaults(environ)
+        environ.update(REQUEST_METHOD=method, PATH_INFO=path, HTTP_HOST="127.0.0.1:8766", HTTP_DEPTH=depth)
+        if destination is not None:
+            environ["HTTP_DESTINATION"] = destination
+        statuses = []
+        body = b"".join(self.app(environ, lambda status, _headers, _error=None: statuses.append(status)))
+        return int(statuses[0].split()[0]), body
+
+    def test_only_the_nested_leaf_has_canonical_hrefs_and_existing_contents(self):
+        root = self.mapping.dav_path
+        for path in (root, root + "/", root.lower() + "/"):
+            with self.subTest(path=path):
+                status, body = self.request("PROPFIND", path, depth="1")
+                self.assertEqual(status, 207)
+                self.assertNotIn(self.token.encode(), body)
+                hrefs = {element.text for element in ET.fromstring(body).iter("{DAV:}href")}
+                self.assertEqual(hrefs, {root + suffix for suffix in ("/", "/Fixture/", "/AGENTS.md", "/CLAUDE.md")})
+        # The native Shell proof uses the final UNC segment for the opened folder.
+        self.assertEqual(self.mapping.remote.rsplit("\\", 1)[-1], "McClaude")
+        for path in (root.rsplit("/", 1)[0], root + "Other", root.replace("0" * 32, "1" * 32)):
+            self.assertEqual(self.request("PROPFIND", path)[0], 404)
+            self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("GET", root + "/Fixture/example.txt"), (200, b"example"))
+        for folder in (root, root + "/Fixture"):
+            status, instructions = self.request("GET", folder + "/AGENTS.md")
+            self.assertEqual(status, 200)
+            self.assertIn(b"Fixture", instructions)
+
+    def test_move_stays_within_the_exact_share(self):
+        root = self.mapping.dav_path
+        source = root + "/Fixture/example.txt"
+        destinations = (
+            root.rsplit("/", 1)[0] + "/Fixture/renamed.txt",
+            root + "Other/Fixture/renamed.txt",
+            root.replace("0" * 32, "1" * 32) + "/Fixture/renamed.txt",
+        )
+        for destination in destinations:
+            self.assertEqual(self.request("MOVE", source, destination=destination)[0], 502)
+        self.api.rename_file.assert_not_called()
+        self.assertIn(self.request("MOVE", source, destination=root + "/Fixture/renamed.txt")[0], (201, 204))
+        self.api.rename_file.assert_called_once_with("test", "example.txt", "renamed.txt")
 
 
 class ShutdownUITests(unittest.IsolatedAsyncioTestCase):

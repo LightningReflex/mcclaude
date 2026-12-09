@@ -331,7 +331,7 @@ def main():
                     connection = HTTPConnection("127.0.0.1", slow_port, timeout=20)
                     try:
                         with suppress(OSError):
-                            connection.request("GET", f"/{mapping.share}/Fixture/example.txt")
+                            connection.request("GET", f"{mapping.dav_path}/Fixture/example.txt")
                             connection.getresponse().read()
                     finally:
                         connection.close()

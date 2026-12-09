@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -34,6 +34,9 @@ EXPLORER_MOUNT_POINTS = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Mou
 EXPLORER_LABEL_VALUE = "_LabelFromReg"
 EXPLORER_DRIVE_LABEL = "McClaude"
 EXPLORER_LABEL_WAIT = 0.15
+LEGACY_MAPPING_VERSION = 1
+FRIENDLY_MAPPING_VERSION = 2
+FRIENDLY_DAV_LEAF = "McClaude"
 
 
 def explorer_mount_point_key(target: str) -> str:
@@ -101,15 +104,23 @@ class Mapping:
     drive: str
     port: int
     share: str
+    version: int = LEGACY_MAPPING_VERSION
+
+    @property
+    def dav_path(self) -> str:
+        root = f"/{self.share}"
+        if self.version == FRIENDLY_MAPPING_VERSION:
+            return f"{root}/{FRIENDLY_DAV_LEAF}"
+        return root
 
     @property
     def remote(self) -> str:
-        return f"\\\\127.0.0.1@{self.port}\\DavWWWRoot\\{self.share}"
+        return f"\\\\127.0.0.1@{self.port}\\DavWWWRoot" + self.dav_path.replace("/", "\\")
 
     @property
     def explorer_remote(self) -> str:
-        # Explorer represents the opaque WebDAV subfolder as the share.
-        return f"\\\\127.0.0.1@{self.port}\\{self.share}"
+        # Explorer's WebDAV form omits DavWWWRoot but retains the full collection path.
+        return f"\\\\127.0.0.1@{self.port}" + self.dav_path.replace("/", "\\")
 
     def matches(self, target: str) -> bool:
         return target.rstrip("\\").casefold() in {self.remote.casefold(), self.explorer_remote.casefold()}
@@ -120,13 +131,29 @@ def read_mapping(journal: Path) -> Mapping | None:
         data = json.loads(journal.read_text(encoding="utf-8"))
         mapping = Mapping(**data)
         if (re.fullmatch(r"[A-Z]", mapping.drive) and type(mapping.port) is int
-                and 1 <= mapping.port <= 65535 and re.fullmatch(r"mc-[0-9a-f]{32}", mapping.share)):
+                and 1 <= mapping.port <= 65535 and re.fullmatch(r"mc-[0-9a-f]{32}", mapping.share)
+                and type(mapping.version) is int
+                and ("version" not in data or mapping.version == FRIENDLY_MAPPING_VERSION)):
             return mapping
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError):
         pass
     raise DaemonError("mapping_state_invalid", "Could not safely read the McClaude mapping journal.")
+
+
+def _in_dav_share(path: str, share: str) -> bool:
+    path, share = path.lower(), share.lower()
+    return path == share or path.startswith(share + "/")
+
+
+class MappingDAVApp(WsgiDAVApp):
+    def resolve_provider(self, path):
+        # Match Windows path casing without changing the configured share used in hrefs and MOVE.
+        for share, provider in self.provider_map.items():
+            if _in_dav_share(path, share):
+                return share, provider
+        return None, None
 
 
 class WindowsDrive:
@@ -428,8 +455,10 @@ class MountService:
             pending = read_mapping(self.pending)
         except DaemonError:
             return {**result, "mount": "recovery_required"}
+        if mapping is not None:
+            result["mapping_version"] = mapping.version
         if pending and pending != mapping:
-            return {**result, "mount": "recovery_required"}
+            return {**result, "mount": "recovery_required", "pending_mapping_version": pending.version}
         if mapping is None:
             return {**result, "mount": "draining" if self.draining() else "unmounted"}
         result.update(drive=f"{mapping.drive}:", dav_port=mapping.port)
@@ -496,17 +525,25 @@ class MountService:
                 raise DaemonError("mount_recovery_required", "Resolve the previous mapping transaction with unmount or stop.")
             self.pending.unlink(missing_ok=True)
 
+        if (previous and previous.version == LEGACY_MAPPING_VERSION
+                and not (self.server and self.thread.is_alive())
+                and previous.matches(self.native.target(previous.drive))):
+            # Recover service on the exact legacy UNC before attempting any replacement.
+            legacy_settings = replace(settings, drive=previous.drive, port=previous.port)
+            self._resume_mapping(previous, legacy_settings, None, owned=True)
+
         target = self.native.target(settings.drive)
         owned = bool(previous and previous.drive == settings.drive and previous.matches(target))
         if target and not owned:
             raise DaemonError("drive_conflict", f"{settings.drive}: is already in use. Choose another drive letter.")
         readiness = self._require_relay(settings)
-        if previous and (previous.drive, previous.port) == (settings.drive, settings.port):
+        if (previous and previous.version == FRIENDLY_MAPPING_VERSION
+                and (previous.drive, previous.port) == (settings.drive, settings.port)):
             self._resume_mapping(previous, settings, readiness, owned)
             return previous
         return self._replace_mapping(previous, settings, readiness)
 
-    def _resume_mapping(self, mapping: Mapping, settings: MountConfig, readiness: RelayCheck, owned: bool) -> None:
+    def _resume_mapping(self, mapping: Mapping, settings: MountConfig, readiness: RelayCheck | None, owned: bool) -> None:
         if self.server and self.thread.is_alive():
             app = self._dav_app(mapping, settings) if self.active_settings != settings else None
             if not owned:
@@ -526,7 +563,7 @@ class MountService:
         self.active_relay = readiness
 
     def _replace_mapping(self, previous: Mapping | None, settings: MountConfig, readiness: RelayCheck) -> Mapping:
-        mapping = Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16))
+        mapping = Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16), FRIENDLY_MAPPING_VERSION)
         app = self._dav_app(mapping, settings)
         old_server = self.server
         old_app = old_server.wsgi_app if old_server else None
@@ -543,11 +580,8 @@ class MountService:
                 self._retire(server)
             raise
         if same_port:
-            candidate_path = "/" + mapping.share
-
             def route(environ, start_response):
-                path = environ["PATH_INFO"].lower()
-                target = app if path == candidate_path or path.startswith(candidate_path + "/") else old_app
+                target = app if _in_dav_share(environ["PATH_INFO"], mapping.dav_path) else old_app
                 return target(environ, start_response)
 
             # Keep the existing app and its DAV locks active throughout the transaction.
@@ -604,9 +638,9 @@ class MountService:
                 raise DaemonError("unmount_failed", f"Windows still reports {mapping.drive}: as mapped.")
 
     def _dav_app(self, mapping: Mapping, settings: MountConfig):
-        return WsgiDAVApp({
+        return MappingDAVApp({
             "provider_mapping": {
-                "/" + mapping.share: McclaudeDAVProvider(McclaudeAPI(settings.url, settings.token), settings.drive),
+                mapping.dav_path: McclaudeDAVProvider(McclaudeAPI(settings.url, settings.token), settings.drive),
             },
             "host": "127.0.0.1",
             "verbose": 0, "logging": {"enable": False},
