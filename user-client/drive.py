@@ -67,9 +67,6 @@ class McclaudeRoot(DAVCollection):
         self.api = api
         self.cache = cache
 
-    def get_display_name(self) -> str:
-        return "McClaude"
-
     def _get_server_map(self) -> dict:
         server_map = self.cache.get("server_map")
         if not server_map:

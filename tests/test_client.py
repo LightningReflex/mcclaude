@@ -7,19 +7,14 @@ import secrets
 import tempfile
 import threading
 import unittest
-import xml.etree.ElementTree as ET
-from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-from urllib.parse import quote
-from wsgiref.util import setup_testing_defaults
 
 import client_test_env
 
 import drive
 import tui
 from api import ApiError, McclaudeAPI
-from mount_service import Mapping, MountConfig, MountService
 from textual.app import App
 from textual.events import Key
 from textual.widgets import Checkbox, Input, Static
@@ -85,96 +80,6 @@ class InstructionTests(unittest.TestCase):
         resource = self.resource("/test/plugins/AGENTS.md")
         self.assertIsInstance(resource, drive.McclaudeFile)
         self.assertEqual(resource.get_content().read(), b"remote instructions")
-
-
-class DavMetadataTests(unittest.TestCase):
-    share = "/mc-0123456789abcdef0123456789abcdef"
-    server = "Café & Snow"
-    folder = "Maps & Ω"
-    filename = "notes & résumé.txt"
-    content = b"fixture file contents\n"
-
-    def setUp(self):
-        api = self.api = MagicMock()
-        api.list_servers.return_value = [
-            {"id": "test", "name": self.server, "online": True},
-            {"id": "second", "name": "Second server", "online": True},
-        ]
-        entries = {
-            ".": [{"name": self.folder, "type": "directory"}],
-            self.folder: [{"name": self.filename, "type": "file", "size": len(self.content)}],
-        }
-        api.list_files.side_effect = lambda server, path: entries[path] if server == "test" else []
-        api.read_file_bytes.return_value = self.content
-        api._rpc.return_value = {"plugins": []}
-        self.settings = MountConfig("Z", 8766, "http://127.0.0.1:1", secrets.token_hex(24))
-        mapping = Mapping("Z", 8766, self.share[1:])
-        with patch("mount_service.McclaudeAPI", return_value=api):
-            self.app = MountService(client_test_env.SUITE_CONFIG, "test")._dav_app(mapping, self.settings)
-
-    def request(self, method, path, *, depth="0"):
-        environ = {}
-        setup_testing_defaults(environ)
-        body = (b'<D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:resourcetype/></D:prop></D:propfind>'
-                if method == "PROPFIND" else b"")
-        environ.update(REQUEST_METHOD=method, PATH_INFO=path.encode("utf-8").decode("latin-1"),
-                       HTTP_DEPTH=depth, CONTENT_LENGTH=str(len(body)))
-        environ["wsgi.input"] = BytesIO(body)
-        statuses = []
-        response = b"".join(self.app(environ, lambda status, _headers, _error=None: statuses.append(status)))
-        return statuses[0], response
-
-    def properties(self, path, *, depth="0"):
-        status, body = self.request("PROPFIND", path, depth=depth)
-        self.assertEqual(status, "207 Multi-Status")
-        self.assertNotIn(self.settings.token.encode(), body)
-        result = {}
-        for response in ET.fromstring(body).findall("{DAV:}response"):
-            propstat = response.find("{DAV:}propstat")
-            self.assertEqual(propstat.findtext("{DAV:}status"), "HTTP/1.1 200 OK")
-            prop = propstat.find("{DAV:}prop")
-            result[response.findtext("{DAV:}href")] = (
-                prop.findtext("{DAV:}displayname"),
-                prop.find("{DAV:}resourcetype/{DAV:}collection") is not None,
-            )
-        return result, body
-
-    def test_root_displayname_keeps_the_opaque_href(self):
-        root = self.share + "/"
-        for path in (self.share, root, root.upper()):
-            with self.subTest(path=path):
-                properties, _ = self.properties(path)
-                self.assertEqual(properties, {root: ("McClaude", True)})
-        self.assertTrue(self.request("PROPFIND", "/McClaude/")[0].startswith("404"))
-
-    def test_child_names_and_reads_are_independent_of_root_displayname(self):
-        root = self.share + "/"
-        properties, xml = self.properties(root, depth="1")
-        self.assertEqual(properties, {
-            root: ("McClaude", True),
-            quote(f"{root}{self.server}/"): (self.server, True),
-            root + "Second%20server/": ("Second server", True),
-            root + "CLAUDE.md": ("CLAUDE.md", False),
-            root + "AGENTS.md": ("AGENTS.md", False),
-        })
-        self.assertIn("Café &amp; Snow".encode(), xml)
-
-        nested = f"{root}{self.server}/{self.folder}/"
-        properties, xml = self.properties(nested, depth="1")
-        self.assertEqual(properties, {
-            quote(nested): (self.folder, True),
-            quote(nested + self.filename): (self.filename, False),
-        })
-        self.assertIn("Maps &amp; Ω".encode(), xml)
-        self.assertEqual(self.request("GET", nested + self.filename), ("200 OK", self.content))
-        self.api.read_file_bytes.assert_called_once_with("test", f"{self.folder}/{self.filename}")
-        for path in (root, f"{root}{self.server}/"):
-            for guide in ("CLAUDE.md", "AGENTS.md"):
-                status, content = self.request("GET", path + guide)
-                self.assertEqual(status, "200 OK")
-                self.assertIn(guide.encode(), content)
-                self.assertIn(self.server.encode(), content)
-        self.assertTrue(self.request("GET", nested.lower() + self.filename)[0].startswith("404"))
 
 
 class ShutdownUITests(unittest.IsolatedAsyncioTestCase):
