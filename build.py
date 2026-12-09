@@ -37,6 +37,7 @@ def build_mcp_bundle() -> str:
          "--target=node18", "--format=esm", "--external:dotenv",
          "--outfile=dist/bundle-full.js"],
         cwd=str(MCP_DIR), capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode != 0:
         print(f"  esbuild failed: {result.stderr}")

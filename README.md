@@ -213,6 +213,9 @@ python -m unittest discover -s tests -v
 
 # Test the built daemon and dashboard with an isolated Windows drive and test relay
 python tests/smoke_headless_client.py
+
+# Test the built daemon through a real Windows Python venv with no drive mapping
+python tests/smoke_windows_daemon_launch.py
 ```
 
 For the real Skript runtime smoke test, build the plugin and fixture with
