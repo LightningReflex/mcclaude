@@ -16,7 +16,7 @@ MCP_DIR = ROOT / "mcp-server"
 CLIENT_DIR = ROOT / "user-client"
 DIST_DIR = ROOT / "dist"
 
-MODULES = ["crypto", "config", "installer", "api", "drive", "tui"]
+MODULES = ["crypto", "config", "installer", "api", "drive", "mount_service", "daemon", "tui", "cli"]
 
 HEADER = '''
 """
@@ -27,18 +27,6 @@ Requirements: pip install -r requirements.txt
 """
 from __future__ import annotations
 '''
-
-FOOTER = '''
-
-# ════════════════════════════════════════════════════════════════════
-# Entry Point
-# ════════════════════════════════════════════════════════════════════
-
-if __name__ == "__main__":
-    from mcclaude_tui import main  # noqa: reference to merged module
-    main()
-'''
-
 
 def build_mcp_bundle() -> str:
     """Bundle MCP server TypeScript into a single JS file."""
@@ -144,6 +132,7 @@ def build():
     # Wire the embedded JS into the install function
     parts.append("# Wire embedded JS into installer")
     parts.append("install_mcp_server._embedded_js = _MCP_SERVER_JS")
+    parts.append("DAEMON_ENTRY = Path(__file__).resolve()")
     parts.append("")
 
     # Entry point
@@ -152,13 +141,13 @@ def build():
     parts.append("# " + "═" * 68)
     parts.append("")
     parts.append("if __name__ == '__main__':")
-    parts.append("    main()")
+    parts.append("    raise SystemExit(cli_main())")
     parts.append("")
 
     combined = "\n".join(parts)
 
     out_path = DIST_DIR / "mcclaude.py"
-    out_path.write_text(combined, encoding="utf-8")
+    out_path.write_text(combined, encoding="utf-8", newline="\n")
     print(f"  Output: {out_path} ({len(combined) // 1024}KB, {combined.count(chr(10))} lines)")
 
     # 4. Requirements
@@ -170,9 +159,9 @@ def build():
         "cryptography>=41.0.0\n"
         "wsgidav>=4.3.0\n"
         "cheroot>=10.0.0\n"
-        "pywin32>=306\n"
+        "pywin32>=306; sys_platform == 'win32'\n"
         "tomlkit>=0.13.0,<1\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     print()

@@ -15,11 +15,8 @@ Layout:
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes
 import threading
 import time
-import winreg
 from io import BytesIO
 from api import McclaudeAPI
 
@@ -88,7 +85,7 @@ class McclaudeRoot(DAVCollection):
 
     def get_member(self, name: str):
         if name in _INSTRUCTION_FILES:
-            content = _make_root_instructions(self._get_server_map(), name)
+            content = _make_root_instructions(self._get_server_map(), name, self.provider.drive_letter)
             return VirtualFile(
                 f"{self.path}{name}", self.environ,
                 content.encode("utf-8"),
@@ -102,11 +99,11 @@ class McclaudeRoot(DAVCollection):
         )
 
 
-def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md") -> str:
+def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive_letter: str = "M") -> str:
     lines = [
         "# McClaude — Minecraft Server Network",
         "",
-        f"You are reading `M:\\{filename}` (the root of the McClaude virtual drive). This drive contains multiple Minecraft servers, one per subdirectory.",
+        f"You are reading `{drive_letter}:\\{filename}` (the root of the McClaude virtual drive). This drive contains multiple Minecraft servers, one per subdirectory.",
         "",
         "## File operations",
         "",
@@ -142,7 +139,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md") -> st
         "",
         "## Servers",
         "",
-        f"Each server directory contains its own {filename} at `M:\\<server-name>\\{filename}`",
+        f"Each server directory contains its own {filename} at `{drive_letter}:\\<server-name>\\{filename}`",
         "with server-specific info: server ID, installed plugins, plugin-specific tools, and",
         "workflow notes. Always read that file when working in a server directory.",
         "",
@@ -183,7 +180,7 @@ def _tools_list(server_id: str, plugin_names: set) -> str:
 
 
 def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAPI | None" = None,
-                              filename: str = "CLAUDE.md") -> str:
+                              filename: str = "CLAUDE.md", drive_letter: str = "M") -> str:
     # Try to fetch installed plugins
     plugin_names: set[str] = set()
     plugin_section = ""
@@ -279,7 +276,7 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
 
     return f"""# Minecraft Server: {server_name}
 
-You are reading `M:\\{server_name}\\{filename}`. The files in this directory (`M:\\{server_name}\\`) are the actual files of a live Minecraft server, mounted via McClaude.
+You are reading `{drive_letter}:\\{server_name}\\{filename}`. The files in this directory (`{drive_letter}:\\{server_name}\\`) are the actual files of a live Minecraft server, mounted via McClaude.
 
 ## File operations
 
@@ -402,7 +399,9 @@ class McclaudeServerDir(DAVCollection):
             # Longer TTL for instructions — plugins don't change often
             cached = self.cache.get(cache_key, ttl=30.0)
             if cached is None:
-                cached = _make_server_instructions(self.server_name, self.server_id, self.api, name).encode("utf-8")
+                cached = _make_server_instructions(
+                    self.server_name, self.server_id, self.api, name, self.provider.drive_letter,
+                ).encode("utf-8")
                 self.cache.put(cache_key, cached)
             return VirtualFile(
                 f"{self.path}{name}", self.environ,
@@ -587,9 +586,10 @@ class McclaudeFile(DAVNonCollection):
 class McclaudeDAVProvider(DAVProvider):
     """WsgiDAV provider that maps the virtual filesystem to McClaude API calls."""
 
-    def __init__(self, api: McclaudeAPI):
+    def __init__(self, api: McclaudeAPI, drive_letter: str = "M"):
         super().__init__()
         self.api = api
+        self.drive_letter = drive_letter
         self.cache = _Cache(ttl=5.0)
 
     def get_resource_inst(self, path: str, environ: dict):
@@ -614,7 +614,7 @@ class McclaudeDAVProvider(DAVProvider):
                     self.cache.put("server_map", server_map)
                 except Exception:
                     pass
-            content = _make_root_instructions(server_map, parts[0])
+            content = _make_root_instructions(server_map, parts[0], self.drive_letter)
             return VirtualFile(f"/{parts[0]}", environ, content.encode("utf-8"))
 
         # Get server map
@@ -683,144 +683,3 @@ class McclaudeDAVProvider(DAVProvider):
 # ── Mount function ───────────────────────────────────────────────────
 
 DAV_PORT = 8766
-
-
-# ── Native Windows API wrappers ──────────────────────────────────────
-
-# NETRESOURCE structure for WNetAddConnection2
-RESOURCETYPE_DISK = 0x1
-
-class NETRESOURCE(ctypes.Structure):
-    _fields_ = [
-        ("dwScope", ctypes.wintypes.DWORD),
-        ("dwType", ctypes.wintypes.DWORD),
-        ("dwDisplayType", ctypes.wintypes.DWORD),
-        ("dwUsage", ctypes.wintypes.DWORD),
-        ("lpLocalName", ctypes.wintypes.LPWSTR),
-        ("lpRemoteName", ctypes.wintypes.LPWSTR),
-        ("lpComment", ctypes.wintypes.LPWSTR),
-        ("lpProvider", ctypes.wintypes.LPWSTR),
-    ]
-
-
-def _win_mount(drive_letter: str, remote_path: str) -> str | None:
-    """Mount a network path to a drive letter. Returns None on success, error string on failure."""
-    nr = NETRESOURCE()
-    nr.dwType = RESOURCETYPE_DISK
-    nr.lpLocalName = f"{drive_letter}:"
-    nr.lpRemoteName = remote_path
-    nr.lpProvider = None
-
-    result = ctypes.windll.mpr.WNetAddConnection2W(
-        ctypes.byref(nr), None, None, 0
-    )
-    if result == 0:
-        return None
-    return f"WNetAddConnection2 error code {result}"
-
-
-def _win_unmount(drive_letter: str) -> None:
-    """Unmount a drive letter and remove any persistent/remembered connection."""
-    CONNECT_UPDATE_PROFILE = 0x1
-    ctypes.windll.mpr.WNetCancelConnection2W(
-        f"{drive_letter}:", CONNECT_UPDATE_PROFILE, True
-    )
-
-
-def _win_set_label(drive_letter: str, label: str) -> None:
-    """Set the display label for a mapped drive.
-
-    Uses three approaches in order of reliability:
-
-    1. **Shell.Application COM** – sets _LabelFromReg *and* instantly
-       refreshes Explorer so the new name appears without a restart.
-       This is what Explorer's own Rename command uses internally.
-
-    2. **MountPoints2 _LabelFromReg** – writes the registry values that
-       Explorer reads for display names.  Works, but Explorer won't
-       re-read them until notified.
-
-    3. **SHChangeNotify** – pokes Explorer to re-read cached shell
-       data, as a fallback if the COM method failed silently.
-    """
-    # ── Method 1: Shell.Application COM (instant + reliable) ────────
-    try:
-        import win32com.client  # type: ignore[import-untyped]
-        shell = win32com.client.Dispatch("Shell.Application")
-        folder = shell.NameSpace(f"{drive_letter}:")
-        if folder is not None:
-            folder.Self.Name = label
-            return  # success — Explorer already shows the new name
-    except Exception:
-        pass  # fall through to registry approach
-
-    # ── Method 2: MountPoints2 _LabelFromReg (registry) ────────────
-    # Network drives ignore SetVolumeLabelW. Instead we write to the
-    # MountPoints2 registry key that Explorer reads for display names.
-    #
-    # Two keys matter:
-    #   - The UNC-based key (##server@port#share) — primary lookup
-    #   - The drive-letter key (M) — fallback lookup
-    mount_id = f"##127.0.0.1@{DAV_PORT}#McClaude"
-    key_path = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\{mount_id}"
-    try:
-        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE)
-        winreg.SetValueEx(key, "_LabelFromReg", 0, winreg.REG_SZ, label)
-        winreg.CloseKey(key)
-    except OSError:
-        pass  # non-critical — drive still works, just with the default name
-
-    # Also set it on the drive letter itself
-    drive_key = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\{drive_letter}"
-    try:
-        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, drive_key, 0, winreg.KEY_WRITE)
-        winreg.SetValueEx(key, "_LabelFromReg", 0, winreg.REG_SZ, label)
-        winreg.CloseKey(key)
-    except OSError:
-        pass
-
-    # ── Method 3: Notify Explorer to refresh ────────────────────────
-    # SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH)
-    # forces Explorer to re-read shell metadata including drive labels.
-    try:
-        SHCNE_ASSOCCHANGED = 0x08000000
-        SHCNF_IDLIST = 0x0000
-        SHCNF_FLUSH = 0x1000
-        ctypes.windll.shell32.SHChangeNotify(
-            SHCNE_ASSOCCHANGED,
-            SHCNF_IDLIST | SHCNF_FLUSH,
-            None,
-            None,
-        )
-    except Exception:
-        pass
-
-
-def _ensure_webclient_running():
-    """Start the Windows WebClient service (needed for WebDAV drives).
-    Uses the Service Control Manager API via ctypes."""
-    advapi32 = ctypes.windll.advapi32
-
-    SC_MANAGER_CONNECT = 0x0001
-    SERVICE_START = 0x0010
-    SERVICE_QUERY_STATUS = 0x0004
-
-    sc_manager = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
-    if not sc_manager:
-        return
-
-    try:
-        service = advapi32.OpenServiceW(
-            sc_manager, "WebClient", SERVICE_START | SERVICE_QUERY_STATUS
-        )
-        if not service:
-            return
-
-        try:
-            advapi32.StartServiceW(service, 0, None)
-        finally:
-            advapi32.CloseServiceHandle(service)
-    finally:
-        advapi32.CloseServiceHandle(sc_manager)
-
-

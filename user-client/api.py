@@ -57,7 +57,7 @@ class McclaudeAPI:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
-            resp = self.session.request(method, self._url(path), **kwargs)
+            resp = self.session.request(method, self._url(path), timeout=self.timeout, **kwargs)
         except requests.ConnectionError:
             raise ApiError(0, f"Could not connect to {self.base_url}")
         except requests.Timeout:
@@ -90,6 +90,7 @@ class McclaudeAPI:
                     "Content-Type": "application/octet-stream",
                     "X-Token-Hash": self.token_hash,
                 },
+                timeout=self.timeout,
             )
         except requests.RequestException as exc:
             raise ApiError(0, str(exc))
