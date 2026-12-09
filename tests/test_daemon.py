@@ -12,7 +12,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -645,6 +645,135 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertEqual(native.labels, {})
         self.assertFalse(self.service.label_journal.exists())
 
+    def seed_retired_labels(self, count, retired, *, port=1):
+        entries = read_explorer_labels(self.service.label_journal)
+        targets = [Mapping("Y", port, f"mc-{index:032x}").explorer_remote for index in range(count)]
+        for target in targets:
+            entries[target] = ExplorerLabel(target, "test", "Y", retired=retired)
+        write_private_json(self.service.label_journal, {"entries": [asdict(entry) for entry in entries.values()]})
+        return targets
+
+    def mount_with_cleanup_backlog(self):
+        with patch("mount_service.secrets") as random:
+            random.token_hex.return_value = "f" * 32
+            mapping = self.service.mount()
+        self.wait_label_batches()
+        ordinary = self.seed_retired_labels(explorer_labels.LABEL_CLEANUP_BATCH, int(time.time()), port=mapping.port)
+        self.assertTrue(all(target < mapping.explorer_remote for target in ordinary))
+        return mapping, ordinary
+
+    def check_late_native_write(self, action):
+        import winreg
+
+        mapping, _ = self.mount_with_cleanup_backlog()
+        if action == "mount":
+            with socket.socket() as available:
+                available.bind(("127.0.0.1", 0))
+                self.saved = replace(self.saved, port=available.getsockname()[1])
+        base = r"Software\McClaudeLateWriteTests-" + secrets.token_hex(16)
+        entered, release = threading.Event(), threading.Event()
+        write_value = winreg.SetValueEx
+        native = self.service.native
+        replacement = None
+        initial_batch = None
+        compensated = []
+
+        def pause_first_write(*args):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return write_value(*args)
+
+        def observe_remove(target):
+            if target == mapping.explorer_remote:
+                compensated.append(initial_batch is not None and not initial_batch.is_set())
+            WindowsDrive.remove_label(target)
+
+        with patch.object(explorer_labels, "EXPLORER_MOUNT_POINTS", base):
+            try:
+                with daemon.ControlServer(self.root, "test") as control, \
+                        patch.object(native, "has_label", wraps=WindowsDrive.has_label), \
+                        patch.object(native, "set_label", wraps=WindowsDrive.set_label), \
+                        patch.object(native, "remove_label", side_effect=observe_remove), \
+                        patch.object(winreg, "SetValueEx", side_effect=pause_first_write):
+                    control.mount_service = self.service
+                    try:
+                        control.dispatch({"action": "status", "logon": "test", "deadline": time.monotonic() + 3})
+                        self.assertTrue(entered.is_set())
+                        initial_batch = self.service.labels._done
+                        reply, _ = control.dispatch({"action": action, "logon": "test", "deadline": time.monotonic() + 3})
+                        self.assertTrue(reply["ok"])
+                        replacement = read_mapping(self.service.journal)
+                        self.assertNotEqual(replacement, mapping)
+                        self.assertEqual(reply["mount"], "mounted" if replacement else "unmounted")
+                    finally:
+                        release.set()
+                        self.wait_label_batches()
+                    self.assertEqual(compensated, [True])
+                    self.assertFalse(WindowsDrive.has_label(mapping.explorer_remote))
+                    self.assertNotIn(mapping.explorer_remote, read_explorer_labels(self.service.label_journal))
+                    if replacement:
+                        self.assertEqual(replacement.drive, mapping.drive)
+                        self.assertTrue(WindowsDrive.has_label(replacement.explorer_remote))
+                        self.assertEqual(native.notifications[-1], replacement)
+            finally:
+                for owned in (mapping, replacement):
+                    if owned:
+                        with suppress(FileNotFoundError):
+                            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, explorer_mount_point_key(owned.explorer_remote))
+                with suppress(FileNotFoundError):
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base)
+
+    @unittest.skipUnless(sys.platform == "win32", "Pauses the disposable HKCU SetValueEx call")
+    def test_unmount_compensates_a_late_native_write_ahead_of_a_full_batch(self):
+        self.check_late_native_write("unmount")
+
+    @unittest.skipUnless(sys.platform == "win32", "Pauses the disposable HKCU SetValueEx call")
+    def test_replacement_compensates_a_late_native_write_ahead_of_a_full_batch(self):
+        self.check_late_native_write("mount")
+
+    def test_failed_immediate_removal_stays_urgent_ahead_of_ordinary_cleanup(self):
+        mapping, ordinary = self.mount_with_cleanup_backlog()
+        native = self.service.native
+        native.labels.update(dict.fromkeys(ordinary, "McClaude"))
+        target = mapping.explorer_remote
+        native.labels.pop(target)
+        entered, release = threading.Event(), threading.Event()
+        set_label = native.set_label
+        remove_label = native.remove_label
+
+        def pause_write(name):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            set_label(name)
+
+        def deny_urgent(name):
+            if name == target:
+                raise PermissionError
+            remove_label(name)
+
+        with patch.object(native, "set_label", side_effect=pause_write), \
+                patch.object(native, "remove_label", side_effect=deny_urgent) as remove:
+            try:
+                self.service.status(True, reconcile_labels=True)
+                self.assertTrue(entered.is_set())
+                self.service.unmount()
+            finally:
+                release.set()
+                self.wait_label_batches()
+            self.assertEqual([call.args[0] for call in remove.call_args_list[:2]], [target, target])
+            self.assertTrue(read_explorer_labels(self.service.label_journal)[target].urgent)
+            self.assertIn(target, native.labels)
+            self.assertTrue(self.service.labels.retry_path.is_file())
+        self.service = MountService(self.root, "test")
+        self.service.native = native
+        with patch.object(native, "remove_label", wraps=remove_label) as recovered:
+            self.service.status(True, reconcile_labels=True)
+            self.wait_label_batches()
+            self.assertEqual(recovered.call_args_list[0].args, (target,))
+        self.assertFalse(self.service.labels.retry_path.exists())
+        self.assertFalse(native.labels)
+
     def test_unmount_during_label_read_skips_the_stale_write_and_converges(self):
         self.service.mount()
         self.wait_label_batches()
@@ -751,6 +880,74 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertFalse(self.service.label_journal.exists())
         self.assertEqual(native.labels, {})
 
+    def test_stop_exit_keeps_expired_cleanup_pending_across_restart_and_partial_batches(self):
+        batch = explorer_labels.LABEL_CLEANUP_BATCH
+        targets = self.seed_retired_labels(batch + 2, int(time.time()) - explorer_labels.LABEL_RETRY_AGE - 1)
+        child = """
+import sys, threading, time
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from test_daemon import FakeDrive
+import daemon, explorer_labels
+from mount_service import MountService
+
+runtime = Path(sys.argv[2])
+service = MountService(runtime, 'test')
+service.native = FakeDrive()
+entered = threading.Event()
+blocked = threading.Event()
+
+def pause_read(path):
+    entered.set()
+    blocked.wait(8)
+    raise AssertionError('The fixture must exit with its active batch blocked.')
+
+def request(action):
+    return {'action': action, 'logon': 'test', 'deadline': time.monotonic() + 3}
+
+with daemon.ControlServer(runtime, 'test') as server:
+    server.mount_service = service
+    with patch.object(explorer_labels, 'read_explorer_labels', side_effect=pause_read):
+        server.dispatch(request('status'))
+        assert entered.is_set()
+        reply, stopping = server.dispatch(request('stop'))
+        assert reply['ok'] and stopping
+        assert not service.labels._done.is_set()
+        server.stop_ack.set()
+        assert server.stopped.wait(2)
+"""
+        result = subprocess.run([sys.executable, "-c", child, str(Path(__file__).parent), str(self.root)],
+                                capture_output=True, text=True, timeout=15, **WINDOWLESS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.service.labels.retry_path.is_file())
+        self.assertIn("explorer_label_cleanup_pending",
+                      {warning["code"] for warning in self.service.labels.stopped_warnings(None)})
+        self.service = MountService(self.root, "test")
+        native = self.service.native = FakeDrive()
+        native.labels.update(dict.fromkeys(targets, "McClaude"))
+        self.service.status(True, reconcile_labels=True)
+        self.wait_label_batches()
+        self.assertEqual(len(native.labels), 2)
+        self.assertTrue(self.service.labels.retry_path.is_file())
+        denied = next(iter(native.labels))
+        remove_label = native.remove_label
+
+        def fail_one(target):
+            if target == denied:
+                raise PermissionError
+            remove_label(target)
+
+        with patch.object(native, "remove_label", side_effect=fail_one):
+            self.service.status(True, reconcile_labels=True)
+            self.wait_label_batches()
+        self.assertEqual(native.labels, {denied: "McClaude"})
+        self.assertTrue(self.service.labels.retry_path.is_file())
+        self.service.status(True, reconcile_labels=True)
+        self.wait_label_batches()
+        self.assertFalse(native.labels)
+        self.assertFalse(self.service.labels.retry_path.exists())
+
     @unittest.skipUnless(sys.platform == "win32", "Windows-only stopped cleanup")
     def test_stopped_status_reports_pending_label_work_without_writing_registry(self):
         self.service.mount()
@@ -764,11 +961,16 @@ class MountLifecycleTests(unittest.TestCase):
             self.assertTrue(MountService(self.root, "test").has_mapping_state())
             remove.assert_not_called()
             write.assert_not_called()
+            self.service.label_journal.unlink()
+            self.assertTrue(MountService(self.root, "test").has_mapping_state())
+            reply = daemon._stopped_status()
+            self.assertEqual(reply["warnings"][0]["code"], "explorer_label_cleanup_pending")
 
     @unittest.skipIf(sys.platform == "win32", "Copied Windows label journal on a non-Windows host")
     def test_copied_label_only_journal_does_not_start_a_daemon(self):
         entry = ExplorerLabel(Mapping("Z", 8766, "mc-" + "0" * 32).explorer_remote, "1234", "Z")
         write_private_json(self.service.label_journal, {"entries": [asdict(entry)]})
+        write_private_json(self.service.labels.retry_path, {"request": "0" * 32})
         with patch.object(daemon, "DAEMON_RUNTIME", self.root), patch.object(daemon, "_daemon_running", return_value=False), \
                 patch.object(daemon, "_start_locked") as start:
             reply = daemon.daemon_stop()

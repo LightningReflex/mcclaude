@@ -344,13 +344,15 @@ class MountService:
             return True
         if sys.platform != "win32":
             return False
-        try:
-            self.label_journal.lstat()
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True  # Let the label worker report inaccessible state.
-        return True
+        for path in (self.label_journal, self.labels.retry_path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True  # Let the label worker report inaccessible state.
+            return True
+        return False
 
     def _label_mappings(self):
         return read_mapping(self.journal), read_mapping(self.pending)

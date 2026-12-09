@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import stat
 import threading
 import time
@@ -32,6 +33,7 @@ _LABEL_WARNINGS = {
     "explorer_label_cleanup_expired": "Explorer label cleanup is still pending past its automatic retry period",
     "explorer_label_ownership_unknown": "Some Explorer labels are waiting for ownership verification",
     "explorer_label_journal_full": "The Explorer label journal is full",
+    "explorer_label_retry_unrecorded": "Could not save the requested Explorer label cleanup retry",
 }
 
 
@@ -46,6 +48,7 @@ class ExplorerLabel:
     drive: str = ""
     refresh: bool = True
     retired: int = 0
+    urgent: bool = False
 
     def matches(self, target: str) -> bool:
         host, share = self.target.rsplit("\\", 1)
@@ -59,7 +62,8 @@ def _validate_label(entry: ExplorerLabel) -> None:
     if entry.logon or entry.drive:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", entry.logon) or not re.fullmatch(r"[A-Z]", entry.drive):
             raise ValueError
-    if type(entry.refresh) is not bool or type(entry.retired) is not int or not 0 <= entry.retired <= 253402300799:
+    if (type(entry.refresh) is not bool or type(entry.urgent) is not bool or type(entry.retired) is not int
+            or not 0 <= entry.retired <= 253402300799):
         raise ValueError
 
 
@@ -100,9 +104,10 @@ def read_explorer_labels(path: Path) -> dict[str, ExplorerLabel]:
     if not isinstance(records, list) or len(records) > LABEL_JOURNAL_ENTRIES:
         raise ValueError
     entries = {}
+    fields = {"target", "logon", "drive", "refresh", "retired"}
     for record in records:
         if not legacy and (not isinstance(record, dict)
-                           or set(record) != {"target", "logon", "drive", "refresh", "retired"}):
+                           or set(record) not in (fields, fields | {"urgent"})):
             raise ValueError
         # A legacy target gains ownership only through a verified current mapping.
         entry = ExplorerLabel(record) if legacy else ExplorerLabel(**record)
@@ -120,8 +125,10 @@ def _label_details(codes) -> list[dict[str, str]]:
 class ExplorerLabels:
     def __init__(self, path: Path, logon: str):
         self.path = path
+        self.retry_path = path.with_name("explorer-label-cleanup.json")
         self.logon = logon
         self._lock = threading.Lock()
+        self._retry_lock = threading.Lock()
         self._done = threading.Event()
         self._done.set()
         self._generation = 0
@@ -136,17 +143,49 @@ class ExplorerLabels:
         return self._warnings
 
     def stopped_warnings(self, active_target: str | None) -> list[dict[str, str]]:
+        codes = set()
+        try:
+            if self._read_retry() is not None:
+                codes.add("explorer_label_cleanup_pending")
+        except Exception:
+            codes.update({"explorer_label_state_unavailable", "explorer_label_cleanup_pending"})
         try:
             entries = read_explorer_labels(self.path)
         except Exception:
-            return _label_details({"explorer_label_state_unavailable"})
-        codes = set()
+            return _label_details(codes | {"explorer_label_state_unavailable"})
         if any(entry.retired or entry.target != active_target or entry.logon != self.logon
                for entry in entries.values()):
             codes.add("explorer_label_cleanup_pending")
         if active_target in entries and entries[active_target].refresh:
             codes.add("explorer_label_unavailable")
         return _label_details(codes)
+
+    def _read_retry(self) -> str | None:
+        try:
+            if not stat.S_ISREG(self.retry_path.lstat().st_mode):
+                raise ValueError
+            with self.retry_path.open("rb") as stream:
+                data = stream.read(129)
+        except FileNotFoundError:
+            return None
+        if len(data) > 128:
+            raise ValueError
+        request = json.loads(data)["request"]
+        if not re.fullmatch(r"[a-f0-9]{32}", request):
+            raise ValueError
+        return request
+
+    def _request_retry(self) -> None:
+        # This lock only coordinates marker I/O, independently of the registry worker.
+        with self._retry_lock:
+            write_private_json(self.retry_path, {"request": secrets.token_hex(16)})
+
+    def _finish_retry(self, request: str) -> bool:
+        with self._retry_lock:
+            if self._read_retry() != request:
+                return False
+            self.retry_path.unlink(missing_ok=True)
+            return True
 
     @contextmanager
     def mapping_change(self, native, mappings):
@@ -164,6 +203,12 @@ class ExplorerLabels:
 
     def reconcile(self, native, mappings, *, force=None, retry_expired=False) -> list[dict[str, str]]:
         """Coalesce explicit work and allow the follow-up to finish within the same wait budget."""
+        extra = []
+        if retry_expired:
+            try:
+                self._request_retry()
+            except Exception:
+                extra = _label_details({"explorer_label_retry_unrecorded"})
         deadline = time.monotonic() + LABEL_WORK_SECONDS
         with self._lock:
             if force is not None:
@@ -179,8 +224,8 @@ class ExplorerLabels:
             followup.wait(max(0, deadline - time.monotonic()))
             with self._lock:
                 if self._done.is_set() and not self._generation % 2:
-                    return self._warnings
-        return _label_details({"explorer_label_work_pending"})
+                    return self._warnings + extra
+        return _label_details({"explorer_label_work_pending"}) + extra
 
     def _start_if_ready(self, native, mappings) -> None:
         # Called under the short scheduler lock. An odd generation is a drive mutation.
@@ -202,18 +247,34 @@ class ExplorerLabels:
 
     def _run(self, native, mappings, done: threading.Event, retry_expired: bool, generation: int) -> None:
         codes = set()
+        request = None
         try:
             deadline = time.monotonic() + LABEL_WORK_SECONDS
+            try:
+                request = self._read_retry()
+            except Exception:
+                codes.update({"explorer_label_state_unavailable", "explorer_label_cleanup_pending"})
             entries = read_explorer_labels(self.path)
             current, pending = mappings()
+            protected = {mapping.explorer_remote for mapping in (current, pending) if mapping}
+            urgent = any(entry.urgent and target not in protected for target, entry in entries.items())
+            complete = False
+            if urgent and self._same_generation(generation):
+                complete = self._cleanup(native, mappings, protected, entries, codes, deadline,
+                                         retry_expired or request is not None, generation)
             if self._same_generation(generation):
                 self._apply_current(native, mappings, current, pending, generation, entries, codes)
-            if self._same_generation(generation):
-                self._cleanup(native, mappings, current, pending, entries, codes, deadline, retry_expired, generation)
+            if not urgent and self._same_generation(generation):
+                complete = self._cleanup(native, mappings, protected, entries, codes, deadline,
+                                         retry_expired or request is not None, generation)
+            if request is not None and complete and self._same_generation(generation) and self._finish_retry(request):
+                request = None
         except Exception:
             # Label I/O includes pywin32 errors and user-controlled JSON decoding.
             codes.add("explorer_label_state_unavailable")
         finally:
+            if request is not None:
+                codes.add("explorer_label_cleanup_pending")
             with self._lock:
                 self._warnings = _label_details(codes)
                 if retry_expired and self._generation != generation:
@@ -248,9 +309,10 @@ class ExplorerLabels:
         except Exception:
             codes.add("explorer_label_unavailable")
             return
-        if entry and entry.logon and not entry.refresh and has_label and not force:
+        if entry and entry.logon and not entry.refresh and not entry.urgent and has_label and not force:
             return
-        intent = ExplorerLabel(target, self.logon, mapping.drive)
+        # A daemon exit during the native setter also leaves an urgent owned target.
+        intent = ExplorerLabel(target, self.logon, mapping.drive, urgent=not has_label or bool(entry and entry.urgent))
         if intent != entry:
             entries[target] = intent
             self._save(entries)
@@ -265,27 +327,54 @@ class ExplorerLabels:
             if not self._same_generation(generation):
                 return
             if not has_label:
-                native.set_label(target)
+                try:
+                    native.set_label(target)
+                except Exception:
+                    self._settle_write(native, mappings, mapping, generation, entries, codes)
+                    raise
+                if not self._settle_write(native, mappings, mapping, generation, entries, codes):
+                    return
             if not native.notify_label(mapping):
                 codes.add("explorer_label_unavailable")
                 return
         except Exception:
             codes.add("explorer_label_unavailable")
             return
-        entries[target] = replace(intent, refresh=False)
+        entries[target] = replace(intent, refresh=False, urgent=False)
         self._save(entries)
         if force:
             with self._lock:
                 if self._force is request:
                     self._force = None
 
-    def _cleanup(self, native, mappings, current, pending, entries, codes, deadline, retry_expired, generation) -> None:
-        protected = {mapping.explorer_remote for mapping in (current, pending) if mapping}
+    def _settle_write(self, native, mappings, mapping, generation, entries, codes) -> bool:
+        """Immediately compensate a late write to an endpoint that has retired."""
+        with self._lock:
+            latest = self._generation
+        try:
+            current, pending = mappings()
+            live = mapping.matches(native.target(mapping.drive))
+            if not latest % 2 and self._same_generation(latest):
+                if latest == generation and current == mapping and pending in (None, mapping) and live:
+                    return True
+                target = mapping.explorer_remote
+                if not live and all(not known or known.explorer_remote != target for known in (current, pending)):
+                    native.remove_label(target)
+                    del entries[target]
+                    self._save(entries)
+                    return False
+        except Exception:
+            pass
+        codes.add("explorer_label_cleanup_pending")
+        return False
+
+    def _cleanup(self, native, mappings, protected, entries, codes, deadline, retry_expired, generation) -> bool:
         candidates = sorted(entries.keys() - protected)
         if not candidates:
-            return
+            return True
         start = bisect_right(candidates, self._cursor)
         order = candidates[start:] + candidates[:start]
+        order.sort(key=lambda target: not entries[target].urgent)
         logons = None
         changed = False
         now = int(time.time())
@@ -297,7 +386,7 @@ class ExplorerLabels:
             if not entry.logon:
                 codes.add("explorer_label_ownership_unknown")
                 continue
-            if entry.retired and now - entry.retired >= LABEL_RETRY_AGE and not retry_expired:
+            if entry.retired and now - entry.retired >= LABEL_RETRY_AGE and not (retry_expired or entry.urgent):
                 codes.add("explorer_label_cleanup_expired")
                 continue
             try:
@@ -339,3 +428,5 @@ class ExplorerLabels:
             self._save(entries)
         if entries.keys() - protected:
             codes.add("explorer_label_cleanup_pending")
+            return False
+        return True
