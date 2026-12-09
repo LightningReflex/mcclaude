@@ -117,7 +117,14 @@ class McclaudeAPI:
     def list_servers(self) -> list[dict]:
         """GET /api/servers — list all servers with this token."""
         data = self._request("GET", "/api/servers")
-        return data.get("servers", [])
+        servers = data.get("servers") if isinstance(data, dict) else None
+        if not isinstance(servers, list) or any(
+            not isinstance(server, dict) or not isinstance(server.get("id"), str)
+            or not isinstance(server.get("name"), str)
+            for server in servers
+        ):
+            raise ApiError(502, "The relay returned an invalid server list.")
+        return servers
 
     # ── file operations (via encrypted RPC) ──────────────────────────
 

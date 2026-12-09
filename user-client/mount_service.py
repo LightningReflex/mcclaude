@@ -9,25 +9,30 @@ import secrets
 import socket
 import sys
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from cheroot.wsgi import Server as CherootServer
+from requests.adapters import HTTPAdapter
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from api import McclaudeAPI
-from config import load_config, write_private_json
+from config import ConfigError, load_config, write_private_json
 from drive import DAV_PORT, McclaudeDAVProvider
 
 
 DAV_SHUTDOWN_GRACE = 3
+RELAY_PROBE_TIMEOUT = 3
+RELAY_REFRESH_INTERVAL = 15
 
 
 class DaemonError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, state: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.state = state or {}
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,7 @@ def saved_mount_settings() -> MountConfig:
         valid = address and address.scheme in {"http", "https"} and address.hostname
         if not valid or not isinstance(token, str) or not token.strip():
             raise ValueError
+        _ = address.port  # Validate the optional URL port.
     except ValueError:
         raise DaemonError("config_required", "Run McClaude setup and save a valid relay URL and token.") from None
     drive = cfg.get("drive_letter", "M")
@@ -95,9 +101,11 @@ def read_mapping(journal: Path) -> Mapping | None:
         if (re.fullmatch(r"[A-Z]", mapping.drive) and type(mapping.port) is int
                 and 1 <= mapping.port <= 65535 and re.fullmatch(r"mc-[0-9a-f]{32}", mapping.share)):
             return mapping
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, TypeError):
         pass
-    return None
+    raise DaemonError("mapping_state_invalid", "Could not safely read the McClaude mapping journal.")
 
 
 class WindowsDrive:
@@ -179,31 +187,86 @@ class ExclusiveDAVServer(CherootServer):
             raise
 
 
+@dataclass
+class RelayCheck:
+    settings: MountConfig
+    started: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+    servers: int | None = None
+
+    def run(self) -> None:
+        try:
+            api = McclaudeAPI(self.settings.url, self.settings.token)
+            api.timeout = (1, 1)
+            with api.session:
+                for scheme in ("http://", "https://"):
+                    api.session.mount(scheme, HTTPAdapter(max_retries=0))
+                servers = api.list_servers()
+                if isinstance(servers, list):
+                    self.servers = len(servers)
+        except Exception:
+            pass  # The upstream response or transport error may contain credentials.
+        finally:
+            self.done.set()
+
+    def status(self) -> dict:
+        if self.servers is not None:
+            return {"relay": "ready", "server_count": self.servers}
+        if self.done.is_set() or time.monotonic() - self.started >= RELAY_PROBE_TIMEOUT:
+            return {"relay": "unavailable"}
+        return {"relay": "checking"}
+
+
+def _offline_dav(environ, start_response):
+    start_response("503 Service Unavailable", [("Content-Length", "0")])
+    return [b""]
+
+
 class MountService:
     def __init__(self, runtime: Path, logon: str):
         self.journal = runtime / f"mapping-{logon}.json"
+        self.pending = runtime / f"pending-mapping-{logon}.json"
         self.native = WindowsDrive() if sys.platform == "win32" else None
         self.server = None
         self.thread = None
         self.active_settings = None
+        self.relay_check = None
+        self.active_relay = None
+        self.drains = []
+
+    def has_mapping_state(self) -> bool:
+        for path in (self.journal, self.pending):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            return True
+        return False
 
     def status(self, same_logon: bool) -> dict:
+        result = {"configured": False, "drive": "M:", "dav_port": None, "mount": "unmounted", "relay": "unchecked"}
         saved = None
         try:
             saved = saved_mount_settings()
+        except ConfigError as exc:
+            result["config_error"] = {"code": exc.code, "message": str(exc)}
         except DaemonError:
             pass
-        result = {
-            "configured": saved is not None, "drive": f"{saved.drive if saved else 'M'}:",
-            "dav_port": None, "mount": "unmounted",
-        }
+        if saved:
+            result.update(configured=True, drive=f"{saved.drive}:")
         if self.native is None:
             return {**result, "mount": "unsupported"}
         if not same_logon:
             return {**result, "mount": "other_session"}
-        mapping = read_mapping(self.journal)
+        try:
+            mapping = read_mapping(self.journal)
+            pending = read_mapping(self.pending)
+        except DaemonError:
+            return {**result, "mount": "recovery_required"}
+        if pending and pending != mapping:
+            return {**result, "mount": "recovery_required"}
         if mapping is None:
-            return result
+            return {**result, "mount": "draining" if self.draining() else "unmounted"}
         result.update(drive=f"{mapping.drive}:", dav_port=mapping.port)
         try:
             target = self.native.target(mapping.drive)
@@ -215,117 +278,222 @@ class MountService:
             return {**result, "mount": "drive_conflict"}
         if not self.server or not self.thread.is_alive():
             return {**result, "mount": "orphaned"}
+        check = self.active_relay
+        if check:
+            result.update(check.status())
         state = "mounted" if saved == self.active_settings else "config_changed"
         return {**result, "mount": state}
+
+    def refresh_relay(self) -> None:
+        """Refresh asynchronously while preserving the previous result until it completes."""
+        if self.active_settings is None:
+            return
+        if self.active_relay is None or time.monotonic() - self.active_relay.started >= RELAY_REFRESH_INTERVAL:
+            check = self._start_relay_check(self.active_settings)
+            if check:
+                self.active_relay = check
+
+    def _start_relay_check(self, settings: MountConfig, *, force=False) -> RelayCheck | None:
+        current = self.relay_check
+        if current:
+            if not current.done.is_set():
+                return current if current.settings == settings else None
+            if (not force and current.settings == settings
+                    and time.monotonic() - current.started < RELAY_REFRESH_INTERVAL):
+                return current
+        self.relay_check = RelayCheck(settings)
+        threading.Thread(target=self.relay_check.run, name="mcclaude-relay-check", daemon=True).start()
+        return self.relay_check
+
+    def _require_relay(self, settings: MountConfig) -> RelayCheck:
+        check = self._start_relay_check(settings, force=True)
+        if settings == self.active_settings and check:
+            self.active_relay = check
+        if check and check.done.wait(RELAY_PROBE_TIMEOUT) and check.servers is not None:
+            return check
+        state = self.status(True)
+        state["relay"] = "unavailable"
+        state.pop("server_count", None)
+        if not check or not check.done.is_set():
+            raise DaemonError("relay_timeout", "Relay readiness check timed out.", state=state)
+        raise DaemonError("relay_unavailable", "Could not list servers. Check the relay URL, token, and connection.", state=state)
 
     def mount(self) -> None:
         if self.native is None:
             raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
+        if self.draining():
+            raise DaemonError("webdav_draining", "WebDAV is finishing previous requests. Retry once it has drained.", state=self.status(True))
         settings = saved_mount_settings()
         previous = read_mapping(self.journal)
+        pending = read_mapping(self.pending)
+        if pending:
+            if pending != previous:
+                raise DaemonError("mount_recovery_required", "Resolve the previous mapping transaction with unmount or stop.")
+            self.pending.unlink(missing_ok=True)
+
         target = self.native.target(settings.drive)
-        owned = previous and previous.drive == settings.drive and previous.matches(target)
+        owned = bool(previous and previous.drive == settings.drive and previous.matches(target))
         if target and not owned:
             raise DaemonError("drive_conflict", f"{settings.drive}: is already in use. Choose another drive letter.")
-        if (previous and self.server and self.thread.is_alive()
-                and (previous.drive, previous.port) == (settings.drive, settings.port)):
-            app = self._dav_app(settings, previous) if self.active_settings != settings else None
+        readiness = self._require_relay(settings)
+        if previous and (previous.drive, previous.port) == (settings.drive, settings.port):
+            self._resume_mapping(previous, settings, readiness, owned)
+            return
+        self._replace_mapping(previous, settings, readiness)
+
+    def _resume_mapping(self, mapping: Mapping, settings: MountConfig, readiness: RelayCheck, owned: bool) -> None:
+        if self.server and self.thread.is_alive():
+            app = self._dav_app((mapping, settings)) if self.active_settings != settings else None
             if not owned:
-                self._map_drive(previous)
+                self._map_drive(mapping)
             if app is not None:
                 self.server.wsgi_app = app
-                self.active_settings = settings
-            return
-
-        # Reuse the journaled mapping after a crash if the saved address still fits it.
-        reuse = owned and self.server is None and settings.port == previous.port
-        mapping = previous if reuse else Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16))
-        server = None
-        if not reuse:
-            # Bind a changed port before removing the old mapping, so a busy port leaves it intact.
-            if self.server and settings.port != self.server.bind_addr[1]:
-                server = self._prepare_dav(settings, mapping)
+        else:
+            server, thread = self._start_dav(mapping.port, self._dav_app((mapping, settings)))
             try:
-                self.unmount()
+                if not owned:
+                    self._map_drive(mapping)
             except Exception:
-                if server:
-                    server.stop()
+                self._retire(server)
                 raise
-        server = server or self._prepare_dav(settings, mapping)
-        self.server = server
-        self.thread = threading.Thread(target=server.serve, name="mcclaude-webdav", daemon=True)
+            self.server, self.thread = server, thread
         self.active_settings = settings
+        self.active_relay = readiness
+
+    def _replace_mapping(self, previous: Mapping | None, settings: MountConfig, readiness: RelayCheck) -> None:
+        mapping = Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16))
+        app = self._dav_app((mapping, settings))
+        old_server = self.server
+        old_app = old_server.wsgi_app if old_server else None
+        old_mapped = bool(previous and previous.matches(self.native.target(previous.drive)))
+        same_port = old_server is not None and settings.port == old_server.bind_addr[1]
+        if same_port:
+            both_apps = self._dav_app((previous, self.active_settings), (mapping, settings))
+            server, thread = old_server, self.thread
+        else:
+            server, thread = self._start_dav(mapping.port, app)
         try:
-            if not reuse:
-                write_private_json(self.journal, {
-                    "drive": mapping.drive, "port": mapping.port, "share": mapping.share,
-                })
-            self.thread.start()
-            if not reuse:
-                self._map_drive(mapping)
+            write_private_json(self.pending, asdict(mapping))
         except Exception:
-            # Keep the intent if Windows could have created the mapping before failing.
-            self._stop_dav()
-            try:
-                if not mapping.matches(self.native.target(mapping.drive)):
-                    self.journal.unlink(missing_ok=True)
-            except (DaemonError, OSError):
-                pass
+            if not same_port:
+                self._retire(server)
             raise
+        if same_port:
+            server.wsgi_app = both_apps
+        try:
+            same_drive = previous and previous.drive == mapping.drive
+            if same_drive and old_mapped:
+                self._remove_mapping(previous)
+            self._map_drive(mapping)
+            if not same_drive and old_mapped:
+                self._remove_mapping(previous)
+            write_private_json(self.journal, asdict(mapping))
+        except Exception:
+            try:
+                self._rollback_mapping(previous, mapping, old_mapped)
+            finally:
+                if same_port:
+                    server.wsgi_app = old_app
+                else:
+                    self._retire(server)
+            raise
+
+        self.server, self.thread = server, thread
+        self.active_settings, self.active_relay = settings, readiness
+        server.wsgi_app = app
+        if old_server is not None and not same_port:
+            self._retire(old_server)
+        self.pending.unlink(missing_ok=True)
+
+    def _rollback_mapping(self, previous: Mapping | None, candidate: Mapping, old_mapped: bool) -> None:
+        try:
+            self._remove_mapping(candidate)
+            if old_mapped and not previous.matches(self.native.target(previous.drive)):
+                if self.native.target(previous.drive):
+                    raise DaemonError("drive_conflict", "Previous drive letter is now occupied.")
+                self._map_drive(previous)
+            self.pending.unlink(missing_ok=True)
+        except Exception:
+            raise DaemonError(
+                "mount_recovery_required",
+                "The replacement failed and restoration could not be verified. Run unmount or stop to reconcile both mappings.",
+            ) from None
 
     def _map_drive(self, mapping: Mapping) -> None:
         self.native.mount(mapping)
         if not mapping.matches(self.native.target(mapping.drive)):
             raise DaemonError("mapping_unknown", f"Windows could not verify the new {mapping.drive}: mapping.")
 
-    def _dav_app(self, settings: MountConfig, mapping: Mapping):
+    def _remove_mapping(self, mapping: Mapping) -> None:
+        if mapping.matches(self.native.target(mapping.drive)):
+            self.native.unmount(mapping)
+            if mapping.matches(self.native.target(mapping.drive)):
+                raise DaemonError("unmount_failed", f"Windows still reports {mapping.drive}: as mapped.")
+
+    def _dav_app(self, *shares):
         return WsgiDAVApp({
-            "provider_mapping": {"/" + mapping.share: McclaudeDAVProvider(
-                McclaudeAPI(settings.url, settings.token), settings.drive,
-            )},
-            "host": "127.0.0.1", "port": mapping.port,
+            "provider_mapping": {
+                "/" + mapping.share: McclaudeDAVProvider(McclaudeAPI(settings.url, settings.token), settings.drive)
+                for mapping, settings in shares
+            },
+            "host": "127.0.0.1",
             "verbose": 0, "logging": {"enable": False},
             "dir_browser": {"enable": False},
             "http_authenticator": {"accept_basic": False, "accept_digest": False},
             "simple_dc": {"user_mapping": {"*": True}},
         })
 
-    def _prepare_dav(self, settings: MountConfig, mapping: Mapping):
-        app = self._dav_app(settings, mapping)
-        server = ExclusiveDAVServer(("127.0.0.1", mapping.port), app, shutdown_timeout=2)
+    def _start_dav(self, port: int, app):
+        server = ExclusiveDAVServer(("127.0.0.1", port), app, shutdown_timeout=2)
         try:
             server.prepare()
         except OSError as exc:
             if (getattr(exc, "winerror", None) in {10013, 10048}
                     or errno.EADDRINUSE == exc.errno or exc.errno is None):
-                raise DaemonError("port_unavailable", f"WebDAV port {mapping.port} is in use or unavailable.") from None
+                raise DaemonError("port_unavailable", f"WebDAV port {port} is in use or unavailable.") from None
             raise
-        return server
+        thread = threading.Thread(target=server.serve, name="mcclaude-webdav", daemon=True)
+        thread.start()
+        return server, thread
 
-    def unmount(self, *, ending=False) -> None:
-        mapping = read_mapping(self.journal)
-        if mapping and self.native:
-            target = self.native.target(mapping.drive)
-            if mapping.matches(target):
-                self.native.unmount(mapping)
-                if mapping.matches(self.native.target(mapping.drive)):
-                    raise DaemonError("unmount_failed", f"Windows still reports {mapping.drive}: as mapped.")
-            # A different target is someone else's mapping. Leave it alone.
-            self.journal.unlink(missing_ok=True)
-        self._stop_dav(ending=ending)
+    def unmount(self) -> None:
+        if self.native:
+            # When a crash interrupted a replacement, both exact UNCs may
+            # belong to us. Keep each intent until its cleanup is verified.
+            pending = read_mapping(self.pending)
+            active = read_mapping(self.journal)
+            if pending and pending != active:
+                self._remove_mapping(pending)
+            if pending:
+                self.pending.unlink(missing_ok=True)
+            if active:
+                self._remove_mapping(active)
+                self.journal.unlink(missing_ok=True)
+        self._stop_dav()
 
-    def _stop_dav(self, *, ending=False) -> None:
-        if self.server:
+    def _retire(self, server) -> None:
+        server.wsgi_app = _offline_dav
+        done = threading.Event()
+        self.drains.append(done)
+
+        def stop():
             try:
-                if ending:
-                    # Cheroot can wait for an in-flight WSGI call after its own socket timeout.
-                    # On daemon exit, all DAV threads are daemonic and the OS closes their sockets.
-                    drain = threading.Thread(target=self.server.stop, name="mcclaude-webdav-stop", daemon=True)
-                    drain.start()
-                    drain.join(timeout=DAV_SHUTDOWN_GRACE)
-                else:
-                    self.server.stop()
-            finally:
-                if self.thread.ident is not None:
-                    self.thread.join(timeout=2)
-                self.server = self.thread = self.active_settings = None
+                server.stop()
+            except Exception:
+                return  # Keep the drain pending until explicit daemon shutdown.
+            done.set()
+
+        threading.Thread(target=stop, name="mcclaude-webdav-drain", daemon=True).start()
+
+    def _stop_dav(self) -> None:
+        if self.server is not None:
+            self._retire(self.server)
+            self.server = self.thread = self.active_settings = self.active_relay = None
+
+    def draining(self) -> bool:
+        self.drains[:] = [done for done in self.drains if not done.is_set()]
+        return bool(self.drains)
+
+
+def wait_dav_drains(drains, deadline: float) -> bool:
+    return all(done.wait(max(0, deadline - time.monotonic())) for done in drains)

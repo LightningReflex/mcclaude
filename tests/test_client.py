@@ -1,15 +1,18 @@
 """Virtual instruction routing and installation-choice UI regressions."""
 
-import sys
+import contextlib
+import io
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "user-client"))
+import client_test_env
 
 import drive
 import tui
+from api import ApiError, McclaudeAPI
 from textual.app import App
 from textual.widgets import Checkbox, Input, Static
 from wsgidav.dav_error import DAVError
@@ -29,6 +32,16 @@ class InstructionTests(unittest.TestCase):
 
     def resource(self, path):
         return self.provider.get_resource_inst(path, self.environ)
+
+    def test_relay_requires_a_server_list_and_accepts_a_valid_empty_list(self):
+        secret = secrets.token_hex(24)
+        api = McclaudeAPI("http://127.0.0.1:1", secret)
+        for malformed in ({"error": secret}, {"servers": [None]}, {"servers": [{"name": secret}]}):
+            with patch.object(api, "_request", return_value=malformed), self.assertRaises(ApiError) as error:
+                api.list_servers()
+            self.assertFalse(secret in str(error.exception), "Relay validation echoed supplied data.")
+        with patch.object(api, "_request", return_value={"servers": []}):
+            self.assertEqual(api.list_servers(), [])
 
     def test_both_instruction_files_are_listed_and_resolve_through_both_routes(self):
         for folder in ("/", "/test/"):
@@ -66,6 +79,40 @@ class InstructionTests(unittest.TestCase):
 
 
 class ChoiceUITests(unittest.IsolatedAsyncioTestCase):
+    async def test_setup_and_settings_fail_privately_and_allow_retry(self):
+        secret = secrets.token_hex(24)
+        for screen_type, button, status_id in (
+            (tui.SetupScreen, "#connect-btn", "#setup-status"),
+            (tui.SettingsScreen, "#save-btn", "#settings-status"),
+        ):
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with self.subTest(screen=screen_type), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout), \
+                    patch.object(tui, "save_config", side_effect=[PermissionError(secret), None]) as save, \
+                    patch.object(tui.McclaudeAPI, "list_servers", return_value=[]), \
+                    patch.object(tui, "_install_from_config", return_value={
+                        "claude": {"ok": False, "message": "Fixture install issue"},
+                    }) as install:
+                app = App()
+                async with app.run_test(size=(100, 40)) as pilot:
+                    await app.push_screen(screen_type())
+                    app.screen.query_one("#token-input", Input).value = secret
+                    await pilot.click(button)
+                    await app.workers.wait_for_complete()
+                    self.assertIsInstance(app.screen, screen_type)
+                    message = str(app.screen.query_one(status_id, Static).render())
+                    self.assertIn("Could not securely save", message)
+                    self.assertFalse(secret in message, "The save error exposed the supplied token.")
+                    install.assert_not_called()
+                    await pilot.pause(0.5)  # Let Textual's temporary active state on the button clear.
+                    await pilot.click(button)
+                    await app.workers.wait_for_complete()
+                    self.assertEqual(save.call_count, 2)
+                    install.assert_called_once()
+            captured = stderr.getvalue() + stdout.getvalue()
+            self.assertFalse(secret in captured, "The captured console exposed the supplied token.")
+            self.assertNotIn("Traceback", captured)
+
     async def test_repair_and_update_use_saved_codex_selection(self):
         cfg = {"token": "test", "api_url": "https://relay.example", "agents": ["codex"]}
         results = {"codex": {"ok": True, "message": "Installed"}}

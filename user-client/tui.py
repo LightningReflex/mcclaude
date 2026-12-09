@@ -17,7 +17,7 @@ from textual.screen import Screen, ModalScreen
 from textual import work
 
 from api import McclaudeAPI
-from config import load_config, save_config, CONFIG_FILE
+from config import ClientConfig, ConfigError, load_config, save_config, CONFIG_FILE
 from installer import AGENT_NAMES, selected_agents, install_mcp_server, _get_mcp_js_path, _find_mcp_source, codex_config_path
 from daemon import daemon_mount, daemon_status, daemon_stop, daemon_unmount, describe_mount
 from mount_service import DaemonError
@@ -39,7 +39,45 @@ def _checked_agents(screen: Screen) -> list[str]:
 
 def _install_from_config(cfg: dict) -> dict:
     options = {"codex_home": cfg["codex_home"]} if cfg.get("codex_home") else {}
-    return install_mcp_server(cfg["token"], cfg["api_url"], selected_agents(cfg), **options)
+    agents = selected_agents(cfg)
+    token = _setting_text(cfg, "token")
+    try:
+        results = install_mcp_server(token, _setting_text(cfg, "api_url"), agents, **options)
+        if token:
+            for result in results.values():
+                for key in ("message", "config_path"):
+                    if key in result:
+                        result[key] = result[key].replace(token, "[redacted]")
+        return results
+    except Exception:
+        return {agent: {"ok": False, "message": "Could not install the MCP integration."} for agent in agents}
+
+
+def _save_client_choices(url: str, token: str, agents: list[str], codex_home: str) -> dict:
+    try:
+        cfg = ClientConfig(load_config())
+    except ConfigError as exc:
+        if exc.code != "invalid_config":
+            raise
+        cfg = ClientConfig()
+    cfg.update(api_url=url, token=token, agents=agents, codex_home=codex_home)
+    save_config(cfg)
+    return cfg
+
+
+def _ui_config() -> dict:
+    try:
+        return load_config()
+    except ConfigError:
+        return ClientConfig()
+
+
+def _setting_text(cfg: dict, key: str, default: str = "") -> str:
+    value = cfg.get(key)
+    return value if isinstance(value, str) else default
+
+
+_SAVE_ERROR = "[red]Could not securely save McClaude settings. Check the settings file and retry.[/red]"
 
 
 def _notify_installation(app: App, results: dict) -> None:
@@ -76,7 +114,7 @@ class SetupScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        cfg = load_config()
+        cfg = _ui_config()
         with Container(id="setup-box"):
             yield Static("[b]McClaude[/b]", id="setup-title")
             yield Label("Server URL", classes="setup-label")
@@ -87,7 +125,7 @@ class SetupScreen(Screen):
             for agent, name in AGENT_NAMES.items():
                 yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
             yield Label("Codex configuration folder", classes="setup-label")
-            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="setup-input")
+            yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="setup-input")
             yield Static("[dim]Select your agents, then press Connect to install.[/dim]")
             with Horizontal(id="setup-buttons"):
                 yield Button("Connect", classes="btn-primary",id="connect-btn")
@@ -126,11 +164,12 @@ class SetupScreen(Screen):
 
         self.app.call_from_thread(status.update, f"Found {len(servers)} server(s). Installing MCP...")
 
-        cfg = load_config()
-        cfg.update({"api_url": url, "token": token, "agents": agents,
-                    "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
+        try:
+            cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip())
+        except Exception:
+            self.app.call_from_thread(status.update, _SAVE_ERROR)
+            return
         results = _install_from_config(cfg)
-        save_config(cfg)
 
         self.app.call_from_thread(status.update, _installation_status(results))
         self.app.call_from_thread(_notify_installation, self.app, results)
@@ -190,11 +229,10 @@ class MainScreen(Screen):
 
     @work(thread=True)
     def refresh_servers(self) -> None:
-        cfg = load_config()
-        if not cfg.get("token"):
-            return
-
         try:
+            cfg = load_config()
+            if not cfg.get("token"):
+                return
             api = McclaudeAPI(cfg["api_url"], cfg["token"])
             servers = api.list_servers()
         except Exception:
@@ -225,7 +263,7 @@ class MainScreen(Screen):
                     self._start_daemon_action("quit")
             self.app.push_screen(QuitConfirmModal(), confirm)
         elif bid == "mount-btn":
-            self._start_daemon_action("unmount" if self._mount_state == "mounted" else "mount")
+            self._start_daemon_action("unmount" if self._mount_state in {"mounted", "recovery_required"} else "mount")
         elif bid == "refresh-btn":
             self.refresh_servers()
             self.refresh_daemon()
@@ -240,7 +278,7 @@ class MainScreen(Screen):
     def refresh_daemon(self) -> None:
         try:
             status = daemon_status()
-        except (DaemonError, OSError):
+        except (ConfigError, DaemonError, OSError):
             self.app.call_from_thread(self._show_daemon_error, "Could not read daemon status.")
         else:
             self.app.call_from_thread(self._show_daemon_status, status)
@@ -257,11 +295,12 @@ class MainScreen(Screen):
         verb = {
             "mounted": "Unmount", "config_changed": "Remount",
             "mapping_lost": "Reconnect", "orphaned": "Recover",
+            "recovery_required": "Unmount",
         }.get(self._mount_state, "Mount")
         button.label = f"{verb} ({status.get('drive', 'M:')})"
         button.set_class(self._mount_state == "mounted", "btn-yellow")
         button.set_class(self._mount_state != "mounted", "btn-blue")
-        button.disabled = self._mount_state in {"unsupported", "other_session", "busy"}
+        button.disabled = self._mount_state in {"unsupported", "other_session", "busy", "draining"}
         self.query_one("#mount-status", Static).update(
             f"Daemon {status['daemon']} | {describe_mount(status)}"
         )
@@ -282,13 +321,10 @@ class MainScreen(Screen):
             elif action == "unmount":
                 status = daemon_unmount()
             else:
-                status = daemon_status()
-                if status["daemon"] == "stopped" and status["mount"] not in {"unmounted", "unsupported"}:
-                    daemon_unmount()
                 status = daemon_stop()
                 if action == "reset":
                     CONFIG_FILE.unlink(missing_ok=True)
-        except DaemonError as exc:
+        except (ConfigError, DaemonError) as exc:
             self.app.call_from_thread(self._finish_daemon_action, action, error=str(exc))
         except OSError:
             self.app.call_from_thread(self._finish_daemon_action, action, error="Could not access McClaude data.")
@@ -315,7 +351,7 @@ class MainScreen(Screen):
 
     @work(thread=True)
     def do_repair(self) -> None:
-        cfg = load_config()
+        cfg = _ui_config()
         if not cfg:
             return
         status = self.query_one("#status", Static)
@@ -341,7 +377,7 @@ class MainScreen(Screen):
         if source_hash != installed_hash:
             def handle_update(confirmed: bool) -> None:
                 if confirmed:
-                    cfg = load_config()
+                    cfg = _ui_config()
                     if cfg:
                         results = _install_from_config(cfg)
                         self.query_one("#status", Static).update(_installation_status(results))
@@ -375,18 +411,18 @@ class SettingsScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        cfg = load_config() or {}
+        cfg = _ui_config()
         with Container(id="settings-box"):
             yield Static("[b]Settings[/b]")
             yield Label("Server URL", classes="settings-label")
-            yield Input(value=cfg.get("api_url", "http://localhost:3000"), id="url-input", classes="settings-input")
+            yield Input(value=_setting_text(cfg, "api_url", "http://localhost:3000"), id="url-input", classes="settings-input")
             yield Label("Token", classes="settings-label")
-            yield Input(value=cfg.get("token", ""), password=True, id="token-input", classes="settings-input")
+            yield Input(value=_setting_text(cfg, "token"), password=True, id="token-input", classes="settings-input")
             yield Label("Install/update integration in", classes="settings-label")
             for agent, name in AGENT_NAMES.items():
                 yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
             yield Label("Codex configuration folder", classes="settings-label")
-            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="settings-input")
+            yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="settings-input")
             yield Static("[dim]Unchecking stops config updates; existing integrations stay installed.[/dim]")
             with Horizontal(id="settings-buttons"):
                 yield Button("Save & Install", classes="btn-primary",id="save-btn")
@@ -404,10 +440,11 @@ class SettingsScreen(Screen):
             if not url or not token or not agents:
                 status.update("[red]Enter URL and token and select at least one agent[/red]")
                 return
-            cfg = load_config()
-            cfg.update({"api_url": url, "token": token, "agents": agents,
-                        "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
-            save_config(cfg)
+            try:
+                cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip())
+            except Exception:
+                status.update(_SAVE_ERROR)
+                return
             results = _install_from_config(cfg)
             status.update(_installation_status(results))
             _notify_installation(self.app, results)
@@ -584,8 +621,8 @@ class McclaudeApp(App):
     """
 
     def on_mount(self) -> None:
-        cfg = load_config()
-        if cfg and cfg.get("token"):
+        cfg = _ui_config()
+        if _setting_text(cfg, "token"):
             self.install_screen(MainScreen(), "main")
             self.push_screen("main")
         else:

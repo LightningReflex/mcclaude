@@ -17,8 +17,8 @@ import threading
 import time
 from pathlib import Path
 
-from config import CONFIG_DIR, private_directory, write_private_json
-from mount_service import DaemonError, MountService, windows_logon
+from config import CONFIG_DIR, ConfigError, load_config, private_directory, protect_config, write_private_json
+from mount_service import DAV_SHUTDOWN_GRACE, DaemonError, MountService, wait_dav_drains, windows_logon
 
 
 def _runtime_directory() -> Path:
@@ -33,6 +33,7 @@ DAEMON_ENTRY = Path(__file__).resolve().with_name("cli.py")
 START_TIMEOUT = 8.0
 STOP_TIMEOUT = 8.0
 REQUEST_TIMEOUT = 2.0
+HANDSHAKE_TIMEOUT = 0.5
 MOUNT_TIMEOUT = 30.0
 _PROTOCOL = 1
 _MAX_FRAME = 8192
@@ -49,13 +50,20 @@ _MOUNT_LABELS = {
     "drive_conflict": "Drive {drive} is now in use by another mapping",
     "unknown": "Could not verify the {drive} mapping",
     "busy": "Drive operation in progress",
+    "draining": "Drive unmounted. WebDAV is finishing previous requests",
+    "recovery_required": "A mapping transaction needs recovery. Run unmount or stop",
 }
 
 
 def describe_mount(status: dict) -> str:
-    return _MOUNT_LABELS[status["mount"]].format(
+    label = _MOUNT_LABELS[status["mount"]].format(
         drive=status.get("drive", "M:"), dav_port=status.get("dav_port"),
     )
+    if status.get("relay") == "unavailable":
+        label += ". Relay unavailable"
+    if status.get("webdav") == "interrupted":
+        label += ". WebDAV drain did not finish before shutdown"
+    return label
 
 
 class DaemonLock:
@@ -158,6 +166,7 @@ def _exchange(action: str, deadline: float) -> dict:
         key = bytes.fromhex(endpoint["key"])
         if len(key) != 32 or endpoint["protocol"] != _PROTOCOL:
             raise ValueError
+        logon = windows_logon()
         with socket.create_connection((_LOOPBACK, endpoint["port"]), max(0.001, deadline - time.monotonic())) as sock:
             challenge = _read_frame(sock, key, b"hello", min(deadline, time.monotonic() + REQUEST_TIMEOUT))
             if challenge["pid"] != endpoint["pid"] or challenge["protocol"] != _PROTOCOL:
@@ -166,7 +175,7 @@ def _exchange(action: str, deadline: float) -> dict:
             if len(nonce) != 32:
                 raise ValueError
             sock.sendall(_encode_frame(key, b"request" + nonce, {
-                "action": action, "logon": windows_logon(), "deadline": deadline,
+                "action": action, "logon": logon, "deadline": deadline,
             }))
             result = _read_frame(sock, key, b"response" + nonce, deadline)
     except (TimeoutError, ConnectionError) as exc:
@@ -174,73 +183,99 @@ def _exchange(action: str, deadline: float) -> dict:
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise DaemonError("unresponsive", "Could not authenticate the McClaude daemon endpoint.") from exc
     if not result.get("ok"):
-        raise DaemonError(result["code"], result["message"])
+        raise DaemonError(result["code"], result["message"], state={
+            name: value for name, value in result.items() if name not in {"ok", "code", "message"}
+        })
     return result
 
 
-def daemon_status() -> dict:
+def _inspect_daemon() -> dict:
     if _daemon_running():
         try:
             return _exchange("status", time.monotonic() + REQUEST_TIMEOUT)
         except DaemonError as exc:
             if exc.code != "unresponsive" or _daemon_running():
                 raise
+    return _stopped_status()
+
+
+def _stopped_status() -> dict:
     return {
         "ok": True, "daemon": "stopped", "pid": None,
         **MountService(DAEMON_RUNTIME, windows_logon()).status(True),
     }
 
 
+def daemon_status() -> dict:
+    result = _inspect_daemon()
+    if fault := result.get("config_error"):
+        raise DaemonError(fault["code"], fault["message"], state=result)
+    return result
+
+
 def daemon_start() -> dict:
-    private_directory(CONFIG_DIR)
+    protect_config()
+    load_config()
     private_directory(DAEMON_RUNTIME)
     deadline = time.monotonic() + START_TIMEOUT
     with DaemonLock(DAEMON_RUNTIME / "lifecycle.lock") as lock:
         _acquire_lifecycle(lock, deadline)
-        process = None
-        while time.monotonic() < deadline:
-            if _daemon_running():
-                try:
-                    return _exchange("status", min(deadline, time.monotonic() + 0.4))
-                except DaemonError as exc:
-                    if exc.code != "unresponsive":
-                        raise
-            elif process is None:
-                options = (
-                    {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-                    if sys.platform == "win32" else {"start_new_session": True}
-                )
-                process = subprocess.Popen(
-                    [sys.executable, str(DAEMON_ENTRY), "_serve"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    env={name: value for name, value in os.environ.items()
-                         if name.upper() not in {"MCCLAUDE_TOKEN", "MCCLAUDE_URL"}},
-                    **options,
-                )
-            elif process.poll() is not None:
-                raise DaemonError("startup_failed", "The McClaude daemon exited before becoming ready.")
-            time.sleep(0.05)
+        return _start_locked(deadline)
+
+
+def _start_locked(deadline: float) -> dict:
+    process = None
+    while time.monotonic() < deadline:
+        if _daemon_running():
+            try:
+                result = _exchange("status", min(deadline, time.monotonic() + 0.6))
+                if result["daemon"] == "stopping":
+                    raise DaemonError("busy", "The McClaude daemon is stopping.")
+                return result
+            except DaemonError as exc:
+                if exc.code != "unresponsive":
+                    raise
+        elif process is None:
+            options = (
+                {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                if sys.platform == "win32" else {"start_new_session": True}
+            )
+            process = subprocess.Popen(
+                [sys.executable, str(DAEMON_ENTRY), "_serve", str(deadline)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={name: value for name, value in os.environ.items()
+                     if name.upper() not in {"MCCLAUDE_TOKEN", "MCCLAUDE_URL"}},
+                **options,
+            )
+        elif process.poll() is not None:
+            raise DaemonError("startup_failed", "The McClaude daemon exited before becoming ready.")
+        time.sleep(0.05)
     raise DaemonError("startup_timeout", "Daemon startup timed out. Check daemon status before retrying.")
 
 
 def daemon_stop() -> dict:
-    if not _daemon_running():
-        return daemon_status()
+    private_directory(DAEMON_RUNTIME)
     deadline = time.monotonic() + STOP_TIMEOUT
     with DaemonLock(DAEMON_RUNTIME / "lifecycle.lock") as lock:
         _acquire_lifecycle(lock, deadline)
-        if _daemon_running():
-            try:
-                _exchange("stop", deadline)
-            except DaemonError as exc:
-                if exc.code == "unresponsive":
-                    raise DaemonError("shutdown_timeout", "Daemon stop timed out. Check status and retry if needed.") from None
-                raise
-            while _daemon_running():
-                if time.monotonic() >= deadline:
-                    raise DaemonError("shutdown_timeout", "Daemon cleanup is still in progress. Check status shortly.")
-                time.sleep(0.05)
-        return daemon_status()
+        if not _daemon_running():
+            if not MountService(DAEMON_RUNTIME, windows_logon()).has_mapping_state():
+                return _stopped_status()
+            _start_locked(deadline)
+        try:
+            outcome = _exchange("stop", deadline)
+        except DaemonError as exc:
+            if exc.code == "unresponsive":
+                raise DaemonError("shutdown_timeout", "Daemon stop timed out. Check status and retry if needed.") from None
+            raise
+        while _daemon_running():
+            if time.monotonic() >= deadline:
+                raise DaemonError("shutdown_timeout", "Daemon cleanup is still in progress. Check status shortly.")
+            time.sleep(0.05)
+        result = _stopped_status()
+        if result["mount"] not in {"unmounted", "unsupported"}:
+            raise DaemonError("mapping_cleanup_pending", "Could not verify mapping cleanup after stop.", state=result)
+        return {**result, "webdav": outcome.get("webdav", "drained")}
 
 
 def daemon_mount() -> dict:
@@ -253,12 +288,15 @@ def daemon_mount() -> dict:
 def daemon_unmount() -> dict:
     if sys.platform != "win32":
         raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
-    status = daemon_status()
-    if status["daemon"] == "stopped":
-        if status["mount"] not in {"orphaned", "mapping_lost", "drive_conflict", "unknown"}:
-            return status
-        daemon_start()  # A daemon can safely reconcile its previous mapping journal.
-    return _exchange("unmount", time.monotonic() + STOP_TIMEOUT)
+    private_directory(DAEMON_RUNTIME)
+    deadline = time.monotonic() + STOP_TIMEOUT
+    with DaemonLock(DAEMON_RUNTIME / "lifecycle.lock") as lock:
+        _acquire_lifecycle(lock, deadline)
+        if not _daemon_running():
+            if not MountService(DAEMON_RUNTIME, windows_logon()).has_mapping_state():
+                return _stopped_status()
+            _start_locked(deadline)
+        return _exchange("unmount", deadline)
 
 
 class ControlHandler(socketserver.BaseRequestHandler):
@@ -266,20 +304,22 @@ class ControlHandler(socketserver.BaseRequestHandler):
         sock = self.request
         server = self.server
         nonce = secrets.token_bytes(32)
-        deadline = time.monotonic() + REQUEST_TIMEOUT
+        deadline = time.monotonic() + HANDSHAKE_TIMEOUT
         try:
-            sock.settimeout(REQUEST_TIMEOUT)
+            sock.settimeout(HANDSHAKE_TIMEOUT)
             sock.sendall(_encode_frame(server.key, b"hello", {
                 "pid": os.getpid(), "protocol": _PROTOCOL, "nonce": nonce.hex(),
             }))
             request = _read_frame(sock, server.key, b"request" + nonce, deadline)
         except (OSError, ValueError):
             return
+        finally:
+            server.handshakes.release()
         stop = False
         try:
             result, stop = server.dispatch(request)
-        except DaemonError as exc:
-            result = {"ok": False, "code": exc.code, "message": str(exc)}
+        except (ConfigError, DaemonError) as exc:
+            result = {**getattr(exc, "state", {}), "ok": False, "code": exc.code, "message": str(exc)}
         except Exception:
             result = {"ok": False, "code": "internal_error", "message": "McClaude could not complete the daemon operation."}
         try:
@@ -288,21 +328,24 @@ class ControlHandler(socketserver.BaseRequestHandler):
             pass
         finally:
             if stop:
-                server.stopped.set()
+                server.stop_ack.set()
 
 
 class ControlServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     timeout = 0.1
+    request_queue_size = 32
 
     def __init__(self, runtime: Path, logon: str):
         self.key = secrets.token_bytes(32)
         self.logon = logon
         self.mount_service = MountService(runtime, logon)
         self.operation = threading.Lock()
-        self.handlers = threading.BoundedSemaphore(16)
+        self.operation_name = None
+        self.handshakes = threading.BoundedSemaphore(16)
         self.stopping = False
         self.stopped = threading.Event()
+        self.stop_ack = threading.Event()
         super().__init__((_LOOPBACK, 0), ControlHandler)
 
     def server_bind(self):
@@ -311,20 +354,14 @@ class ControlServer(socketserver.ThreadingTCPServer):
         super().server_bind()
 
     def process_request(self, request, client_address):
-        if self.handlers.acquire(blocking=False):
+        if self.handshakes.acquire(blocking=False):
             try:
                 super().process_request(request, client_address)
             except Exception:
-                self.handlers.release()
+                self.handshakes.release()
                 raise
         else:
             self.shutdown_request(request)
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.handlers.release()
 
     def dispatch(self, request: dict) -> tuple[dict, bool]:
         action, deadline = request.get("action"), request.get("deadline")
@@ -337,34 +374,89 @@ class ControlServer(socketserver.ThreadingTCPServer):
         if action != "status" and not same_logon:
             raise DaemonError("session_mismatch", "Run this command from the Windows logon session that started McClaude.")
         if not self.operation.acquire(blocking=False):
+            busy = {**result, "mount": "busy" if same_logon else "other_session"}
+            if same_logon and self.operation_name:
+                busy["operation"] = self.operation_name
             if action == "status":
-                return {**result, "mount": "busy" if same_logon else "other_session"}, False
-            raise DaemonError("busy", "A daemon operation is in progress. Check status and retry.")
+                return busy, False
+            raise DaemonError("busy", "A daemon operation is in progress. Check status and retry.", state=busy)
+        if self.stopping or action == "status":
+            try:
+                if self.stopping:
+                    if action != "status":
+                        raise DaemonError("busy", "The McClaude daemon is stopping.")
+                    return {**result, "daemon": "stopping",
+                            "mount": "draining" if self.mount_service.draining() else "unmounted"}, False
+                if same_logon:
+                    self.mount_service.refresh_relay()
+                return {**result, **self.mount_service.status(same_logon)}, False
+            finally:
+                self.operation.release()
+
+        outcome = {}
+        done = threading.Event()
+        self.operation_name = action
         try:
-            if self.stopping:
-                if action != "status":
-                    raise DaemonError("busy", "The McClaude daemon is stopping.")
-                return {**result, "daemon": "stopping", "mount": "unmounted"}, False
+            threading.Thread(
+                target=self._mutate, args=(action, result, outcome, done),
+                name="mcclaude-daemon-operation", daemon=True,
+            ).start()
+        except Exception:
+            self.operation_name = None
+            self.operation.release()
+            raise
+        if not done.wait(max(0, deadline - time.monotonic() - 0.2)):
+            raise DaemonError(
+                "operation_pending", "The daemon operation is still in progress. Check status before retrying.",
+                state={**result, "mount": "busy", "operation": action},
+            )
+        return outcome["reply"], outcome["stop"]
+
+    def _mutate(self, action, result, outcome, done):
+        reply = result
+        stop = False
+        drains = ()
+        try:
             if action == "mount":
                 self.mount_service.mount()
-            elif action in ("unmount", "stop"):
-                self.mount_service.unmount(ending=action == "stop")
-            if action == "stop":
-                self.stopping = True
-                return {**result, "daemon": "stopping", "mount": "unmounted"}, True
-            return {**result, **self.mount_service.status(same_logon)}, False
+            else:
+                self.mount_service.unmount()
+                drains = tuple(self.mount_service.drains)
+            reply = {**result, **self.mount_service.status(True)}
+            stop = action == "stop"
+            self.stopping = stop
+        except (ConfigError, DaemonError) as exc:
+            reply = {**result, **getattr(exc, "state", {}), "ok": False, "code": exc.code, "message": str(exc)}
+        except Exception:
+            reply = {**result, "ok": False, "code": "internal_error", "message": "McClaude could not complete the daemon operation."}
         finally:
+            self.operation_name = None
             self.operation.release()
+        if drains:
+            drained = wait_dav_drains(drains, time.monotonic() + DAV_SHUTDOWN_GRACE)
+            if stop:
+                reply.update(webdav="drained" if drained else "interrupted", mount="unmounted")
+            elif drained and reply["mount"] == "draining":
+                reply.update(mount="unmounted")
+        if stop:
+            reply["daemon"] = "stopping"
+        outcome.update(reply=reply, stop=stop)
+        done.set()
+        if stop:
+            self.stop_ack.wait(0.5)
+            self.stopped.set()
 
 
-def serve_daemon() -> int:
+def serve_daemon(start_deadline: float | None = None) -> int:
     private_directory(DAEMON_RUNTIME)
     with DaemonLock(DAEMON_RUNTIME / "owner.lock") as owner:
-        deadline = time.monotonic() + 1
+        deadline = min(start_deadline, time.monotonic() + 1) if start_deadline else time.monotonic() + 1
         while not owner.acquire():
             if time.monotonic() >= deadline:
                 return 0
             time.sleep(0.025)
+        if start_deadline is not None and time.monotonic() >= start_deadline:
+            return 0
         with ControlServer(DAEMON_RUNTIME, windows_logon()) as server:
             endpoint = DAEMON_RUNTIME / "endpoint.json"
             write_private_json(endpoint, {
