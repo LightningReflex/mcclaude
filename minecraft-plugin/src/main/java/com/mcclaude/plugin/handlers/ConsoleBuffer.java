@@ -4,10 +4,10 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -15,6 +15,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 final class ConsoleBuffer {
     static final int CAPACITY = 500;
@@ -30,14 +31,15 @@ final class ConsoleBuffer {
     private static final Set<String> LEVELS = Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL");
 
     record Entry(long sequence, long timestampMs, String level, String logger, String message,
-                 String lowercaseMessage, boolean exception, boolean truncated) {
+                 String foldedMessage, boolean exception, boolean truncated) {
         String legacyLine() {
+            String text = truncated ? message + " [McClaude: line truncated]" : message;
             if (exception) {
-                return message;
+                return text;
             }
             String shortLogger = logger.substring(logger.lastIndexOf('.') + 1);
             return "[" + TIME.format(Instant.ofEpochMilli(timestampMs)) + " " + level
-                    + "] [" + shortLogger + "]: " + message;
+                    + "] [" + shortLogger + "]: " + text;
         }
     }
 
@@ -51,12 +53,12 @@ final class ConsoleBuffer {
             if (level != null && !LEVELS.contains(level)) {
                 throw new IllegalArgumentException("level must be TRACE, DEBUG, INFO, WARN, ERROR, or FATAL");
             }
-            contains = contains == null ? null : contains.toLowerCase(Locale.ROOT);
+            contains = contains == null ? null : fold(contains);
         }
 
         boolean matches(Entry entry) {
             return (level == null || level.equals(entry.level))
-                    && (contains == null || entry.lowercaseMessage.contains(contains));
+                    && (contains == null || entry.foldedMessage.contains(contains));
         }
     }
 
@@ -64,7 +66,8 @@ final class ConsoleBuffer {
         long missed() { return to - from + 1; }
     }
 
-    record Page(List<Entry> entries, long nextCursor, Long oldest, Long newest, Gap gap, boolean hasMore) {}
+    record Mark(String streamId, long cursor) {}
+    record Page(String streamId, List<Entry> entries, long nextCursor, Long oldest, Long newest, Gap gap, boolean hasMore) {}
     record Legacy(List<String> lines, int total) {}
     record Reply(String status, Page page) {}
     static final class CursorUnavailable extends IllegalArgumentException {
@@ -77,39 +80,60 @@ final class ConsoleBuffer {
     private static final class Waiter {
         final Key key;
         final String client;
-        final long cursor;
-        final int limit;
+        final long deadline;
         final Filter filter;
         final CompletableFuture<Reply> reply = new CompletableFuture<>();
+        long scanned;
         ScheduledFuture<?> timer;
-        Page ready;
+        ScheduledFuture<?> delivery;
+        Reply terminal;
 
-        Waiter(Key key, String client, long cursor, int limit, Filter filter) {
+        Waiter(Key key, String client, long scanned, long deadline, Filter filter) {
             this.key = key;
             this.client = client;
-            this.cursor = cursor;
-            this.limit = limit;
+            this.scanned = scanned;
+            this.deadline = deadline;
             this.filter = filter;
         }
     }
 
-    final String streamId = UUID.randomUUID().toString();
+    private String streamId = UUID.randomUUID().toString();
     private final Entry[] ring = new Entry[CAPACITY];
     private final Set<Object> connections = new HashSet<>();
     private final Map<Key, Waiter> waiters = new HashMap<>();
+    private final LongSupplier clock;
     private long newest;
-    private ScheduledThreadPoolExecutor scheduler;
+    private int retained;
+    private Object capture;
+    private ScheduledThreadPoolExecutor deadlines;
+    private ScheduledThreadPoolExecutor deliveries;
 
-    synchronized void start() {
-        if (scheduler != null) {
-            return;
+    ConsoleBuffer() {
+        this(System::nanoTime, 0);
+    }
+
+    ConsoleBuffer(LongSupplier clock, long cursor) {
+        this.clock = clock;
+        this.newest = cursor;
+    }
+
+    synchronized Object start() {
+        if (capture == null) {
+            deadlines = executor("McClaude console deadlines");
+            deliveries = executor("McClaude console replies");
+            capture = new Object();
         }
-        scheduler = new ScheduledThreadPoolExecutor(1, task -> {
-            Thread thread = new Thread(task, "McClaude console waits");
+        return capture;
+    }
+
+    private static ScheduledThreadPoolExecutor executor(String name) {
+        var executor = new ScheduledThreadPoolExecutor(1, task -> {
+            Thread thread = new Thread(task, name);
             thread.setDaemon(true);
             return thread;
         });
-        scheduler.setRemoveOnCancelPolicy(true);
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
     }
 
     void stop() {
@@ -117,17 +141,18 @@ final class ConsoleBuffer {
         synchronized (this) {
             connections.clear();
             cancelled = List.copyOf(waiters.values());
-            waiters.clear();
-            if (scheduler != null) {
-                scheduler.shutdownNow();
-                scheduler = null;
+            cancelled.forEach(this::remove);
+            if (capture != null) {
+                capture = null;
+                deadlines.shutdownNow();
+                deliveries.shutdownNow();
             }
         }
         cancelled.forEach(waiter -> waiter.reply.complete(new Reply("cancelled", null)));
     }
 
     synchronized void open(Object connection) {
-        if (scheduler != null) {
+        if (capture != null) {
             connections.add(connection);
         }
     }
@@ -155,24 +180,45 @@ final class ConsoleBuffer {
         }
     }
 
-    synchronized long cursor() {
-        return newest;
+    synchronized Mark mark() {
+        return new Mark(streamId, newest);
     }
 
-    synchronized void append(long timestampMs, String level, String logger, String text, boolean exception) {
-        if (scheduler == null) {
+    synchronized void append(Object source, long timestampMs, String level, String logger, String text, boolean exception) {
+        if (capture == null || capture != source) {
             return;
         }
-        long sequence = ++newest;
         String message = bounded(text, MAX_MESSAGE);
-        Entry entry = new Entry(sequence, timestampMs, bounded(level, 32), bounded(logger, 256), message,
-                message.toLowerCase(Locale.ROOT), exception, text.length() != message.length());
-        ring[index(sequence)] = entry;
+        String folded = fold(message);
+        long now = clock.getAsLong();
+        // Arbitrate before this entry can enter a timeout snapshot, even if the timer is late.
         for (Waiter waiter : waiters.values()) {
-            if (waiter.ready == null && (waiter.filter.matches(entry) || waiter.cursor < oldest() - 1)) {
-                waiter.ready = page(waiter.cursor, waiter.limit, waiter.filter);
-                waiter.timer.cancel(false);
-                waiter.timer = scheduler.schedule(() -> finish(waiter), 0, TimeUnit.MILLISECONDS);
+            if (waiter.terminal == null && now - waiter.deadline >= 0) {
+                terminate(waiter, new Reply("timeout", snapshot(List.of(), waiter.scanned, null)));
+            }
+        }
+        if (newest == MAX_CURSOR) {
+            streamId = UUID.randomUUID().toString();
+            newest = 0;
+            retained = 0;
+            Arrays.fill(ring, null);
+            for (Waiter waiter : waiters.values()) {
+                if (waiter.terminal == null) {
+                    terminate(waiter, new Reply("reset", null));
+                }
+            }
+        }
+        long sequence = ++newest;
+        Entry entry = new Entry(sequence, timestampMs, bounded(level, 32), bounded(logger, 256), message,
+                folded, exception, text.length() != message.length());
+        ring[index(sequence)] = entry;
+        retained = Math.min(retained + 1, CAPACITY);
+        for (Waiter waiter : waiters.values()) {
+            if (waiter.terminal == null) {
+                waiter.scanned = sequence;
+                if (waiter.filter.matches(entry)) {
+                    terminate(waiter, new Reply("ready", snapshot(List.of(entry), sequence, null)));
+                }
             }
         }
     }
@@ -182,13 +228,22 @@ final class ConsoleBuffer {
         return page(cursor, limit, filter);
     }
 
-    synchronized Legacy legacy(int lines, String filter) {
-        int retained = (int) Math.min(newest, CAPACITY);
-        int count = Math.clamp(lines, 0, retained);
-        String lower = filter == null ? "" : filter.toLowerCase(Locale.ROOT);
-        List<String> result = page(newest - count, count, Filter.ALL).entries.stream()
-                .map(Entry::legacyLine).filter(line -> line.toLowerCase(Locale.ROOT).contains(lower)).toList();
-        return new Legacy(result, retained);
+    synchronized Page after(Mark start) {
+        return page(start.streamId.equals(streamId) ? start.cursor : 0, CAPACITY, Filter.ALL);
+    }
+
+    Legacy legacy(int lines, String filter) {
+        List<Entry> entries;
+        int total;
+        synchronized (this) {
+            total = retained;
+            int count = Math.clamp(lines, 0, total);
+            entries = page(newest - count, count, Filter.ALL).entries;
+        }
+        String needle = filter == null ? "" : fold(filter);
+        var result = entries.stream().map(Entry::legacyLine)
+                .filter(line -> needle.isEmpty() || fold(line).contains(needle)).toList();
+        return new Legacy(result, total);
     }
 
     synchronized CompletableFuture<Reply> await(Object connection, String requestId, String client,
@@ -204,35 +259,52 @@ final class ConsoleBuffer {
         if (timeoutMs == 0) {
             return CompletableFuture.completedFuture(new Reply("timeout", page));
         }
-
         Key key = new Key(connection, requestId);
         if (waiters.containsKey(key) || waiters.size() >= MAX_WAITERS
                 || waiters.values().stream().filter(waiter -> waiter.client.equals(client)).count() >= MAX_CLIENT_WAITERS) {
             return CompletableFuture.completedFuture(new Reply("busy", null));
         }
-        Waiter waiter = new Waiter(key, client, cursor, limit, filter);
+        long duration = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        Waiter waiter = new Waiter(key, client, page.nextCursor, clock.getAsLong() + duration, filter);
         waiters.put(key, waiter);
-        waiter.timer = scheduler.schedule(() -> finish(waiter), timeoutMs, TimeUnit.MILLISECONDS);
+        waiter.timer = deadlines.schedule(() -> expire(waiter), duration, TimeUnit.NANOSECONDS);
         return waiter.reply;
     }
 
-    private void finish(Waiter waiter) {
-        Reply reply;
+    private synchronized void expire(Waiter waiter) {
+        if (waiters.get(waiter.key) != waiter || waiter.terminal != null) {
+            return;
+        }
+        long remaining = waiter.deadline - clock.getAsLong();
+        if (remaining > 0) {
+            waiter.timer = deadlines.schedule(() -> expire(waiter), remaining, TimeUnit.NANOSECONDS);
+        } else {
+            terminate(waiter, new Reply("timeout", snapshot(List.of(), waiter.scanned, null)));
+        }
+    }
+
+    private void terminate(Waiter waiter, Reply reply) {
+        waiter.terminal = reply;
+        waiter.timer.cancel(false);
+        waiter.delivery = deliveries.schedule(() -> deliver(waiter), 0, TimeUnit.NANOSECONDS);
+    }
+
+    private void deliver(Waiter waiter) {
         synchronized (this) {
             if (waiters.get(waiter.key) != waiter) {
                 return;
             }
             remove(waiter);
-            reply = waiter.ready == null
-                    ? new Reply("timeout", page(waiter.cursor, waiter.limit, waiter.filter))
-                    : new Reply("ready", waiter.ready);
         }
-        waiter.reply.complete(reply);
+        waiter.reply.complete(waiter.terminal);
     }
 
     private void remove(Waiter waiter) {
         waiters.remove(waiter.key);
         waiter.timer.cancel(false);
+        if (waiter.delivery != null) {
+            waiter.delivery.cancel(false);
+        }
     }
 
     private void validateCursor(long cursor, String stream) {
@@ -242,7 +314,7 @@ final class ConsoleBuffer {
     }
 
     private Page page(long cursor, int limit, Filter filter) {
-        long oldest = oldest();
+        long oldest = newest - retained + 1;
         Gap gap = cursor < oldest - 1 ? new Gap(cursor + 1, oldest - 1) : null;
         long next = Math.max(cursor, oldest - 1);
         List<Entry> result = new ArrayList<>();
@@ -252,22 +324,29 @@ final class ConsoleBuffer {
                 result.add(entry);
             }
         }
-        return new Page(List.copyOf(result), next, newest == 0 ? null : oldest,
-                newest == 0 ? null : newest, gap, next < newest);
+        return snapshot(List.copyOf(result), next, gap);
     }
 
-    private long oldest() {
-        return Math.max(1, newest - CAPACITY + 1);
+    private Page snapshot(List<Entry> entries, long cursor, Gap gap) {
+        return new Page(streamId, entries, cursor, retained == 0 ? null : newest - retained + 1,
+                retained == 0 ? null : newest, gap, cursor < newest);
     }
 
     private static int index(long sequence) {
         return (int) ((sequence - 1) % CAPACITY);
     }
 
-    private static String bounded(String text, int limit) {
+    static String bounded(String text, int limit) {
         if (text.length() <= limit) {
             return text;
         }
         return text.substring(0, Character.isHighSurrogate(text.charAt(limit - 1)) ? limit - 1 : limit);
+    }
+
+    private static String fold(String text) {
+        StringBuilder result = new StringBuilder(text.length());
+        text.codePoints().forEach(cp -> result.appendCodePoint(cp >= 0xD800 && cp <= 0xDFFF
+                ? 0xFFFD : Character.toLowerCase(Character.toUpperCase(cp))));
+        return result.toString();
     }
 }

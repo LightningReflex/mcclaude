@@ -20,6 +20,7 @@ public class McClaudePlugin extends JavaPlugin {
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
     private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
+    private final String connectionOwnerId = UUID.randomUUID().toString();
     private final ReentrantLock fileLock = new ReentrantLock();
     private volatile Path externalSkriptRoot;
     private String serverUrl;
@@ -220,6 +221,10 @@ public class McClaudePlugin extends JavaPlugin {
 
     public WebSocketClient getWebSocketClient() {
         return webSocketClient;
+    }
+
+    String getConnectionOwnerId() {
+        return connectionOwnerId;
     }
 
     public String getServerUrl() {

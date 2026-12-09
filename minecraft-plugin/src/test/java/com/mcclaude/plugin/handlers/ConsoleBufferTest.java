@@ -7,8 +7,10 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
 
 import static com.mcclaude.plugin.handlers.ConsoleBuffer.Filter.ALL;
@@ -17,10 +19,11 @@ import static org.junit.jupiter.api.Assertions.*;
 class ConsoleBufferTest {
     private final ConsoleBuffer buffer = new ConsoleBuffer();
     private final Object connection = new Object();
+    private Object capture;
 
     @BeforeEach
     void start() {
-        buffer.start();
+        capture = buffer.start();
         buffer.open(connection);
     }
 
@@ -47,7 +50,7 @@ class ConsoleBufferTest {
         for (int i = 1; i <= 620; i++) {
             append("INFO", "message " + i);
         }
-        var page = buffer.tail(20, 2, ALL, buffer.streamId);
+        var page = buffer.tail(20, 2, ALL, buffer.mark().streamId());
         assertEquals(new ConsoleBuffer.Gap(21, 120), page.gap());
         assertEquals(100, page.gap().missed());
         assertEquals(121L, page.oldest());
@@ -55,7 +58,7 @@ class ConsoleBufferTest {
         assertEquals(122, page.nextCursor());
         assertEquals(List.of(121L, 122L), page.entries().stream().map(ConsoleBuffer.Entry::sequence).toList());
         assertTrue(page.hasMore());
-        var tail = buffer.tail(618, 50, ALL, buffer.streamId);
+        var tail = buffer.tail(618, 50, ALL, buffer.mark().streamId());
         assertNull(tail.gap());
         assertEquals(List.of(619L, 620L), tail.entries().stream().map(ConsoleBuffer.Entry::sequence).toList());
         assertFalse(tail.hasMore());
@@ -100,16 +103,25 @@ class ConsoleBufferTest {
     }
 
     @Test
-    void wrapsDuringWaitWithAnExactGapAndRetainsAWakeSnapshot() throws Exception {
-        var gap = await("gap", "a", new ConsoleBuffer.Filter("absent", null), 2000);
+    void advancesPastInspectedNonmatchesThroughWrapAndPreservesFirstMatch() throws Exception {
+        for (int i = 0; i < 500; i++) {
+            append("INFO", "other");
+        }
         var hit = await("hit", "a", new ConsoleBuffer.Filter("first", null), 2000);
-        append("INFO", "first");
         for (int i = 0; i < 510; i++) {
             append("INFO", "other");
         }
-        assertEquals(1, result(hit).page().entries().getFirst().sequence());
-        assertEquals(new ConsoleBuffer.Gap(1, 1), result(gap).page().gap());
-        assertEquals(501, result(gap).page().nextCursor());
+        assertFalse(hit.isDone());
+        assertEquals(new ConsoleBuffer.Gap(1, 510),
+                result(await("stale", "a", new ConsoleBuffer.Filter("first", null), 2000)).page().gap());
+        append("INFO", "first");
+        for (int i = 0; i < 500; i++) {
+            append("INFO", "other");
+        }
+        var page = result(hit).page();
+        assertEquals(1011, page.entries().getFirst().sequence());
+        assertEquals(1011, page.nextCursor());
+        assertNull(page.gap());
     }
 
     @Test
@@ -123,13 +135,88 @@ class ConsoleBufferTest {
         assertEquals("cancelled", result(await("stale", "a", ALL, 20_000)).status());
         append("INFO", "offline");
         buffer.open(connection);
-        var disabled = buffer.await(connection, "disable", "a", buffer.cursor(), 50, ALL, buffer.streamId, 20_000);
+        ConsoleBuffer.Mark before = buffer.mark();
+        var disabled = buffer.await(connection, "disable", "a", before.cursor(), 50, ALL, before.streamId(), 20_000);
         buffer.stop();
         assertEquals("cancelled", result(disabled).status());
-        buffer.start();
+        Object staleCapture = capture;
+        capture = buffer.start();
         buffer.open(connection);
+        buffer.append(staleCapture, 1_000, "INFO", "test.Source", "formatted under old capture", false);
         append("INFO", "after enable");
-        assertEquals(2, buffer.tail(1, 50, ALL, buffer.streamId).entries().getFirst().sequence());
+        var resumed = buffer.tail(1, 50, ALL, before.streamId());
+        assertEquals(List.of("after enable"), resumed.entries().stream().map(ConsoleBuffer.Entry::message).toList());
+        assertEquals(2, resumed.nextCursor());
+    }
+
+    @Test
+    void deadlineBeatsALateMatchEvenWhenDeliveryThreadIsBlocked() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        var ring = new ConsoleBuffer(clock::get, 0);
+        var source = ring.start();
+        ring.open(connection);
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            ring.await(connection, "blocker", "a", 0, 50, ALL, null, 2000).thenAccept(reply -> {
+                blocked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            ring.append(source, 1, "INFO", "test", "begin", false);
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            var late = ring.await(connection, "late", "a", 1, 50,
+                    new ConsoleBuffer.Filter("late", null), null, 25);
+            ring.append(source, 2, "INFO", "test", "unmatched", false);
+            clock.set(TimeUnit.MILLISECONDS.toNanos(25));
+            ring.append(source, 3, "INFO", "test", "late", false);
+            release.countDown();
+            var timeout = result(late);
+            assertEquals("timeout", timeout.status());
+            assertTrue(timeout.page().entries().isEmpty());
+            assertEquals(2, timeout.page().nextCursor());
+            assertEquals(2L, timeout.page().newest());
+        } finally {
+            release.countDown();
+            ring.stop();
+        }
+    }
+
+    @Test
+    void matchesSigmaAndSupplementaryLettersWithIndependentCaseFolding() {
+        append("INFO", "ΟΣ and 𐐀");
+        for (String needle : List.of("Σ", "ς", "𐐨")) {
+            assertEquals(1, buffer.tail(0, 50, new ConsoleBuffer.Filter(needle, null), null).entries().size());
+            assertEquals(1, buffer.legacy(1, needle).lines().size());
+        }
+        assertTrue(buffer.tail(0, 50, new ConsoleBuffer.Filter("\uD801", null), null).entries().isEmpty());
+    }
+
+    @Test
+    void rotatesBeforeUnsafeNumericSequenceAndInvalidatesPendingOldCursor() throws Exception {
+        var ring = new ConsoleBuffer(System::nanoTime, ConsoleBuffer.MAX_CURSOR - 1);
+        var source = ring.start();
+        ring.open(connection);
+        try {
+            ring.append(source, 1, "INFO", "test", "boundary", false);
+            var before = ring.mark();
+            assertEquals(ConsoleBuffer.MAX_CURSOR, before.cursor());
+            var oldPage = ring.tail(before.cursor() - 1, 50, ALL, before.streamId());
+            var pending = ring.await(connection, "old", "a", before.cursor(), 50, ALL, before.streamId(), 2000);
+            ring.append(source, 1, "INFO", "test", "next stream", false);
+            assertEquals("reset", result(pending).status());
+            assertEquals(ConsoleBuffer.MAX_CURSOR, oldPage.entries().getFirst().sequence());
+            assertEquals(before.streamId(), oldPage.streamId());
+            assertThrows(ConsoleBuffer.CursorUnavailable.class, () -> ring.tail(0, 50, ALL, before.streamId()));
+            assertEquals(1, ring.mark().cursor());
+            assertNotEquals(before.streamId(), ring.mark().streamId());
+            assertEquals(1, ring.after(before).entries().getFirst().sequence());
+        } finally {
+            ring.stop();
+        }
     }
 
     @Test
@@ -181,6 +268,6 @@ class ConsoleBufferTest {
     }
 
     private void append(String level, String message) {
-        buffer.append(1_000, level, "test.Source", message, false);
+        buffer.append(capture, 1_000, level, "test.Source", message, false);
     }
 }

@@ -1,6 +1,6 @@
 package com.mcclaude.plugin;
 
-import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mcclaude.plugin.handlers.CommandHandler;
@@ -31,7 +31,7 @@ import java.util.logging.Level;
 public class WebSocketClient extends WebSocketListener {
 
     private final McClaudePlugin plugin;
-    private final Gson gson;
+    private static final Set<Integer> TERMINAL_RELAY_CLOSE_CODES = Set.of(4008, 4009);
     private final CryptoUtil crypto;
     private final ConsoleHandler consoleHandler;
     private final CommandHandler commandHandler;
@@ -55,7 +55,6 @@ public class WebSocketClient extends WebSocketListener {
     public WebSocketClient(McClaudePlugin plugin, SkriptTools skriptTools, ConsoleHandler consoleHandler) {
         this.plugin = plugin;
         this.skriptTools = skriptTools;
-        this.gson = new Gson();
         this.crypto = new CryptoUtil(plugin.getServerToken());
         this.consoleHandler = consoleHandler;
         this.commandHandler = new CommandHandler(plugin, consoleHandler);
@@ -85,6 +84,7 @@ public class WebSocketClient extends WebSocketListener {
         Request request = new Request.Builder()
                 .url(url)
                 .header("X-McClaude-Rpc-Cancel", "1")
+                .header("X-McClaude-Owner", plugin.getConnectionOwnerId())
                 .build();
 
         plugin.getLogger().info("Connecting to WebSocket: " + plugin.getServerUrl());
@@ -113,19 +113,6 @@ public class WebSocketClient extends WebSocketListener {
 
     public GuiDesigner getGuiDesigner() {
         return guiDesigner;
-    }
-
-    public synchronized void sendMessage(JsonObject message) {
-        if (webSocket != null && connected) {
-            String json = gson.toJson(message);
-            webSocket.send(json);
-        }
-    }
-
-    private void sendBinaryFrame(byte[] data) {
-        if (webSocket != null && connected) {
-            webSocket.send(ByteString.of(data));
-        }
     }
 
     public CryptoUtil getCrypto() {
@@ -186,28 +173,38 @@ public class WebSocketClient extends WebSocketListener {
             String rpcId = pendingRpcRequestId;
             pendingRpcRequestId = null;
 
-            byte[] encrypted = bytes.toByteArray();
+            byte[] decrypted;
             try {
-                byte[] decrypted = crypto.decryptRaw(encrypted);
+                decrypted = crypto.decryptRaw(bytes.toByteArray());
+            } catch (Exception e) {
+                plugin.getLogger().warning("Could not authenticate encrypted RPC request");
+                return;
+            }
+            // Once authenticated, every outcome uses the encrypted response path.
+            activeRpcIds.add(rpcId);
+            try {
                 String jsonStr = new String(decrypted, StandardCharsets.UTF_8);
                 JsonObject request = JsonParser.parseString(jsonStr).getAsJsonObject();
 
-                String type = request.has("type") ? request.get("type").getAsString() : null;
-                JsonObject data = request.has("data") ? request.getAsJsonObject("data") : new JsonObject();
-
-                if (type == null) {
-                    sendError(rpcId, "RPC request missing 'type' field");
-                    return;
+                JsonElement type = request.get("type");
+                if (type == null || !type.isJsonPrimitive() || !type.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("RPC request requires a string type");
                 }
 
-                // Track this RPC so sendResult/sendError encrypt the response
-                activeRpcIds.add(rpcId);
-
                 plugin.getLogger().fine("Handling RPC message type: " + type + " (id: " + rpcId + ")");
-                dispatchRequest(webSocket, rpcId, type, data);
+                dispatchRequest(webSocket, rpcId, type.getAsString(), request.get("data"));
             } catch (Exception e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to process RPC request: " + e.getMessage(), e);
-                sendError(rpcId, "RPC processing failed: " + e.getMessage());
+                if (!activeRpcIds.contains(rpcId)) {
+                    return;
+                }
+                JsonObject error = new JsonObject();
+                error.addProperty("code", "rpc_invalid_request");
+                error.addProperty("message", "The authenticated request could not be processed");
+                JsonObject result = new JsonObject();
+                result.addProperty("success", false);
+                result.add("error", error);
+                sendResultFor(webSocket, rpcId, result);
             }
             return;
         }
@@ -228,6 +225,9 @@ public class WebSocketClient extends WebSocketListener {
     public synchronized void onClosing(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
         if (this.webSocket != webSocket) return;
         connected = false;
+        if (TERMINAL_RELAY_CLOSE_CODES.contains(code)) {
+            intentionalDisconnect = true;
+        }
         consoleHandler.closeConnection(webSocket);
         plugin.getLogger().info("WebSocket closing: " + code + " - " + reason);
         webSocket.close(code, reason);
@@ -236,6 +236,9 @@ public class WebSocketClient extends WebSocketListener {
     @Override
     public synchronized void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
         if (this.webSocket != webSocket) return;
+        if (TERMINAL_RELAY_CLOSE_CODES.contains(code)) {
+            intentionalDisconnect = true;
+        }
         retireConnection(webSocket);
         plugin.getLogger().info("WebSocket closed: " + code + " - " + reason);
         scheduleReconnect();
@@ -261,11 +264,12 @@ public class WebSocketClient extends WebSocketListener {
     private void handleMessage(WebSocket connection, JsonObject message) {
         String id = message.has("id") ? message.get("id").getAsString() : null;
         String type = message.has("type") ? message.get("type").getAsString() : null;
-        JsonObject data = message.has("data") ? message.getAsJsonObject("data") : new JsonObject();
+        JsonElement data = message.get("data");
 
         // Binary stream incoming — server is about to send binary data for a file write
         if (message.has("stream") && message.get("stream").getAsBoolean() && id != null) {
-            String path = data.has("path") ? data.get("path").getAsString() : "";
+            JsonObject streamData = data == null ? new JsonObject() : data.getAsJsonObject();
+            String path = streamData.has("path") ? streamData.get("path").getAsString() : "";
             expectBinaryWrite(id, path);
             return;
         }
@@ -294,17 +298,23 @@ public class WebSocketClient extends WebSocketListener {
      * Dispatches a request to the appropriate handler based on type.
      * Shared between the legacy text protocol and the new RPC protocol.
      */
-    private void dispatchRequest(WebSocket connection, String id, String type, JsonObject data) {
+    private void dispatchRequest(WebSocket connection, String id, String type, JsonElement payload) {
         switch (type) {
-            case "console_read":
-                consoleHandler.handleConsoleRead(id, data, this);
-                break;
-            case "console_tail":
-                consoleHandler.handleTail(id, data, this, connection);
-                break;
-            case "console_wait":
-                consoleHandler.handleWait(id, data, this, connection);
-                break;
+            case "console_read" -> {
+                consoleHandler.handleConsoleRead(id, payload, this, connection);
+                return;
+            }
+            case "console_tail" -> {
+                consoleHandler.handleTail(id, payload, this, connection);
+                return;
+            }
+            case "console_wait" -> {
+                consoleHandler.handleWait(id, payload, this, connection);
+                return;
+            }
+        }
+        JsonObject data = payload == null ? new JsonObject() : payload.getAsJsonObject();
+        switch (type) {
             case "command":
                 commandHandler.handleCommand(id, data, this, connection);
                 break;
@@ -369,14 +379,7 @@ public class WebSocketClient extends WebSocketListener {
         JsonObject response = new JsonObject();
         response.add("result", result);
         response.add("error", null);
-        if (activeRpcIds.remove(id)) {
-            sendRpcResponse(id, response);
-            return;
-        }
-
-        // Normal mode (backward compat)
-        response.addProperty("id", id);
-        sendMessage(response);
+        sendResponse(id, response);
     }
 
     public synchronized void sendResultFor(WebSocket connection, String id, JsonObject result) {
@@ -391,28 +394,20 @@ public class WebSocketClient extends WebSocketListener {
         JsonObject response = new JsonObject();
         response.add("result", null);
         response.addProperty("error", error);
-        if (activeRpcIds.remove(id)) {
-            sendRpcResponse(id, response);
-            return;
-        }
-
-        // Normal mode (backward compat)
-        response.addProperty("id", id);
-        sendMessage(response);
+        sendResponse(id, response);
     }
 
     // The relay associates binary frames with the one stream open on this connection.
-    private synchronized void sendRpcResponse(String id, JsonObject response) {
-        byte[] encrypted = crypto.encryptRaw(response.toString().getBytes(StandardCharsets.UTF_8));
-        JsonObject streamStart = new JsonObject();
-        streamStart.addProperty("id", id);
-        streamStart.addProperty("stream", "start");
-        sendMessage(streamStart);
-        sendBinaryFrame(encrypted);
-        JsonObject streamEnd = new JsonObject();
-        streamEnd.addProperty("id", id);
-        streamEnd.addProperty("stream", "end");
-        sendMessage(streamEnd);
+    private synchronized void sendResponse(String id, JsonObject response) {
+        boolean encrypted = activeRpcIds.remove(id);
+        if (webSocket == null || !connected) {
+            return;
+        }
+        RpcFrames.Outcome outcome = RpcFrames.send(webSocket, id, response, encrypted ? crypto : null);
+        if (outcome != RpcFrames.Outcome.SENT) {
+            plugin.getLogger().warning("Response for " + id + " was " + outcome.name().toLowerCase(java.util.Locale.ROOT)
+                    + " by the connection. The operation may have run.");
+        }
     }
 
     /**

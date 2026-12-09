@@ -103,6 +103,18 @@ async function handleConsole(fn: () => ReturnType<typeof tailConsole>) {
         isError: res.data.success === false,
       };
     }
+    if (typeof res.data === "object" && res.data !== null && "error" in res.data
+        && (res.data.error === "Unknown message type: console_tail"
+            || res.data.error === "Unknown message type: console_wait")) {
+      const data = {
+        success: false,
+        error: {
+          code: "console_capability_unavailable",
+          message: "The server's McClaude plugin does not implement console observation tools.",
+        },
+      };
+      return { ...textResult(data), structuredContent: data, isError: true as const };
+    }
     return handleApi(async () => res);
   } catch (err) {
     return errorResult(err instanceof Error ? err.message : "The console request failed");
@@ -393,6 +405,19 @@ server.tool(
 
 async function main() {
   const transport = new StdioServerTransport();
+  let closing = false;
+  const closeInput = () => {
+    if (closing) return;
+    closing = true;
+    process.stdin.off("end", closeInput);
+    process.stdin.off("close", closeInput);
+    void server.close().catch(error => {
+      console.error("[mcclaude-mcp] Failed to close MCP transport:", error);
+      process.exitCode = 1;
+    });
+  };
+  process.stdin.once("end", closeInput);
+  process.stdin.once("close", closeInput);
   console.error("[mcclaude-mcp] Starting MCP server...");
   await server.connect(transport);
   console.error("[mcclaude-mcp] Server connected and ready.");

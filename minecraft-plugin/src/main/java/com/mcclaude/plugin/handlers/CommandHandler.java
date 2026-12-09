@@ -1,6 +1,5 @@
 package com.mcclaude.plugin.handlers;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mcclaude.plugin.McClaudePlugin;
 import com.mcclaude.plugin.WebSocketClient;
@@ -50,7 +49,7 @@ public class CommandHandler {
 
         Bukkit.getScheduler().runTask(plugin, () -> {
             CommandSender sender = player == null ? Bukkit.getConsoleSender() : Bukkit.getPlayerExact(player);
-            long start = consoleHandler.cursor();
+            ConsoleBuffer.Mark start = consoleHandler.mark();
             if (sender == null) {
                 reply(id, client, connection, player, command, start, "Error: player '" + player + "' is not online");
                 return;
@@ -72,26 +71,30 @@ public class CommandHandler {
     }
 
     private void reply(String id, WebSocketClient client, WebSocket connection, String player, String command,
-                       long start, String failureOutput) {
+                       ConsoleBuffer.Mark start, String failureOutput) {
         ConsoleHandler.CommandWindow window = consoleHandler.commandWindow(start);
-        String output = failureOutput == null ? String.join("\n", window.lines()).trim() : failureOutput;
+        String output = failureOutput == null ? String.join("\n", window.lines()).trim()
+                : ConsoleBuffer.bounded(failureOutput, ConsoleBuffer.MAX_MESSAGE);
+        boolean failureTruncated = failureOutput != null && !failureOutput.equals(output);
         if (output.isEmpty()) {
             output = player == null ? "Command executed successfully."
                     : "Command executed (no console output captured — messages sent directly to the player via sendMessage are not visible to McClaude).";
         }
-        JsonArray lines = new JsonArray();
-        for (String line : output.split("\n")) {
-            lines.add(line);
-        }
         JsonObject result = new JsonObject();
-        result.addProperty("command", command);
+        String commandEcho = ConsoleBuffer.bounded(command, 4096);
+        result.addProperty("command", commandEcho);
+        boolean echoTruncated = !commandEcho.equals(command);
         if (player != null) {
-            result.addProperty("player", player);
+            String playerEcho = ConsoleBuffer.bounded(player, 256);
+            result.addProperty("player", playerEcho);
+            echoTruncated |= !playerEcho.equals(player);
         }
-        result.add("output", lines);
         result.addProperty("success", true);
         result.addProperty("request_id", id);
         result.add("console_range", window.range());
+        var lines = ConsoleOutput.command(output, ConsoleOutput.budget(result));
+        result.add("output", lines.rows());
+        result.addProperty("response_truncated", failureTruncated || echoTruncated || lines.truncated());
         client.sendResultFor(connection, id, result);
     }
 }

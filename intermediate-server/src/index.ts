@@ -23,6 +23,7 @@ interface PluginConnection {
   serverName: string;
   tokenHash: string;
   supportsRpcCancellation: boolean;
+  owner?: string;
   connectedAt: Date;
   pendingRequests: Map<string, PendingRequest>;
   activeStream: { id: string; chunks: Buffer[] } | null;
@@ -125,7 +126,7 @@ app.post("/api/servers/:id/rpc", requireToken, async (req, res) => {
     const response = await new Promise<{ binary?: Buffer; json?: any }>((resolve, reject) => {
       const timer = setTimeout(() => {
         log.warn("RPC timeout:", requestId.slice(0, 8), "for", plugin.serverName);
-        cancel(new Error("Request timed out"));
+        cancel(new Error("Request timed out before the response. The operation may have run."));
       }, REQUEST_TIMEOUT);
 
       plugin.pendingRequests.set(requestId, { resolve, reject, timer });
@@ -172,7 +173,9 @@ httpServer.on("upgrade", (request, socket, head) => {
       return;
     }
     wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit("connection", ws, tokenHash, name, request.headers["x-mcclaude-rpc-cancel"] === "1");
+      const owner = request.headers["x-mcclaude-owner"];
+      wss.emit("connection", ws, tokenHash, name, request.headers["x-mcclaude-rpc-cancel"] === "1",
+        typeof owner === "string" && /^[a-f0-9-]{36}$/.test(owner) ? owner : undefined);
     });
   } else {
     socket.write("HTTP/1.1 404\r\n\r\n");
@@ -180,20 +183,27 @@ httpServer.on("upgrade", (request, socket, head) => {
   }
 });
 
-wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supportsRpcCancellation: boolean) => {
+wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supportsRpcCancellation: boolean,
+  owner?: string) => {
   // Deterministic ID: same token + name = same ID across reconnects
   const MCCLAUDE_NS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
   const id = uuidv5(tokenHash + ":" + serverName, MCCLAUDE_NS);
+  const previous = plugins.get(id);
+  // Keep the first open connection. A current plugin instance can replace its own socket.
+  if (previous?.ws.readyState === WebSocket.OPEN && (!owner || previous.owner !== owner)) {
+    log.warn("Duplicate plugin identity rejected:", serverName);
+    ws.close(4009, "Server identity already connected");
+    return;
+  }
   const plugin: PluginConnection = {
-    ws, serverName, tokenHash, supportsRpcCancellation,
+    ws, serverName, tokenHash, supportsRpcCancellation, owner,
     connectedAt: new Date(),
     pendingRequests: new Map(),
     activeStream: null,
   };
 
-  const previous = plugins.get(id);
   plugins.set(id, plugin);
-  previous?.ws.close(1000, "Connection superseded");
+  previous?.ws.close(4008, "Socket replaced by its owner");
   log.info("Plugin connected:", serverName, `(${id.slice(0, 8)}, token: ${tokenHash.slice(0, 8)})`);
 
   ws.on("message", (raw, isBinary) => {
@@ -246,7 +256,7 @@ wss.on("connection", (ws: WebSocket, tokenHash: string, serverName: string, supp
   ws.on("close", () => {
     for (const [, p] of plugin.pendingRequests) {
       clearTimeout(p.timer);
-      p.reject(new Error("Connection closed"));
+      p.reject(new Error("Connection closed before the response. The operation may have run."));
     }
     plugin.pendingRequests.clear();
     plugin.activeStream = null;

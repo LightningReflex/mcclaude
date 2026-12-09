@@ -283,7 +283,7 @@ public class SkriptBridge {
 
     private void evalBatchViaDispatch(String id, List<String> codes, WebSocketClient client) {
         Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            long cursorBefore = consoleHandler.cursor();
+            var cursorBefore = consoleHandler.mark();
 
             for (String code : codes) {
                 try {
@@ -314,7 +314,7 @@ public class SkriptBridge {
 
     private void evalViaDispatch(String id, String code, WebSocketClient client) {
         Bukkit.getScheduler().callSyncMethod(plugin, () -> {
-            long cursorBefore = consoleHandler.cursor();
+            var cursorBefore = consoleHandler.mark();
 
             try {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sk effect " + code);

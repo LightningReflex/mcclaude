@@ -30,8 +30,9 @@ public final class SkriptSmokeHooks extends JavaPlugin {
         getCommand("mcclaude-smoke-console").setExecutor((sender, command, label, args) -> {
             int count = Integer.parseInt(args[0]);
             String marker = "console-test " + args[1];
+            String suffix = args.length == 3 && args[2].equals("long") ? "\u2028".repeat(8150) : "";
             for (int i = 0; i < count; i++) {
-                getLogger().info(marker + " " + i);
+                getLogger().info(marker + " " + i + suffix);
             }
             if (count == 1) {
                 Bukkit.getScheduler().runTaskLater(this, () -> Bukkit.getLogger().warning(marker + " independent"), 1L);

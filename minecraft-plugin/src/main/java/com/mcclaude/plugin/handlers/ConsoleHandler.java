@@ -35,8 +35,7 @@ public class ConsoleHandler {
         if (appender != null) {
             return;
         }
-        buffer.start();
-        McClaudeAppender capture = new McClaudeAppender();
+        McClaudeAppender capture = new McClaudeAppender(buffer.start());
         capture.start();
         appender = capture;
         ((Logger) LogManager.getRootLogger()).addAppender(capture);
@@ -65,19 +64,22 @@ public class ConsoleHandler {
         buffer.cancel(connection, requestId);
     }
 
-    public void handleConsoleRead(String id, JsonObject data, WebSocketClient client) {
+    public void handleConsoleRead(String id, JsonElement query, WebSocketClient client, WebSocket connection) {
+        if (query != null && !query.isJsonObject()) {
+            client.sendResultFor(connection, id, error("console_invalid_options", "Console options must be a JSON object"));
+            return;
+        }
+        JsonObject data = query == null ? new JsonObject() : query.getAsJsonObject();
         int lines = data.has("lines") ? data.get("lines").getAsInt() : 50;
         String filter = data.has("filter") ? data.get("filter").getAsString() : null;
         ConsoleBuffer.Legacy legacy = buffer.legacy(lines, filter);
-        JsonArray output = new JsonArray();
-        legacy.lines().forEach(output::add);
         JsonObject result = new JsonObject();
-        result.add("lines", output);
         result.addProperty("total", legacy.total());
-        client.sendResult(id, result);
+        result.add("lines", ConsoleOutput.legacy(legacy.lines(), ConsoleOutput.budget(result)).rows());
+        client.sendResultFor(connection, id, result);
     }
 
-    public void handleTail(String id, JsonObject data, WebSocketClient client, WebSocket connection) {
+    public void handleTail(String id, JsonElement data, WebSocketClient client, WebSocket connection) {
         try {
             Options options = options(data, TAIL_OPTIONS);
             ConsoleBuffer.Page page = buffer.tail(options.cursor, options.limit, options.filter, options.stream);
@@ -87,9 +89,10 @@ public class ConsoleHandler {
         }
     }
 
-    public void handleWait(String id, JsonObject data, WebSocketClient client, WebSocket connection) {
+    public void handleWait(String id, JsonElement query, WebSocketClient client, WebSocket connection) {
         try {
-            Options options = options(data, WAIT_OPTIONS);
+            Options options = options(query, WAIT_OPTIONS);
+            JsonObject data = query == null ? new JsonObject() : query.getAsJsonObject();
             int timeout = (int) number(data, "timeout_ms", 10_000, 0, ConsoleBuffer.MAX_WAIT_MS);
             String clientId = string(data, "client_id", 64);
             buffer.await(connection, id, clientId == null ? "" : clientId, options.cursor,
@@ -100,7 +103,11 @@ public class ConsoleHandler {
         }
     }
 
-    private static Options options(JsonObject data, Set<String> allowed) {
+    private static Options options(JsonElement query, Set<String> allowed) {
+        if (query != null && !query.isJsonObject()) {
+            throw new IllegalArgumentException("Console options must be a JSON object");
+        }
+        JsonObject data = query == null ? new JsonObject() : query.getAsJsonObject();
         if (!allowed.containsAll(data.keySet())) {
             throw new IllegalArgumentException("Unknown console option. Use contains for a literal substring.");
         }
@@ -149,6 +156,9 @@ public class ConsoleHandler {
 
     private JsonObject result(ConsoleBuffer.Reply reply) {
         if (reply.page() == null) {
+            if (reply.status().equals("reset")) {
+                return invalid(new ConsoleBuffer.CursorUnavailable());
+            }
             return reply.status().equals("busy")
                     ? error("console_wait_limit", "Too many concurrent console waits")
                     : error("console_wait_cancelled", "The console wait was cancelled");
@@ -157,12 +167,15 @@ public class ConsoleHandler {
         JsonObject result = new JsonObject();
         result.addProperty("success", true);
         result.addProperty("status", reply.status());
-        result.addProperty("stream_id", buffer.streamId);
+        result.addProperty("stream_id", page.streamId());
         result.addProperty("next_cursor", page.nextCursor());
         result.addProperty("oldest_sequence", page.oldest());
         result.addProperty("newest_sequence", page.newest());
         result.addProperty("has_more", page.hasMore());
+        result.addProperty("response_truncated", false);
         result.add("gap", gap(page.gap()));
+        int remaining = ConsoleOutput.budget(result);
+        long lastSent = 0;
         JsonArray entries = new JsonArray();
         for (ConsoleBuffer.Entry entry : page.entries()) {
             JsonObject row = new JsonObject();
@@ -173,7 +186,16 @@ public class ConsoleHandler {
             row.addProperty("message", entry.message());
             row.addProperty("kind", entry.exception() ? "exception" : "message");
             row.addProperty("text_truncated", entry.truncated());
+            remaining -= ConsoleOutput.rowBytes(row);
+            if (remaining < 0) {
+                // Every bounded entry fits by itself. Resume after the last row actually delivered.
+                result.addProperty("next_cursor", lastSent);
+                result.addProperty("has_more", true);
+                result.addProperty("response_truncated", true);
+                break;
+            }
             entries.add(row);
+            lastSent = entry.sequence();
         }
         result.add("entries", entries);
         return result;
@@ -185,29 +207,31 @@ public class ConsoleHandler {
         error.addProperty("message", message);
         JsonObject result = new JsonObject();
         result.addProperty("success", false);
-        result.addProperty("stream_id", buffer.streamId);
+        result.addProperty("stream_id", buffer.mark().streamId());
         result.add("error", error);
         return result;
     }
 
-    public long cursor() {
-        return buffer.cursor();
+    ConsoleBuffer.Mark mark() {
+        return buffer.mark();
     }
 
-    public List<String> getLogsSince(long cursor) {
-        return buffer.tail(cursor, ConsoleBuffer.CAPACITY, ConsoleBuffer.Filter.ALL, null)
+    List<String> getLogsSince(ConsoleBuffer.Mark cursor) {
+        return buffer.after(cursor)
                 .entries().stream().map(ConsoleBuffer.Entry::legacyLine).toList();
     }
 
     record CommandWindow(List<String> lines, JsonObject range) {}
 
-    CommandWindow commandWindow(long start) {
-        ConsoleBuffer.Page page = buffer.tail(start, ConsoleBuffer.CAPACITY, ConsoleBuffer.Filter.ALL, null);
+    CommandWindow commandWindow(ConsoleBuffer.Mark start) {
+        ConsoleBuffer.Page page = buffer.after(start);
+        boolean reset = !start.streamId().equals(page.streamId());
         JsonObject range = new JsonObject();
-        range.addProperty("stream_id", buffer.streamId);
-        range.addProperty("start_cursor", start);
+        range.addProperty("stream_id", page.streamId());
+        range.addProperty("start_cursor", reset ? 0 : start.cursor());
         range.addProperty("end_cursor", page.nextCursor());
         range.add("gap", gap(page.gap()));
+        range.addProperty("stream_reset", reset);
         return new CommandWindow(page.entries().stream().map(ConsoleBuffer.Entry::legacyLine).toList(), range);
     }
 
@@ -223,8 +247,11 @@ public class ConsoleHandler {
     }
 
     private class McClaudeAppender extends AbstractAppender {
-        McClaudeAppender() {
+        private final Object capture;
+
+        McClaudeAppender(Object capture) {
             super("McClaudeConsoleAppender", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+            this.capture = capture;
         }
 
         @Override
@@ -235,9 +262,9 @@ public class ConsoleHandler {
             try {
                 String logger = event.getLoggerName() == null ? "Server" : event.getLoggerName();
                 String level = event.getLevel().name();
-                buffer.append(event.getTimeMillis(), level, logger, event.getMessage().getFormattedMessage(), false);
+                buffer.append(capture, event.getTimeMillis(), level, logger, event.getMessage().getFormattedMessage(), false);
                 if (event.getThrown() != null) {
-                    buffer.append(event.getTimeMillis(), level, logger, event.getThrown().toString(), true);
+                    buffer.append(capture, event.getTimeMillis(), level, logger, event.getThrown().toString(), true);
                 }
             } catch (Exception ignored) {
                 // Console observation must not break server logging.

@@ -180,7 +180,7 @@ def check_internal_mount(mcp, scripts, server, mount):
         assert (server / "new/staging/tree/relative.txt").read_text() == "linked mount fixture"
 
 
-def check_console(mcp, fixture, mount, online):
+def check_console(mcp, fixture, mount, online, args, work, env):
     schemas = {row["name"]: row["inputSchema"] for row in mcp.call("tools/list")["tools"]}
     fields = {"server", "cursor", "stream_id", "limit", "contains", "level"}
     assert set(schemas["tail_console"]["properties"]) == fields
@@ -231,16 +231,44 @@ def check_console(mcp, fixture, mount, online):
         "server": mcp.server, "lines": 25, "filter": burst}})
     assert json.loads(legacy_mcp["content"][0]["text"])["total"] == 500
 
+    large = "large-" + marker
+    before_large = mcp.tool("tail_console")["newest_sequence"]
+    quiet = mcp.send_tool("wait_for_console", cursor=before_large, contains="capture-independent-" + marker, timeout_ms=1500)
+    massive = mcp.send_tool("send_command", command=f"mcclaude-smoke-console 500 {large} long")
+    responses = mcp.collect(quiet, massive)
+    assert responses[quiet]["structuredContent"]["status"] == "timeout", responses[quiet]
+    captured = responses[massive]["structuredContent"]
+    assert captured["response_truncated"] and any(f"{large} 499" in line for line in captured["output"])
+    large_range = captured["console_range"]
+    large_page = mcp.tool("tail_console", cursor=large_range["start_cursor"], limit=100, contains=large)
+    assert large_page["response_truncated"] and large_page["has_more"]
+    assert large_page["next_cursor"] == large_page["entries"][-1]["sequence"]
+    if large_page["gap"]:
+        assert large_page["gap"]["missed"] == large_page["oldest_sequence"] - large_range["start_cursor"] - 1
+    next_page = mcp.tool("tail_console", cursor=large_page["next_cursor"], limit=1, contains=large)
+    last_message = large_page["entries"][-1]["message"].rstrip("\u2028")
+    next_index = int(last_message.rsplit(" ", 1)[1]) + 1
+    assert next_page["entries"][0]["message"].rstrip("\u2028").endswith(f"{large} {next_index}")
+    recent = mount("console_read", lines=500, filter=large)["result"]
+    assert set(recent) == {"lines", "total"} and "omitted" in recent["lines"][0] and recent["total"] == 500
+    assert any(f"{large} 499" in line for line in recent["lines"])
+
     before_wait = mcp.tool("tail_console")["newest_sequence"]
     timeout = mcp.tool("wait_for_console", cursor=before_wait, stream_id=stream_id,
                        contains="absent-" + marker, timeout_ms=40)
     assert timeout["status"] == "timeout" and not timeout["entries"], timeout
     bad = mount("console_wait", cursor=before_wait, contains=[])
     assert bad["result"]["error"]["code"] == "console_invalid_options", bad
+    for data in ([], None):
+        bad = mounted_request(args, work, env, mcp.server, {"type": "console_tail", "data": data})
+        assert bad["result"]["error"]["code"] == "console_invalid_options", bad
     invalid = mcp.call("tools/call", {"name": "wait_for_console", "arguments": {
         "server": mcp.server, "regex": "unsupported"}})
     assert invalid["isError"], invalid
     mcp.tool("tail_console", error="console_cursor_unavailable", stream_id=str(UUID(int=0)))
+
+    if args.relay_entry.resolve() != (ROOT / "intermediate-server/dist/index.js").resolve():
+        return
 
     def fill_wait_slots():
         cursor = mcp.tool("tail_console")["newest_sequence"]
@@ -262,20 +290,50 @@ def check_console(mcp, fixture, mount, online):
         return reply.get("status") == "timeout"
 
     wait_for(slot_freed, "cancelled HTTP wait to free its plugin slot", timeout=5)
-    for action, marker_file in (("reconnect", "reconnected"), ("reenable", "reenabled")):
-        write(fixture / action)
-        wait_for(lambda: (fixture / marker_file).exists(), marker_file, timeout=15)
-        assert all(value["isError"] for value in mcp.collect(*pending).values())
-        wait_for(online, f"relay connection after {action}", timeout=15)
-        after = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
-        assert after["stream_id"] == stream_id and after["newest_sequence"] >= cursor, after
-        if action == "reconnect":
-            cursor, pending = fill_wait_slots()
+    write(fixture / "reconnect")
+    wait_for(lambda: (fixture / "reconnected").exists(), "configuration reload", timeout=15)
+    assert all(value["isError"] for value in mcp.collect(*pending).values())
+    wait_for(online, "relay connection after configuration reload", timeout=15)
+    after = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
+    assert after["stream_id"] == stream_id and after["newest_sequence"] >= cursor, after
+
+    cursor = mcp.tool("tail_console")["newest_sequence"]
+    subprocess.run([args.node, str(ROOT / "tests/smoke_console_eof.mjs"), mcp.server, stream_id, str(cursor),
+                    str(args.mcp_entry.resolve())], env=env, check=True, timeout=110)
+
+    cursor, pending = fill_wait_slots()
+    args.stop_relay()
+    assert all(value["isError"] for value in mcp.collect(*pending).values())
+    args.restart_relay()
+    wait_for(online, "plugin reconnect after forced relay outage", timeout=20)
+    recovered = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
+    assert recovered["stream_id"] == stream_id and recovered["newest_sequence"] >= cursor
+
+    cursor, pending = fill_wait_slots()
+    args.stop_paper()
+    assert all(value["isError"] for value in mcp.collect(*pending).values())
+    args.restart_paper()
+    wait_for(online, "replacement Paper plugin instance", timeout=100)
+    changed = mcp.tool("tail_console", error="console_cursor_unavailable", cursor=cursor, stream_id=stream_id)
+    assert changed["stream_id"] != stream_id
+    stream_id = changed["stream_id"]
+    assert mcp.tool("tail_console", stream_id=stream_id)["stream_id"] == stream_id
+
+    # Keep this last. Paper can close the disabled instance's classloader archive.
+    cursor, pending = fill_wait_slots()
+    write(fixture / "reenable")
+    wait_for(lambda: (fixture / "reenabled").exists(), "same-instance re-enable", timeout=15)
+    assert all(value["isError"] for value in mcp.collect(*pending).values())
+    wait_for(online, "relay connection after re-enable", timeout=15)
+    resumed = mcp.tool("tail_console", cursor=cursor, stream_id=stream_id)
+    assert resumed["stream_id"] == stream_id and resumed["newest_sequence"] >= cursor
 
 
 def check(mcp, fixture, scripts, args, work, env):
     def online():
         result = mcp.call("tools/call", {"name": "list_servers", "arguments": {}})
+        if result.get("isError"):
+            return None
         servers = json.loads(result["content"][0]["text"])["servers"]
         return next((server["id"] for server in servers if server["online"]), None)
 
@@ -318,7 +376,7 @@ def check(mcp, fixture, scripts, args, work, env):
         return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
 
     if args.console_only:
-        check_console(mcp, fixture, mount, online)
+        check_console(mcp, fixture, mount, online, args, work, env)
         return
 
     if args.case == "internal":
@@ -511,6 +569,7 @@ def main():
     parser.add_argument("--java", default="java")
     parser.add_argument("--node", default="node")
     parser.add_argument("--mcp-entry", type=Path, default=ROOT / "mcp-server/dist/index.js")
+    parser.add_argument("--relay-entry", type=Path, default=ROOT / "intermediate-server/dist/index.js")
     parser.add_argument("--case", choices=("authorized", "internal", "unapproved", "mismatched", "excluded"),
                         default="authorized")
     parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
@@ -550,6 +609,7 @@ def main():
     external_root = "" if args.case in ("internal", "unapproved") else str(work if args.case == "mismatched" else scripts)
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-smoke\nallowed-paths: ['{allowed}']\n"
+          f"reconnect-delay-seconds: {1 if args.console_only else 10}\n"
           f"skript:\n  external-root: {json.dumps(external_root)}\n"
           "blocked-files: ['blocked.sk', '-protected.sk', 'gate-reserved.txt', 'gate-reserved-dir']\nmax-file-size-kb: 1024\n")
     jars = ROOT / "minecraft-plugin/build/libs"
@@ -575,9 +635,39 @@ def main():
     print(f"Smoke artifacts in {work}", flush=True)
     with (work / "relay.log").open("w") as relay_log, (work / "paper.log").open("w") as paper_log, \
             (work / "mcp.log").open("w") as mcp_log:
-        relay = subprocess.Popen([args.node, str(ROOT / "intermediate-server/dist/index.js")],
-                                 stdout=relay_log, stderr=subprocess.STDOUT, env=env)
-        paper = subprocess.Popen(java, cwd=server, stdin=subprocess.PIPE, stdout=paper_log, stderr=subprocess.STDOUT, text=True)
+        def start_relay():
+            return subprocess.Popen([args.node, str(args.relay_entry.resolve())],
+                                    stdout=relay_log, stderr=subprocess.STDOUT, env=env)
+
+        def start_paper():
+            return subprocess.Popen(java, cwd=server, stdin=subprocess.PIPE,
+                                    stdout=paper_log, stderr=subprocess.STDOUT, text=True)
+
+        relay, paper = start_relay(), start_paper()
+
+        def stop_relay():
+            if relay.poll() is None:
+                relay.terminate()
+                relay.wait(timeout=10)
+
+        def restart_relay():
+            nonlocal relay
+            relay = start_relay()
+
+        def stop_paper():
+            if paper.poll() is None:
+                try:
+                    paper.communicate("stop\n", timeout=30)
+                except subprocess.TimeoutExpired:
+                    paper.kill()
+                    paper.wait(timeout=5)
+
+        def restart_paper():
+            nonlocal paper
+            paper = start_paper()
+
+        args.stop_relay, args.restart_relay = stop_relay, restart_relay
+        args.stop_paper, args.restart_paper = stop_paper, restart_paper
         mcp = None
         try:
             mcp = subprocess.Popen([args.node, str(args.mcp_entry.resolve())],
@@ -589,14 +679,8 @@ def main():
             if mcp is not None:
                 mcp.terminate()
                 mcp.wait(timeout=10)
-            if paper.poll() is None:
-                try:
-                    paper.communicate("stop\n", timeout=30)
-                except subprocess.TimeoutExpired:
-                    paper.kill()
-                    paper.wait(timeout=5)
-            relay.terminate()
-            relay.wait(timeout=10)
+            stop_paper()
+            stop_relay()
     feature = "Console observation" if args.console_only else "Skript 2.17.2"
     print(f"PASS {os.name} {args.case} {args.startup_case}: {feature} through Paper, encrypted relay, and MCP")
 
