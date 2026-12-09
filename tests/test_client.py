@@ -1,9 +1,11 @@
 """Virtual instruction routing and installation-choice UI regressions."""
 
+import asyncio
 import contextlib
 import io
 import secrets
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -15,6 +17,7 @@ import tui
 from api import ApiError, McclaudeAPI
 from textual.app import App
 from textual.widgets import Checkbox, Input, Static
+from textual.worker import WorkerCancelled
 from wsgidav.dav_error import DAVError
 
 
@@ -78,27 +81,106 @@ class InstructionTests(unittest.TestCase):
         self.assertEqual(resource.get_content().read(), b"remote instructions")
 
 
-class ChoiceUITests(unittest.IsolatedAsyncioTestCase):
-    async def test_quit_and_unmount_displays_interrupted_drain_before_closing(self):
-        result = {"daemon": "stopped", "mount": "unmounted", "webdav": "interrupted"}
-        app = App()
-        with patch.object(tui.MainScreen, "on_mount"), \
-                patch.object(tui, "daemon_stop", return_value=result) as stop, \
+class ShutdownUITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(tui, "_ui_config", return_value={"token": "fixture"}))
+        self.enterContext(patch.object(tui.MainScreen, "on_mount"))
+
+    async def _confirm_stop(self, pilot):
+        self.assertTrue(await pilot.click("#quit-unmount-btn"))
+        self.assertTrue(await pilot.click("#confirm-quit"))
+
+    async def test_quit_shortcuts_and_buttons_wait_for_confirmed_stop(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def held_stop():
+            entered.set()
+            release.wait(10)
+            return {"daemon": "stopped", "mount": "unmounted", "webdav": "drained"}
+
+        app = tui.McclaudeApp()
+        with patch.object(tui, "daemon_stop", side_effect=held_stop) as stop, \
                 patch.object(app, "exit", wraps=app.exit) as exit_dashboard:
             async with app.run_test(size=(100, 40)) as pilot:
-                await app.push_screen(tui.MainScreen())
-                await pilot.pause()
-                self.assertTrue(await pilot.click("#quit-unmount-btn"))
-                self.assertTrue(await pilot.click("#confirm-quit"))
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                try:
+                    await self._confirm_stop(pilot)
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    for key in ("q", "ctrl+q", "escape"):
+                        await pilot.press(key)
+                        exit_dashboard.assert_not_called()
+                    app.action_quit()
+                    self.assertTrue(await pilot.click("#quit-btn"))
+                    self.assertTrue(await pilot.click("#quit-unmount-btn"))
+                    self.assertIsInstance(app.screen, tui.MainScreen)
+                    exit_dashboard.assert_not_called()
+                finally:
+                    release.set()
+                with contextlib.suppress(WorkerCancelled):
+                    await app.workers.wait_for_complete()
                 stop.assert_called_once_with()
-                exit_dashboard.assert_not_called()
-                message = str(app.screen.query_one("#shutdown-warning", Static).render())
-                self.assertIn("WebDAV requests were interrupted", message)
-                self.assertIn("Check any file operation", message)
-                self.assertTrue(await pilot.click("#close-after-shutdown"))
                 exit_dashboard.assert_called_once_with()
+
+    async def test_interrupted_drain_requires_mouse_or_keyboard_acknowledgement(self):
+        result = {"daemon": "stopped", "mount": "unmounted", "webdav": "interrupted"}
+        for acknowledgement in ("mouse", "keyboard"):
+            app = tui.McclaudeApp()
+            with self.subTest(acknowledgement=acknowledgement), \
+                    patch.object(tui, "daemon_stop", return_value=result) as stop, \
+                    patch.object(app, "exit", wraps=app.exit) as exit_dashboard:
+                async with app.run_test(size=(100, 40)) as pilot:
+                    await self._confirm_stop(pilot)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    stop.assert_called_once_with()
+                    warning = app.screen
+                    message = str(warning.query_one("#shutdown-warning", Static).render())
+                    self.assertIn("WebDAV requests were interrupted", message)
+                    self.assertIn("Check any file operation", message)
+                    for key in ("q", "ctrl+q", "escape"):
+                        await pilot.press(key)
+                        exit_dashboard.assert_not_called()
+                        self.assertIs(app.screen, warning)
+                    app.action_quit()
+                    exit_dashboard.assert_not_called()
+                    if acknowledgement == "mouse":
+                        self.assertTrue(await pilot.click("#close-after-shutdown"))
+                    else:
+                        await pilot.press("tab", "enter")
+                    exit_dashboard.assert_called_once_with()
+
+    async def test_ordinary_quit_exits_without_stopping_the_daemon(self):
+        for control in ("q", "ctrl+q", "button", "action"):
+            app = tui.McclaudeApp()
+            with self.subTest(control=control), patch.object(tui, "daemon_stop") as stop, \
+                    patch.object(tui, "daemon_unmount") as unmount, \
+                    patch.object(app, "exit", wraps=app.exit) as exit_dashboard:
+                async with app.run_test(size=(100, 40)) as pilot:
+                    if control == "button":
+                        self.assertTrue(await pilot.click("#quit-btn"))
+                    elif control == "action":
+                        app.action_quit()
+                    else:
+                        await pilot.press(control)
+                    exit_dashboard.assert_called_once_with()
+                    stop.assert_not_called()
+                    unmount.assert_not_called()
+
+    async def test_failed_stop_returns_to_normal_quit(self):
+        app = tui.McclaudeApp()
+        with patch.object(tui, "daemon_stop", side_effect=OSError), \
+                patch.object(tui.MainScreen, "refresh_daemon"), \
+                patch.object(app, "exit", wraps=app.exit) as exit_dashboard:
+            async with app.run_test(size=(100, 40)) as pilot:
+                await self._confirm_stop(pilot)
+                await app.workers.wait_for_complete()
+                self.assertIn("Could not access McClaude data", str(app.screen.query_one("#status", Static).render()))
+                exit_dashboard.assert_not_called()
+                await pilot.press("ctrl+q")
+                exit_dashboard.assert_called_once_with()
+
+
+class ChoiceUITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_and_settings_fail_privately_and_allow_retry(self):
         secret = secrets.token_hex(24)

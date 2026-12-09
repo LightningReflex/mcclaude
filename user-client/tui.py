@@ -201,6 +201,7 @@ class MainScreen(Screen):
 
     _mount_state = "unmounted"
     _action_pending = False
+    _quit_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -254,6 +255,8 @@ class MainScreen(Screen):
         self.app.call_from_thread(update)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._quit_in_progress:
+            return
         bid = event.button.id
         if bid == "quit-btn":
             self.app.action_quit()
@@ -306,9 +309,10 @@ class MainScreen(Screen):
         )
 
     def _start_daemon_action(self, action: str) -> None:
-        if self._action_pending:
+        if self._action_pending or self._quit_in_progress:
             return
         self._action_pending = True
+        self._quit_in_progress = action == "quit"
         self.query_one("#mount-btn", Button).disabled = True
         self.query_one("#mount-status", Static).update("Working with the daemon...")
         self.manage_daemon(action)
@@ -335,10 +339,12 @@ class MainScreen(Screen):
         self._action_pending = False
         self.query_one("#mount-btn", Button).disabled = False
         if error:
+            self._quit_in_progress = False
             self.query_one("#status", Static).update(f"[red]{escape(error)}[/red]")
             self.refresh_daemon()
         elif action == "quit":
             if status["daemon"] != "stopped" or status["mount"] not in {"unmounted", "unsupported"}:
+                self._quit_in_progress = False
                 self._show_daemon_status(status)
                 self.query_one("#status", Static).update(
                     "[yellow]Shutdown is incomplete. Check status and retry Quit & Unmount.[/yellow]"
@@ -543,7 +549,11 @@ class QuitConfirmModal(ModalScreen[bool]):
                     yield Button("Cancel", id="cancel-quit")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id in {"confirm-quit", "close-after-shutdown"})
+        if self.warning:
+            if event.button.id == "close-after-shutdown":
+                self.dismiss(True)
+        else:
+            self.dismiss(event.button.id == "confirm-quit")
 
 
 class McclaudeApp(App):
@@ -652,6 +662,9 @@ class McclaudeApp(App):
             self.push_screen("setup")
 
     def action_quit(self) -> None:
+        # Priority quit bindings still reach the app with a modal open.
+        if any(isinstance(screen, MainScreen) and screen._quit_in_progress for screen in self.screen_stack):
+            return
         self.exit()
 
 
