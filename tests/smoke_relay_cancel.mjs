@@ -15,7 +15,9 @@ await once(addressProbe, "listening");
 const { port } = addressProbe.address();
 await new Promise(resolve => addressProbe.close(resolve));
 
-const relay = spawn(process.execPath, [relayEntry], { env: { ...process.env, PORT: String(port) } });
+const relay = spawn(process.execPath, [relayEntry], {
+  env: { ...process.env, PORT: String(port) }, windowsHide: true,
+});
 const terminal = new AbortController();
 const deadline = setTimeout(() => terminal.abort(), 10_000);
 const signal = terminal.signal;
@@ -165,6 +167,7 @@ async function checkUnsupportedPlugin() {
     const { servers } = await fetch(http + "/api/servers", { headers: { "X-Token-Hash": hash }, signal }).then(res => res.json());
     const entry = fileURLToPath(new URL("../mcp-server/dist/index.js", import.meta.url));
     child = spawn(process.execPath, [entry], {
+      windowsHide: true,
       env: { ...process.env, MCCLAUDE_URL: http, MCCLAUDE_TOKEN: token }, stdio: ["pipe", "pipe", "ignore"],
     });
     const lines = createInterface({ input: child.stdout });

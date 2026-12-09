@@ -16,6 +16,8 @@ import time
 from uuid import UUID
 from zipfile import ZipFile
 
+from process_test_support import WINDOWLESS
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ALIAS = Path("plugins/Skript/scripts")
@@ -30,7 +32,7 @@ def write(path, content=""):
 
 def directory_link(link, target):
     if os.name == "nt":
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True)
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, **WINDOWLESS)
     else:
         link.symlink_to(target, target_is_directory=True)
 
@@ -124,7 +126,7 @@ const data = res.ok ? JSON.parse(decryptRaw(token, Buffer.from(await res.arrayBu
 console.log(JSON.stringify(data));
 ''')
     return json.loads(subprocess.check_output(
-        [args.node, str(probe), server_id, json.dumps(request)], env=env, text=True, timeout=35,
+        [args.node, str(probe), server_id, json.dumps(request)], env=env, text=True, timeout=35, **WINDOWLESS,
     ))
 
 
@@ -300,7 +302,7 @@ def check_console(mcp, fixture, mount, online, args, work, env):
 
     cursor = mcp.tool("tail_console")["newest_sequence"]
     subprocess.run([args.node, str(ROOT / "tests/smoke_console_eof.mjs"), mcp.server, stream_id, str(cursor),
-                    str(args.mcp_entry.resolve())], env=env, check=True, timeout=110)
+                    str(args.mcp_entry.resolve())], env=env, check=True, timeout=110, **WINDOWLESS)
 
     cursor, pending = fill_wait_slots()
     args.stop_relay()
@@ -736,11 +738,11 @@ def main():
             (work / "mcp.log").open("w") as mcp_log:
         def start_relay():
             return subprocess.Popen([args.node, str(args.relay_entry.resolve())],
-                                    stdout=relay_log, stderr=subprocess.STDOUT, env=env)
+                                    stdout=relay_log, stderr=subprocess.STDOUT, env=env, **WINDOWLESS)
 
         def start_paper():
             return subprocess.Popen(java, cwd=server, stdin=subprocess.PIPE,
-                                    stdout=paper_log, stderr=subprocess.STDOUT, text=True)
+                                    stdout=paper_log, stderr=subprocess.STDOUT, text=True, **WINDOWLESS)
 
         relay, paper = start_relay(), start_paper()
 
@@ -774,7 +776,7 @@ def main():
             else:
                 mcp = subprocess.Popen([args.node, str(args.mcp_entry.resolve())],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=mcp_log,
-                                       env=env, text=True, encoding="utf-8")
+                                       env=env, text=True, encoding="utf-8", **WINDOWLESS)
                 check(Mcp(mcp), fixture, scripts, args, work, env)
         finally:
             for phase in ("startup", "final", "reload"):

@@ -236,8 +236,10 @@ def _start_locked(deadline: float) -> dict:
                 if exc.code != "unresponsive":
                     raise
         elif process is None:
+            # The Windows venv launcher gives its child the windowless console
+            # it inherits here. DETACHED_PROCESS would suppress CREATE_NO_WINDOW.
             options = (
-                {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                {"creationflags": subprocess.CREATE_NO_WINDOW}
                 if sys.platform == "win32" else {"start_new_session": True}
             )
             process = subprocess.Popen(

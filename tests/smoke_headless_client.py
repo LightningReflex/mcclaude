@@ -18,6 +18,8 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from process_test_support import WINDOWLESS, assert_fixture_process
+
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "dist" / "mcclaude.py"
 FILE_BYTES = b"McClaude headless smoke fixture\n"
@@ -129,7 +131,7 @@ def main():
             def invoke(*args):
                 result = subprocess.run(
                     [sys.executable, str(BUNDLE), *args, "--json"],
-                    capture_output=True, text=True, timeout=40,
+                    capture_output=True, text=True, timeout=40, **WINDOWLESS,
                 )
                 assert token not in result.stdout + result.stderr and not result.stderr
                 return result.returncode, json.loads(result.stdout)
@@ -195,12 +197,13 @@ def main():
                 crashed = subprocess.Popen(
                     [sys.executable, str(BUNDLE), "_serve"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **WINDOWLESS,
                 )
                 try:
                     deadline = time.monotonic() + 8
                     while not (root / "runtime" / "endpoint.json").is_file() and time.monotonic() < deadline:
                         time.sleep(0.05)
-                    assert cli("mount")["pid"] == crashed.pid
+                    assert_fixture_process(cli("mount")["pid"], crashed)
                 finally:
                     crashed.kill()  # The fixture owns this exact process.
                     crashed.wait(timeout=5)

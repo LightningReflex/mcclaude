@@ -24,6 +24,7 @@ import config
 import daemon
 from config import private_directory, write_private_json
 from mount_service import DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive, read_mapping, wait_dav_drains
+from process_test_support import WINDOWLESS, assert_fixture_process
 from smoke_headless_client import fixture_handler
 
 
@@ -42,7 +43,7 @@ class DaemonLifecycleTests(unittest.TestCase):
 
     def cli(self, *args, exit_code=0):
         command = [sys.executable, str(CLIENT / "cli.py"), *args, "--json"]
-        response = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=20)
+        response = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=20, **WINDOWLESS)
         self.assertNotIn(self.token, repr(command))
         self.assertNotIn(self.token, response.stdout + response.stderr)
         self.assertEqual(response.returncode, exit_code, response.stderr or response.stdout)
@@ -65,7 +66,7 @@ class DaemonLifecycleTests(unittest.TestCase):
         private_directory(self.runtime)
         # A stale PID can now identify a different, live Python process.
         innocent = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(120)"], env=self.env,
+            [sys.executable, "-c", "import time; time.sleep(120)"], env=self.env, **WINDOWLESS,
         )
         self.addCleanup(innocent.wait, 5)
         self.addCleanup(innocent.terminate)
@@ -134,18 +135,20 @@ class DaemonLifecycleTests(unittest.TestCase):
         process = subprocess.Popen(
             [sys.executable, str(CLIENT / "cli.py"), "_serve"], env=self.env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **WINDOWLESS,
         )
         try:
             deadline = time.monotonic() + 8
             while not (self.runtime / "endpoint.json").exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
-            self.assertEqual(self.cli("daemon", "status")["pid"], process.pid)
+            crashed_pid = self.cli("daemon", "status")["pid"]
+            assert_fixture_process(crashed_pid, process)
         finally:
             process.kill()  # This is the child owned by the test.
             process.wait(timeout=5)
         self.assertTrue((self.runtime / "endpoint.json").exists())
         self.assertEqual(self.cli("daemon", "status")["daemon"], "stopped")
-        self.assertNotEqual(self.cli("daemon", "start")["pid"], process.pid)
+        self.assertNotEqual(self.cli("daemon", "start")["pid"], crashed_pid)
 
     def test_startup_timeout_is_bounded_and_leaves_existing_owner_alone(self):
         private_directory(self.runtime)
@@ -180,7 +183,7 @@ class DaemonLifecycleTests(unittest.TestCase):
             processes = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
                  f"(Get-CimInstance Win32_Process -Filter 'ProcessId={result['pid']}').CommandLine"],
-                check=True, capture_output=True, text=True, timeout=10,
+                check=True, capture_output=True, text=True, timeout=10, **WINDOWLESS,
             )
             self.assertIn("_serve", processes.stdout)
             self.assertNotIn(self.token, processes.stdout)

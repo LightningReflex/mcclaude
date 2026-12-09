@@ -17,6 +17,7 @@ const bootDeadline = AbortSignal.timeout(45_000);
 let deadline;
 const fillers = new AbortController();
 const child = spawn(process.execPath, ["--import", "data:text/javascript,setInterval(()=>{},1000)", entry], {
+  windowsHide: true,
   stdio: ["pipe", "pipe", "inherit"],
 });
 const lines = createInterface({ input: child.stdout });
@@ -97,7 +98,7 @@ try {
   await Promise.allSettled(pending);
 }
 
-const ordinary = spawn(process.execPath, [entry], { stdio: ["pipe", "ignore", "inherit"] });
+const ordinary = spawn(process.execPath, [entry], { stdio: ["pipe", "ignore", "inherit"], windowsHide: true });
 try {
   const exit = once(ordinary, "exit", { signal: AbortSignal.timeout(45_000) });
   ordinary.stdin.end();
