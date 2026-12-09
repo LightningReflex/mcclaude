@@ -228,14 +228,26 @@ def check(mcp, fixture, scripts, args, work, env):
         check_internal_mount(mcp, scripts, work / "server", mount)
         return
 
+    parent_list = mount("file_list", path=ALIAS.parent.as_posix())
     mount_list = mount("file_list", path=ALIAS.as_posix())
     if args.case != "authorized":
         assert ready["unavailable_reason"] == "skript_access_denied", ready
         mcp.tool("list_skripts", error="skript_access_denied")
         mcp.tool("reload_skript", path="startup.sk", error="skript_access_denied")
         assert mount_list.get("error"), mount_list
+        if args.case == "excluded":
+            assert parent_list.get("error"), parent_list
+        else:
+            names = {entry["name"] for entry in parent_list["result"]["entries"]}
+            assert {ALIAS.name, scripts.name}.isdisjoint(names), parent_list
         return
 
+    parent_entries = {entry["name"]: entry for entry in parent_list["result"]["entries"]}
+    assert ALIAS.name in parent_entries and scripts.name not in parent_entries, parent_list
+    alias_entry = parent_entries[ALIAS.name]
+    assert alias_entry["type"] == "directory", alias_entry
+    assert alias_entry["modified"] == scripts.stat().st_mtime_ns // 1_000_000, alias_entry
+    assert mount("file_list", path=(ALIAS.parent / scripts.name).as_posix()).get("error")
     assert not mount_list.get("error"), mount_list
     assert "startup.sk" in {entry["name"] for entry in mount_list["result"]["entries"]}
     denied = mounted_request(args, work, env, mcp.server,

@@ -28,6 +28,7 @@ final class FileAccess {
     private static final boolean WINDOWS = FileSystems.getDefault().getSeparator().equals("\\");
     private static final Set<String> WINDOWS_DEVICES = Set.of("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$");
     private record Entry(Path logical, Path path, Path canonical) {}
+    record VisibleChild(String name, Path statPath) {}
     record Rename(Path source, Path destination) {}
 
     @FunctionalInterface
@@ -143,13 +144,15 @@ final class FileAccess {
         return new Entry(logical, canonical.startsWith(world) ? requested : canonical, canonical);
     }
 
-    List<Path> visibleChildren(String input) throws IOException {
+    List<VisibleChild> visibleChildren(String input) throws IOException {
         Entry parent = entry(requestPath(input));
-        List<Path> visible = new ArrayList<>();
+        List<VisibleChild> visible = new ArrayList<>();
         try (DirectoryStream<Path> children = Files.newDirectoryStream(parent.path())) {
             for (Path child : children) {
                 try {
-                    visible.add(entry(parent.logical().resolve(child.getFileName())).path());
+                    Path name = child.getFileName();
+                    Entry authorized = entry(parent.logical().resolve(name));
+                    visible.add(new VisibleChild(name.toString(), authorized.canonical()));
                 } catch (IOException ignored) {
                     // Skip unauthorized children before requesting their metadata.
                 }

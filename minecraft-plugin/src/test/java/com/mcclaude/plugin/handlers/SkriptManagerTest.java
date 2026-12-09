@@ -322,7 +322,7 @@ class SkriptManagerTest {
         Path good = write("world/group/good.sk");
         Path secret = write("world/group/blocked.sk");
         FileAccess access = fileAccess(world, List.of(""), List.of("blocked.sk"), null);
-        assertEquals(List.of(good), access.visibleChildren("group"));
+        assertEquals(List.of(new FileAccess.VisibleChild("good.sk", good)), access.visibleChildren("group"));
         assertThrows(AccessDeniedException.class, () -> access.deletionPlan("group"));
         assertThrows(AccessDeniedException.class, () -> access.preflightRename("group", "other"));
         assertTrue(Files.exists(good));
@@ -333,6 +333,28 @@ class SkriptManagerTest {
         assertEquals(List.of(open, open.getParent()), access.deletionPlan("open"));
         assertEquals(new FileAccess.Rename(open.getParent(), world.resolve("new")),
                 access.preflightRename("open", "new"));
+    }
+
+    @Test
+    void mountedListingKeepsTheLogicalAliasAndUsesItsAuthorizedStatPath() throws Exception {
+        Path world = Files.createDirectory(temp.resolve("world")).toRealPath();
+        Path script = write("external-scripts/test.sk").toRealPath();
+        Path external = script.getParent();
+        Path alias = Files.createDirectories(world.resolve("plugins/Skript")).resolve("scripts");
+        linkDirectory(alias, external);
+        try {
+            FileAccess access = fileAccess(world, List.of(""), List.of(), external);
+            assertEquals(List.of(new FileAccess.VisibleChild("scripts", external)), access.visibleChildren("plugins/Skript"));
+            assertEquals(List.of(new FileAccess.VisibleChild("test.sk", script)), access.visibleChildren("plugins/Skript/scripts"));
+            assertEquals(script, access.mountPath("plugins/Skript/scripts/test.sk"));
+            assertThrows(NoSuchFileException.class, () -> access.visibleChildren("plugins/Skript/external-scripts"));
+
+            var unapproved = fileAccess(world, List.of(""), List.of(), null);
+            assertTrue(unapproved.visibleChildren("plugins/Skript").isEmpty());
+            assertThrows(AccessDeniedException.class, () -> unapproved.visibleChildren("plugins/Skript/scripts"));
+        } finally {
+            Files.delete(alias);
+        }
     }
 
     @Test
@@ -383,7 +405,7 @@ class SkriptManagerTest {
         Path hardLink = Files.createLink(world.resolve("config-copy.yml"), config);
         FileAccess access = fileAccess(world, List.of(""), List.of(), null);
 
-        assertEquals(List.of(ordinary), access.visibleChildren("plugins/McClaude"));
+        assertEquals(List.of(new FileAccess.VisibleChild("notes.txt", ordinary)), access.visibleChildren("plugins/McClaude"));
         for (String secret : List.of("plugins/McClaude/config.yml", "config-copy.yml")) {
             assertThrows(AccessDeniedException.class, () -> access.mountPath(secret), secret);
             assertThrows(AccessDeniedException.class, () -> access.mountWritePath(secret), secret);
@@ -550,7 +572,8 @@ class SkriptManagerTest {
         Path target = write("world/shared/daily.sk");
         linkDirectory(source.resolve("link"), target.getParent());
         var access = fileAccess(world, List.of(""), List.of(), null);
-        assertEquals(List.of(source.resolve("link")), access.visibleChildren("plugins/Skript/scripts/source"));
+        assertEquals(List.of(new FileAccess.VisibleChild("link", target.getParent())),
+                access.visibleChildren("plugins/Skript/scripts/source"));
         assertEquals(target, access.mountPath("plugins/Skript/scripts/source/link/daily.sk").toRealPath());
         assertTrue(new SkriptFiles(scripts, access).list().isEmpty());
         var restricted = fileAccess(world, List.of("plugins/Skript/scripts"), List.of(), null);

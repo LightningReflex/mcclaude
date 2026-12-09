@@ -41,14 +41,14 @@ public class FileHandler {
 
                 JsonObject result = new JsonObject();
                 JsonArray entries = new JsonArray();
-                var files = access.visibleChildren(path).stream()
-                        .map(Path::toFile)
-                        .sorted(Comparator.<File, Boolean>comparing(f -> !f.isDirectory())
-                                .thenComparing(File::getName, String.CASE_INSENSITIVE_ORDER))
+                var children = access.visibleChildren(path).stream()
+                        .sorted(Comparator.comparing((FileAccess.VisibleChild child) -> !Files.isDirectory(child.statPath()))
+                                .thenComparing(FileAccess.VisibleChild::name, String.CASE_INSENSITIVE_ORDER))
                         .toList();
-                for (File file : files) {
+                for (FileAccess.VisibleChild child : children) {
+                    File file = child.statPath().toFile();
                     JsonObject entry = new JsonObject();
-                    entry.addProperty("name", file.getName());
+                    entry.addProperty("name", child.name());
                     entry.addProperty("type", file.isDirectory() ? "directory" : "file");
                     entry.addProperty("size", file.length());
                     entry.addProperty("modified", file.lastModified());
