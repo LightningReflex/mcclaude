@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import asdict
@@ -430,10 +431,28 @@ class MountLifecycleTests(unittest.TestCase):
                 self.assertTrue(control.stopped.wait(1))
             return reply
 
+    def assert_mount_root_metadata(self, mapping):
+        root = f"/{mapping.share}/"
+        connection = HTTPConnection("127.0.0.1", mapping.port, timeout=5)
+        try:
+            connection.request("PROPFIND", root, headers={"Depth": "0"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 207)
+            body = response.read()
+        finally:
+            connection.close()
+        self.assertNotIn(self.saved.token.encode(), body)
+        resource = ET.fromstring(body).find("{DAV:}response")
+        self.assertEqual(resource.findtext("{DAV:}href"), root)
+        # The mapped drive item uses the registry label, and the opened root has DAV metadata.
+        self.assertEqual(self.service.native.labels[mapping.explorer_remote], "McClaude")
+        self.assertEqual(resource.findtext("{DAV:}propstat/{DAV:}prop/{DAV:}displayname"), "McClaude")
+
     def test_mount_is_idempotent_and_remount_recovers_lost_mapping(self):
         self.assertEqual(self.request("mount")["mount"], "mounted")
         journal = read_mapping(self.service.journal)
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
+        self.assert_mount_root_metadata(journal)
         self.request("mount")
         self.assertEqual(read_mapping(self.service.journal), journal)
         self.service.native.targets.clear()
@@ -441,6 +460,7 @@ class MountLifecycleTests(unittest.TestCase):
         self.request("mount")
         self.assertEqual(read_mapping(self.service.journal), journal)
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
+        self.assert_mount_root_metadata(journal)
         self.assertEqual(self.request("unmount")["mount"], "unmounted")
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
         self.assertEqual(self.request("mount")["mount"], "mounted")
@@ -448,6 +468,7 @@ class MountLifecycleTests(unittest.TestCase):
         self.assertNotEqual(new.share, journal.share)
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude",
                                                       new.explorer_remote: "McClaude"})
+        self.assert_mount_root_metadata(new)
 
     def test_crash_recovery_adopts_only_matching_journal_and_windows_session(self):
         self.request("mount")
@@ -458,9 +479,13 @@ class MountLifecycleTests(unittest.TestCase):
         self.service.native.labels.clear()
         self.assertEqual(self.request("status", logon="other")["mount"], "other_session")
         self.assertEqual(self.service.native.labels, {})
+        recovered = MountService(self.root, "test")
+        recovered.native = self.service.native
+        self.service = recovered
         self.assertEqual(self.request("mount")["mount"], "mounted")
         self.assertEqual(read_mapping(self.service.journal), journal)
         self.assertEqual(self.service.native.labels, {journal.explorer_remote: "McClaude"})
+        self.assert_mount_root_metadata(journal)
 
     def test_running_status_reconciles_only_the_current_windows_target(self):
         self.request("mount")
