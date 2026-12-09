@@ -57,7 +57,7 @@ class McclaudeAPI:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
-            resp = self.session.request(method, self._url(path), **kwargs)
+            resp = self.session.request(method, self._url(path), timeout=self.timeout, **kwargs)
         except requests.ConnectionError:
             raise ApiError(0, f"Could not connect to {self.base_url}")
         except requests.Timeout:
@@ -90,6 +90,7 @@ class McclaudeAPI:
                     "Content-Type": "application/octet-stream",
                     "X-Token-Hash": self.token_hash,
                 },
+                timeout=self.timeout,
             )
         except requests.RequestException as exc:
             raise ApiError(0, str(exc))
@@ -116,7 +117,14 @@ class McclaudeAPI:
     def list_servers(self) -> list[dict]:
         """GET /api/servers — list all servers with this token."""
         data = self._request("GET", "/api/servers")
-        return data.get("servers", [])
+        servers = data.get("servers") if isinstance(data, dict) else None
+        if not isinstance(servers, list) or any(
+            not isinstance(server, dict) or not isinstance(server.get("id"), str)
+            or not isinstance(server.get("name"), str)
+            for server in servers
+        ):
+            raise ApiError(502, "The relay returned an invalid server list.")
+        return servers
 
     # ── file operations (via encrypted RPC) ──────────────────────────
 

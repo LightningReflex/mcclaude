@@ -2,7 +2,6 @@
 
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +9,7 @@ from unittest.mock import patch
 
 import tomlkit
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "user-client"))
+import client_test_env
 import installer
 
 

@@ -14,9 +14,16 @@ from config import CONFIG_DIR
 AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
 
 
+class InstallError(Exception):
+    """Installer messages authored by McClaude."""
+
+
 def selected_agents(config: dict) -> list[str]:
     """Keep existing installations on Claude unless the user changes selection."""
-    return [agent for agent in config.get("agents", ["claude"]) if agent in AGENT_NAMES]
+    agents = config.get("agents", ["claude"])
+    if not isinstance(agents, list):
+        return []
+    return [agent for agent in agents if isinstance(agent, str) and agent in AGENT_NAMES]
 
 
 def _get_mcp_js_path() -> Path:
@@ -68,7 +75,7 @@ def _register_codex(command: str, js_path: Path, env: dict, codex_home: str | No
     servers = config.setdefault("mcp_servers", tomlkit.table())
     server = servers.setdefault("mcclaude", tomlkit.table())
     if "url" in server:
-        raise RuntimeError("McClaude already uses HTTP in Codex; remove that registration before installing stdio")
+        raise InstallError("McClaude already uses HTTP in Codex. Remove that registration before installing stdio.")
     server["command"] = command
     server["args"] = [str(js_path)]
     server_env = server.setdefault("env", tomlkit.table())
@@ -78,7 +85,7 @@ def _register_codex(command: str, js_path: Path, env: dict, codex_home: str | No
     registered = written.get("mcp_servers", {}).get("mcclaude", {})
     if (registered.get("command") != command or registered.get("args") != [str(js_path)]
             or any(registered.get("env", {}).get(key) != value for key, value in env.items())):
-        raise RuntimeError("Codex registration could not be verified after saving")
+        raise InstallError("Codex registration could not be verified after saving")
 
 
 def install_mcp_server(token: str, api_url: str, agents: list[str] | None = None,
@@ -90,10 +97,10 @@ def install_mcp_server(token: str, api_url: str, agents: list[str] | None = None
 
     try:
         if not token or not api_url:
-            raise ValueError("Server URL and token are required")
+            raise InstallError("Server URL and token are required")
         command = shutil.which("node")
         if not command:
-            raise RuntimeError("Node.js is missing; install Node.js 20+ and restart McClaude")
+            raise InstallError("Install Node.js 20+ and restart McClaude")
         js_path = _get_mcp_js_path()
         source = _find_mcp_source()
         if source:
@@ -101,9 +108,10 @@ def install_mcp_server(token: str, api_url: str, agents: list[str] | None = None
         elif hasattr(install_mcp_server, "_embedded_js"):
             _atomic_write(js_path, install_mcp_server._embedded_js)
         elif not js_path.exists():
-            raise RuntimeError("MCP bundle not found; run python build.py or use the portable release")
+            raise InstallError("Build the MCP bundle with python build.py or use the portable release")
     except Exception as exc:
-        return {agent: {"ok": False, "message": str(exc)} for agent in agents}
+        message = str(exc) if isinstance(exc, InstallError) else "Could not prepare the MCP bundle."
+        return {agent: {"ok": False, "message": message} for agent in agents}
 
     env = {"MCCLAUDE_URL": api_url, "MCCLAUDE_TOKEN": token}
     results = {}
@@ -118,7 +126,7 @@ def install_mcp_server(token: str, api_url: str, agents: list[str] | None = None
             results[agent] = {"ok": True, "message": "Installed; restart this agent", "config_path": str(path)}
         except Exception as exc:
             # Parser errors can echo source text containing credentials.
-            message = (str(exc) if isinstance(exc, (OSError, RuntimeError))
+            message = (str(exc) if isinstance(exc, InstallError)
                        else "Could not update config; check its format and dependencies (including tomlkit)")
             results[agent] = {"ok": False, "message": message}
     return results

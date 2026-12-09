@@ -1,15 +1,14 @@
 """
 McClaude TUI — Terminal User Interface for managing Minecraft servers.
 
-Replaces the old CLI. Launch with: python -m mcclaude.tui
+Launch the portable client without arguments to open the TUI.
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
-import threading
 import time
+from collections.abc import Callable
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal
@@ -18,12 +17,11 @@ from rich.markup import escape
 from textual.screen import Screen, ModalScreen
 from textual import work
 
-from api import McclaudeAPI, ApiError
-from config import load_config, save_config, CONFIG_FILE
+from api import McclaudeAPI
+from config import ClientConfig, ConfigError, load_config, save_config, CONFIG_FILE
 from installer import AGENT_NAMES, selected_agents, install_mcp_server, _get_mcp_js_path, _find_mcp_source, codex_config_path
-from drive import McclaudeDAVProvider, DAV_PORT, _win_mount, _win_unmount, _ensure_webclient_running
-from wsgidav.wsgidav_app import WsgiDAVApp
-from cheroot.wsgi import Server as CherootServer
+from daemon import daemon_mount, daemon_status, daemon_stop, daemon_unmount, describe_mount
+from mount_service import DaemonError
 
 
 # ── MCP Server Installation ────────────────────────────────────────
@@ -42,7 +40,45 @@ def _checked_agents(screen: Screen) -> list[str]:
 
 def _install_from_config(cfg: dict) -> dict:
     options = {"codex_home": cfg["codex_home"]} if cfg.get("codex_home") else {}
-    return install_mcp_server(cfg["token"], cfg["api_url"], selected_agents(cfg), **options)
+    agents = selected_agents(cfg)
+    token = _setting_text(cfg, "token")
+    try:
+        results = install_mcp_server(token, _setting_text(cfg, "api_url"), agents, **options)
+        if token:
+            for result in results.values():
+                for key in ("message", "config_path"):
+                    if key in result:
+                        result[key] = result[key].replace(token, "[redacted]")
+        return results
+    except Exception:
+        return {agent: {"ok": False, "message": "Could not install the MCP integration."} for agent in agents}
+
+
+def _save_client_choices(url: str, token: str, agents: list[str], codex_home: str) -> dict:
+    try:
+        cfg = ClientConfig(load_config())
+    except ConfigError as exc:
+        if exc.code != "invalid_config":
+            raise
+        cfg = ClientConfig()
+    cfg.update(api_url=url, token=token, agents=agents, codex_home=codex_home)
+    save_config(cfg)
+    return cfg
+
+
+def _ui_config() -> dict:
+    try:
+        return load_config()
+    except ConfigError:
+        return ClientConfig()
+
+
+def _setting_text(cfg: dict, key: str, default: str = "") -> str:
+    value = cfg.get(key)
+    return value if isinstance(value, str) else default
+
+
+_SAVE_ERROR = "[red]Could not securely save McClaude settings. Check the settings file and retry.[/red]"
 
 
 def _notify_installation(app: App, results: dict) -> None:
@@ -79,18 +115,18 @@ class SetupScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        cfg = load_config()
+        cfg = _ui_config()
         with Container(id="setup-box"):
             yield Static("[b]McClaude[/b]", id="setup-title")
             yield Label("Server URL", classes="setup-label")
             yield Input(value="http://localhost:3000", id="url-input", classes="setup-input")
             yield Label("Token (from plugins/McClaude/config.yml)", classes="setup-label")
-            yield Input(placeholder="paste token here", id="token-input", classes="setup-input")
+            yield Input(placeholder="paste token here", password=True, id="token-input", classes="setup-input")
             yield Label("Install integration in", classes="setup-label")
             for agent, name in AGENT_NAMES.items():
                 yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
             yield Label("Codex configuration folder", classes="setup-label")
-            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="setup-input")
+            yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="setup-input")
             yield Static("[dim]Select your agents, then press Connect to install.[/dim]")
             with Horizontal(id="setup-buttons"):
                 yield Button("Connect", classes="btn-primary",id="connect-btn")
@@ -123,20 +159,18 @@ class SetupScreen(Screen):
         try:
             api = McclaudeAPI(url, token)
             servers = api.list_servers()
-        except ApiError as e:
-            self.app.call_from_thread(status.update, f"[red]{e}[/red]")
-            return
-        except Exception as e:
-            self.app.call_from_thread(status.update, f"[red]Connection failed: {e}[/red]")
+        except Exception:
+            self.app.call_from_thread(status.update, "[red]Connection failed. Check the relay URL and token.[/red]")
             return
 
         self.app.call_from_thread(status.update, f"Found {len(servers)} server(s). Installing MCP...")
 
-        cfg = load_config()
-        cfg.update({"api_url": url, "token": token, "agents": agents,
-                    "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
+        try:
+            cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip())
+        except Exception:
+            self.app.call_from_thread(status.update, _SAVE_ERROR)
+            return
         results = _install_from_config(cfg)
-        save_config(cfg)
 
         self.app.call_from_thread(status.update, _installation_status(results))
         self.app.call_from_thread(_notify_installation, self.app, results)
@@ -166,10 +200,9 @@ class MainScreen(Screen):
     #status { dock: bottom; height: auto; min-height: 1; background: $surface; padding: 0 2; }
     """
 
-    _mounted: bool = False
-    _mounting: bool = False
-    _cancelled: bool = False
-    _cheroot: object = None
+    _mount_state = "unmounted"
+    _action_pending = False
+    _quit_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -182,6 +215,8 @@ class MainScreen(Screen):
             yield Button("Repair MCP", id="repair-btn")
             yield Button("Reset", id="reset-btn", classes="btn-pink")
             yield Button("Quit", id="quit-btn", classes="btn-quit")
+            yield Button("Quit & Unmount", id="quit-unmount-btn", classes="btn-quit")
+        yield Static("Checking daemon...", id="mount-status")
         yield Static("Loading...", id="status")
         yield Footer()
 
@@ -189,16 +224,17 @@ class MainScreen(Screen):
         table = self.query_one(DataTable)
         table.add_columns("Name", "Status", "ID")
         self.refresh_servers()
+        self.refresh_daemon()
         self.set_interval(5, self.refresh_servers)
+        self.set_interval(2, self.refresh_daemon)
         self.check_mcp_update()
 
     @work(thread=True)
     def refresh_servers(self) -> None:
-        cfg = load_config()
-        if not cfg or not cfg.get("token"):
-            return
-
         try:
+            cfg = load_config()
+            if not cfg.get("token"):
+                return
             api = McclaudeAPI(cfg["api_url"], cfg["token"])
             servers = api.list_servers()
         except Exception:
@@ -215,169 +251,135 @@ class MainScreen(Screen):
                 st = "[green]online[/green]" if s.get("online") else "[red]offline[/red]"
                 table.add_row(s.get("name", "?"), st, s.get("id", "?")[:12])
 
-            mount = "[green]M:\\ mounted[/green]" if self._mounted else "[dim]not mounted[/dim]"
-            token_preview = cfg["token"][:8] + "..."
-            self.query_one("#status", Static).update(
-                f" {len(servers)} server(s) | {mount} | token: {token_preview}"
-            )
+            self.query_one("#status", Static).update(f"{len(servers)} server(s)")
 
         self.app.call_from_thread(update)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._quit_in_progress:
+            return
         bid = event.button.id
         if bid == "quit-btn":
             self.app.action_quit()
+        elif bid == "quit-unmount-btn":
+            self.app.push_screen(QuitConfirmModal(on_confirm=lambda: self._start_daemon_action("quit")))
         elif bid == "mount-btn":
-            if self._mounted:
-                self._do_unmount()
-                btn = self.query_one("#mount-btn", Button)
-                btn.label = "Mount (M:)"
-                btn.remove_class("btn-yellow")
-                btn.add_class("btn-blue")
-                self.query_one("#status", Static).update("Unmounted.")
-            else:
-                self.do_mount()
+            self._start_daemon_action("unmount" if self._mount_state in {"mounted", "recovery_required"} else "mount")
         elif bid == "refresh-btn":
             self.refresh_servers()
+            self.refresh_daemon()
         elif bid == "settings-btn":
             self.app.push_screen(SettingsScreen())
         elif bid == "repair-btn":
             self.do_repair()
         elif bid == "reset-btn":
-            self._cancelled = True
-            if self._mounted:
-                self._do_unmount()
-            CONFIG_FILE.unlink(missing_ok=True)
+            self._start_daemon_action("reset")
+
+    @work(thread=True)
+    def refresh_daemon(self) -> None:
+        try:
+            status = daemon_status()
+        except (ConfigError, DaemonError, OSError):
+            self.app.call_from_thread(self._show_daemon_error, "Could not read daemon status.")
+        else:
+            self.app.call_from_thread(self._show_daemon_status, status)
+
+    def _show_daemon_error(self, message: str) -> None:
+        if not self._action_pending:
+            self.query_one("#mount-status", Static).update(f"[red]{escape(message)}[/red]")
+
+    def _show_daemon_status(self, status: dict) -> None:
+        if self._action_pending:
+            return
+        self._mount_state = status["mount"]
+        button = self.query_one("#mount-btn", Button)
+        verb = {
+            "mounted": "Unmount", "config_changed": "Remount",
+            "mapping_lost": "Reconnect", "orphaned": "Recover",
+            "recovery_required": "Unmount",
+        }.get(self._mount_state, "Mount")
+        button.label = f"{verb} ({status.get('drive', 'M:')})"
+        button.set_class(self._mount_state == "mounted", "btn-yellow")
+        button.set_class(self._mount_state != "mounted", "btn-blue")
+        button.disabled = self._mount_state in {"unsupported", "other_session", "busy", "draining"}
+        self.query_one("#mount-status", Static).update(
+            f"Daemon {status['daemon']} | {describe_mount(status)}"
+        )
+
+    def _start_daemon_action(self, action: str) -> None:
+        if self._action_pending or self._quit_in_progress:
+            return
+        self._action_pending = True
+        self._quit_in_progress = action == "quit"
+        mount_button = self.query_one("#mount-btn", Button)
+        was_disabled = mount_button.disabled
+        mount_button.disabled = True
+        status = self.query_one("#mount-status", Static)
+        status.update("Working with the daemon...")
+        try:
+            self.manage_daemon(action)
+        except Exception:
+            self._action_pending = self._quit_in_progress = False
+            mount_button.disabled = was_disabled
+            status.update("[red]Could not start the daemon action. Try again.[/red]")
+
+    @work(thread=True)
+    def manage_daemon(self, action: str) -> None:
+        try:
+            if action == "mount":
+                status = daemon_mount()
+            elif action == "unmount":
+                status = daemon_unmount()
+            else:
+                status = daemon_stop()
+                if action == "reset":
+                    CONFIG_FILE.unlink(missing_ok=True)
+        except (ConfigError, DaemonError) as exc:
+            self.app.call_from_thread(self._finish_daemon_action, action, error=str(exc))
+        except OSError:
+            self.app.call_from_thread(self._finish_daemon_action, action, error="Could not access McClaude data.")
+        else:
+            self.app.call_from_thread(self._finish_daemon_action, action, status)
+
+    def _finish_daemon_action(self, action: str, status: dict | None = None, error: str = "") -> None:
+        self._action_pending = False
+        self.query_one("#mount-btn", Button).disabled = False
+        if error:
+            self._quit_in_progress = False
+            self.query_one("#status", Static).update(f"[red]{escape(error)}[/red]")
+            self.refresh_daemon()
+        elif action == "quit":
+            if status["daemon"] != "stopped" or status["mount"] not in {"unmounted", "unsupported"}:
+                self._quit_in_progress = False
+                self._show_daemon_status(status)
+                self.query_one("#status", Static).update(
+                    "[yellow]Shutdown is incomplete. Check status and retry Quit & Unmount.[/yellow]"
+                )
+            elif status.get("webdav") not in {None, "drained"}:
+                self._show_daemon_status(status)
+                warning = (
+                    "WebDAV requests were interrupted during shutdown."
+                    if status["webdav"] == "interrupted" else "WebDAV cleanup did not report completion."
+                )
+                self.app.push_screen(
+                    QuitConfirmModal(warning=f"{warning} Check any file operation that was in progress."),
+                    lambda confirmed: self.app.exit() if confirmed else None,
+                )
+            else:
+                self.app.exit()
+        elif action == "reset":
             try:
                 self.app.uninstall_screen("setup")
             except KeyError:
                 pass
             self.app.install_screen(SetupScreen(), "setup")
             self.app.switch_screen("setup")
-
-    @work(thread=True)
-    def do_mount(self) -> None:
-        # Disable button immediately to prevent spam
-        def disable_mount():
-            self.query_one("#mount-btn", Button).disabled = True
-        self.app.call_from_thread(disable_mount)
-
-        self._mounting = True
-
-        def _re_enable_mount():
-            self._mounting = False
-            def reset_btn():
-                btn = self.query_one("#mount-btn", Button)
-                btn.label = "Mount (M:)"
-                btn.disabled = False
-                btn.remove_class("btn-yellow")
-                btn.add_class("btn-blue")
-            self.app.call_from_thread(reset_btn)
-
-        cfg = load_config()
-        if not cfg:
-            self._set_status("[red]No config found[/red]")
-            _re_enable_mount()
-            return
-
-        self._set_status("Starting WebDAV server...")
-
-        try:
-            api = McclaudeAPI(cfg["api_url"], cfg["token"])
-            servers = api.list_servers()
-            self._set_status(f"Connected ({len(servers)} servers). Starting WebDAV...")
-        except Exception as e:
-            self._set_status(f"[red]Cannot connect to server: {e}[/red]")
-            _re_enable_mount()
-            return
-
-        try:
-            provider = McclaudeDAVProvider(api)
-            dav_config = {
-                "provider_mapping": {"/": provider},
-                "host": "127.0.0.1", "port": DAV_PORT,
-                "verbose": 0, "logging": {"enable": False},
-                "dir_browser": {"enable": False},
-                "http_authenticator": {
-                    "domain_controller": None,
-                    "accept_basic": False,
-                    "accept_digest": False,
-                },
-                "simple_dc": {"user_mapping": {"*": True}},
-            }
-
-            app = WsgiDAVApp(dav_config)
-            self._cheroot = CherootServer(("127.0.0.1", DAV_PORT), app)
-            threading.Thread(target=self._cheroot.start, daemon=True).start()
-            time.sleep(1)
-            self._set_status("WebDAV running. Mounting drive...")
-
-            if self._cancelled:
-                self._cheroot.stop()
-                return
-
-            _ensure_webclient_running()
-            _win_unmount("M")
-            time.sleep(0.3)
-
-            if self._cancelled:
-                self._cheroot.stop()
-                return
-
-            remote = "\\\\127.0.0.1@" + str(DAV_PORT) + "\\DavWWWRoot"
-            err = _win_mount("M", remote)
-
-            if err:
-                self._set_status(f"[red]Mount failed: {err}[/red]")
-                _re_enable_mount()
-                return
-
-            try:
-                import win32com.client
-                shell = win32com.client.Dispatch("Shell.Application")
-                f = shell.NameSpace("M:")
-                if f:
-                    f.Self.Name = "McClaude"
-            except Exception:
-                pass
-
-            self._mounted = True
-            self._mounting = False
-
-            def update_btns():
-                btn = self.query_one("#mount-btn", Button)
-                btn.label = "Unmount (M:)"
-                btn.disabled = False
-                btn.remove_class("btn-blue")
-                btn.add_class("btn-yellow")
-
-            self.app.call_from_thread(update_btns)
-            self._set_status("[green]Drive mounted at M:\\[/green]")
-
-        except Exception as e:
-            self._set_status(f"[red]Mount error: {e}[/red]")
-            _re_enable_mount()
-
-    def _set_status(self, text: str) -> None:
-        """Thread-safe status bar update."""
-        try:
-            self.app.call_from_thread(self.query_one("#status", Static).update, text)
-        except Exception:
-            pass  # screen might be gone
-
-    def _do_unmount(self) -> None:
-        _win_unmount("M")
-        if self._cheroot:
-            try:
-                self._cheroot.stop()
-            except Exception:
-                pass
-            self._cheroot = None
-        self._mounted = False
+        else:
+            self._show_daemon_status(status)
 
     @work(thread=True)
     def do_repair(self) -> None:
-        cfg = load_config()
+        cfg = _ui_config()
         if not cfg:
             return
         status = self.query_one("#status", Static)
@@ -403,13 +405,13 @@ class MainScreen(Screen):
         if source_hash != installed_hash:
             def handle_update(confirmed: bool) -> None:
                 if confirmed:
-                    cfg = load_config()
+                    cfg = _ui_config()
                     if cfg:
                         results = _install_from_config(cfg)
                         self.query_one("#status", Static).update(_installation_status(results))
                         _notify_installation(self.app, results)
                     else:
-                        self._set_status("[red]No config — run setup first[/red]")
+                        self.query_one("#status", Static).update("[red]No config. Run setup first.[/red]")
             self.app.push_screen(UpdateModal(), handle_update)
 
 
@@ -437,18 +439,18 @@ class SettingsScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        cfg = load_config() or {}
+        cfg = _ui_config()
         with Container(id="settings-box"):
             yield Static("[b]Settings[/b]")
             yield Label("Server URL", classes="settings-label")
-            yield Input(value=cfg.get("api_url", "http://localhost:3000"), id="url-input", classes="settings-input")
+            yield Input(value=_setting_text(cfg, "api_url", "http://localhost:3000"), id="url-input", classes="settings-input")
             yield Label("Token", classes="settings-label")
-            yield Input(value=cfg.get("token", ""), id="token-input", classes="settings-input")
+            yield Input(value=_setting_text(cfg, "token"), password=True, id="token-input", classes="settings-input")
             yield Label("Install/update integration in", classes="settings-label")
             for agent, name in AGENT_NAMES.items():
                 yield Checkbox(name, value=agent in selected_agents(cfg), id=f"{agent}-check")
             yield Label("Codex configuration folder", classes="settings-label")
-            yield Input(value=str(codex_config_path(cfg.get("codex_home")).parent), id="codex-home-input", classes="settings-input")
+            yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="settings-input")
             yield Static("[dim]Unchecking stops config updates; existing integrations stay installed.[/dim]")
             with Horizontal(id="settings-buttons"):
                 yield Button("Save & Install", classes="btn-primary",id="save-btn")
@@ -466,10 +468,11 @@ class SettingsScreen(Screen):
             if not url or not token or not agents:
                 status.update("[red]Enter URL and token and select at least one agent[/red]")
                 return
-            cfg = load_config()
-            cfg.update({"api_url": url, "token": token, "agents": agents,
-                        "codex_home": self.query_one("#codex-home-input", Input).value.strip()})
-            save_config(cfg)
+            try:
+                cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip())
+            except Exception:
+                status.update(_SAVE_ERROR)
+                return
             results = _install_from_config(cfg)
             status.update(_installation_status(results))
             _notify_installation(self.app, results)
@@ -510,7 +513,7 @@ class UpdateModal(ModalScreen[bool]):
 
 
 class QuitConfirmModal(ModalScreen[bool]):
-    """Confirmation dialog before quitting with drive mounted."""
+    """Confirm shutdown or acknowledge an unfinished WebDAV drain."""
 
     CSS = """
     QuitConfirmModal {
@@ -534,19 +537,34 @@ class QuitConfirmModal(ModalScreen[bool]):
     }
     """
 
+    def __init__(self, *, on_confirm: Callable[[], None] | None = None, warning: str | None = None):
+        super().__init__()
+        self._on_confirm = on_confirm
+        self.warning = warning
+
     def compose(self) -> ComposeResult:
         with Container(id="quit-dialog"):
-            yield Static("[b]Drive is active[/b]")
-            yield Static("Quitting will unmount the drive and cancel any pending operations.")
-            with Horizontal(id="quit-buttons"):
-                yield Button("Quit & Unmount", classes="btn-quit",id="confirm-quit")
-                yield Button("Cancel", id="cancel-quit")
+            if self.warning:
+                yield Static("[b]Daemon stopped[/b]")
+                yield Static(self.warning, id="shutdown-warning")
+                yield Button("Close Dashboard", classes="btn-quit", id="close-after-shutdown")
+            else:
+                yield Static("[b]Stop McClaude?[/b]")
+                yield Static("This unmounts the drive, stops the daemon, and closes the dashboard.")
+                with Horizontal(id="quit-buttons"):
+                    yield Button("Quit & Unmount", classes="btn-quit", id="confirm-quit")
+                    yield Button("Cancel", id="cancel-quit")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "confirm-quit":
-            self.dismiss(True)
+        if self.warning:
+            if event.button.id == "close-after-shutdown":
+                self.dismiss(True)
         else:
-            self.dismiss(False)
+            confirmed = event.button.id == "confirm-quit"
+            if confirmed and self._on_confirm is not None:
+                # Arm the dashboard's quit guard before Textual pops the modal.
+                self._on_confirm()
+            self.dismiss(confirmed)
 
 
 class McclaudeApp(App):
@@ -646,8 +664,8 @@ class McclaudeApp(App):
     """
 
     def on_mount(self) -> None:
-        cfg = load_config()
-        if cfg and cfg.get("token"):
+        cfg = _ui_config()
+        if _setting_text(cfg, "token"):
             self.install_screen(MainScreen(), "main")
             self.push_screen("main")
         else:
@@ -655,22 +673,10 @@ class McclaudeApp(App):
             self.push_screen("setup")
 
     def action_quit(self) -> None:
-        busy = any(
-            isinstance(s, MainScreen) and (s._mounted or s._mounting)
-            for s in self.screen_stack
-        )
-        if busy:
-            def handle_result(confirmed: bool) -> None:
-                if confirmed:
-                    for s in self.screen_stack:
-                        if isinstance(s, MainScreen):
-                            s._cancelled = True
-                            if s._mounted:
-                                s._do_unmount()
-                    self.exit()
-            self.push_screen(QuitConfirmModal(), handle_result)
-        else:
-            self.exit()
+        # Priority quit bindings still reach the app with a modal open.
+        if any(isinstance(screen, MainScreen) and screen._quit_in_progress for screen in self.screen_stack):
+            return
+        self.exit()
 
 
 def main():

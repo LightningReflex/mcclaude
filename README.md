@@ -63,7 +63,7 @@ The four script-management tools require Skript **2.17.2**. All five tools take 
 
 ## Prerequisites
 
-- **Windows** for the user client. The drive-mount layer uses Windows-only APIs (`WNetAddConnection2W`). The MCP server, intermediate server, and Minecraft plugin all run anywhere; only the local mount on the developer's machine is Windows-restricted.
+- **Windows** for native drive mounting. The client dashboard and daemon controls also run on Linux and macOS. The MCP server, intermediate server, and Minecraft plugin run independently of the local mount.
 - **Java 21+** to build and run the Minecraft plugin.
 - **Paper 1.21+** as the server platform.
 - **Node.js 20+** to build and run the intermediate server and MCP server.
@@ -120,11 +120,33 @@ Other agents' registrations and unrelated settings are preserved. Both registrat
 
 **Settings** remembers your selection. Press **Save & Install** to apply it; checking a box alone does not install anything. Saving settings, repairing, and accepting MCP updates applies to the selected agents. The **Codex configuration folder** defaults to the inherited `CODEX_HOME` or `~/.codex`, and can be changed to match the Codex client you use. IDEs such as Air may set their own private `CODEX_HOME`; choose your normal `~/.codex` for a standalone Codex client. The chosen folder is remembered, and installation confirms the configuration file written. Older McClaude configurations default to Claude Code. Unchecking an agent does not uninstall its existing registration; it stops updating that agent's configuration. Remove the `mcclaude` entry in that agent if you want to uninstall it. **Reset** resets McClaude's local settings, not agent registrations.
 
-Restart the selected agents after installation or updates. Use **Mount** to map the live server filesystem to `M:\`, then open `M:\<server-name>` as your agent's working folder so its server instructions are discovered. Keep McClaude running while editing. If you start from the drive root, read the target server's instruction file before working there.
+Restart the selected agents after installation or updates. Use **Mount** to map the live server filesystem to `M:\`, then open `M:\<server-name>` as your agent's working folder so its server instructions are discovered. **Quit** or **q** closes the dashboard and leaves the daemon and drive running. Reopen the dashboard to see the same daemon and mount. **Quit & Unmount** unmaps the drive and stops the daemon. If you start from the drive root, read the target server's instruction file before working there.
 
 For Codex, use native Windows execution and allow the mounted server folder under your chosen permissions. If tools connect but files are inaccessible, check whether the Codex execution environment can see the mounted drive; registering MCP does not grant filesystem access. WSL/remote hosts require their own mount and configuration and are not covered by this Windows client. For scripted `codex exec` runs on the non-Git mounted folder, use `--skip-git-repo-check`.
 
 To rebuild the bundle yourself: `python build.py` from the repo root.
+
+#### Headless control
+
+After setup, use the same portable script from a terminal or automation.
+
+```powershell
+python mcclaude.py daemon start
+python mcclaude.py mount
+python mcclaude.py daemon status --json
+python mcclaude.py unmount
+python mcclaude.py daemon stop
+```
+
+`daemon start` starts the per-user daemon without mounting. `mount` starts it when needed, checks that the saved relay can list servers, and applies the saved mount settings. If the relay check fails, the daemon preserves any existing drive. `unmount` leaves the daemon running. `daemon stop` unmounts and waits for shutdown, including when a previous daemon crashed and left a mapping. The installed MCP integrations keep their own relay connections through their host agents.
+
+The Windows defaults are `M:` and loopback WebDAV port `8766`. The McClaude `config.json` accepts optional `drive_letter` and `dav_port` settings. If the letter or port is occupied, choose a free value. A saved relay change appears as `config_changed` in status until you run `mount` or choose **Remount**. Run `mount` again to recover a missing mapping or reconnect a mapping left by a daemon crash. Mappings are temporary for the Windows logon session. After logout or restart, launch McClaude and mount again. Start it from the same Windows logon and elevation context as the agent that needs the drive.
+
+All commands accept `--json`. Status reports the daemon, mapping, and relay states. `relay: ready` includes the server count, which can be zero. `relay: unavailable` can accompany a drive that is still mapped. After a successful native unmount, `mount: draining` means WebDAV is finishing previous requests in the background. Stop allows a bounded grace period and reports `webdav: interrupted` if the drain does not finish before shutdown. Close open drive files if Windows refuses to unmap it.
+
+An error reports `ok: false`, a stable `code`, and a message. Exit codes are 0 for success, 1 for other operating errors, 2 for command syntax, 3 for missing or invalid settings, 4 for unsupported mounting, 5 for drive or port conflicts, 6 for busy, draining, or session mismatch, 7 for timeouts or an operation still in progress, and 8 for an unavailable relay. Check status after a timeout before retrying.
+
+For isolated tests or disposable profiles, set `MCCLAUDE_CONFIG_DIR` to a separate private directory before launching any client command. Windows stores default daemon state under `%LOCALAPPDATA%/mcclaude/runtime`.
 
 ## Architecture
 
@@ -159,13 +181,14 @@ Everything between the user client / MCP server and the Minecraft plugin is end-
 | `minecraft-plugin/` | Java 21 (Paper 1.21+) | Plugin that runs on the MC server. Captures console, executes commands, serves files, evaluates Skript |
 | `intermediate-server/` | TypeScript / Node.js | Stateless blind relay. Routes encrypted RPC requests between clients and plugins |
 | `mcp-server/` | TypeScript / Node.js | MCP server that exposes tools to Claude Code and Codex over stdio |
-| `user-client/` | Python (Textual TUI) | Setup TUI + WebDAV provider that mounts the server filesystem as a Windows drive |
+| `user-client/` | Python (Textual TUI) | Setup dashboard, headless CLI and daemon, and WebDAV provider for the Windows drive |
 | `build.py` | Python | Bundles everything into a single portable `dist/mcclaude.py` |
 
 ## Security model
 
 - The user types a token once; the client stores it in `%APPDATA%/mcclaude/config.json`
 - Clients send `SHA-256(token)` as `X-Token-Hash` to authenticate with the relay, so the raw token never leaves the user's machine
+- The daemon binds its control socket to loopback and authenticates each request using a separate per-instance credential in private local state. WebDAV also binds to loopback and uses a private, randomly named share for the Windows drive.
 - The encryption key is derived from `SHA-256(token)`. The Minecraft plugin holds the same token in its config, so both sides can encrypt/decrypt
 - The intermediate server stores nothing. It routes opaque encrypted blobs by token hash
 
@@ -187,6 +210,9 @@ python build.py
 # Install client dependencies and run its tests (Windows)
 pip install -r dist/requirements.txt
 python -m unittest discover -s tests -v
+
+# Test the built daemon and dashboard with an isolated Windows drive and test relay
+python tests/smoke_headless_client.py
 ```
 
 For the real Skript runtime smoke test, build the plugin and fixture with

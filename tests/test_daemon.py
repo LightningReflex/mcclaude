@@ -1,0 +1,685 @@
+"""Headless client lifecycle, authentication and mount-state regressions."""
+
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
+from dataclasses import asdict
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from client_test_env import CLIENT
+
+import config
+import daemon
+from config import private_directory, write_private_json
+from mount_service import DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive, read_mapping, wait_dav_drains
+from smoke_headless_client import fixture_handler
+
+
+class DaemonLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="mcclaude-daemon-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.env = {**os.environ, "MCCLAUDE_CONFIG_DIR": str(self.root)}
+        self.runtime = self.root / "runtime"
+        self.token = secrets.token_hex(24)
+        write_private_json(self.root / "config.json", {
+            "api_url": "http://127.0.0.1:1", "token": self.token,
+        })
+        self.addCleanup(self.cli, "daemon", "stop")
+
+    def cli(self, *args, exit_code=0):
+        command = [sys.executable, str(CLIENT / "cli.py"), *args, "--json"]
+        response = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertNotIn(self.token, repr(command))
+        self.assertNotIn(self.token, response.stdout + response.stderr)
+        self.assertEqual(response.returncode, exit_code, response.stderr or response.stdout)
+        self.assertEqual(response.stderr, "")
+        return json.loads(response.stdout)
+
+    def test_start_status_concurrent_starts_and_idempotent_stop(self):
+        self.assertEqual(self.cli("daemon", "status")["daemon"], "stopped")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: self.cli("daemon", "start"), range(6)))
+        pids = {result["pid"] for result in results}
+        self.assertEqual(len(pids), 1)
+        self.assertTrue(all(result["configured"] for result in results))
+        self.assertEqual(self.cli("daemon", "status")["pid"], pids.pop())
+        self.assertEqual(self.cli("daemon", "stop")["daemon"], "stopped")
+        self.assertEqual(self.cli("daemon", "stop")["daemon"], "stopped")
+        self.assertFalse((self.runtime / "endpoint.json").exists())
+
+    def test_stale_pid_and_wrong_process_are_ignored(self):
+        private_directory(self.runtime)
+        # A stale PID can now identify a different, live Python process.
+        innocent = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"], env=self.env,
+        )
+        self.addCleanup(innocent.wait, 5)
+        self.addCleanup(innocent.terminate)
+        with socket.socket() as impostor:
+            impostor.bind(("127.0.0.1", 0))
+            impostor.listen()
+            write_private_json(self.runtime / "endpoint.json", {
+                "pid": innocent.pid, "protocol": 1,
+                "port": impostor.getsockname()[1], "key": secrets.token_hex(32),
+            })
+            (self.runtime / "owner.lock").touch()
+            self.assertEqual(self.cli("daemon", "stop")["daemon"], "stopped")
+            self.assertIsNone(innocent.poll())
+            running = self.cli("daemon", "start")
+            self.assertNotEqual(running["pid"], innocent.pid)
+            self.cli("daemon", "stop")
+            self.assertIsNone(innocent.poll())
+
+    def test_stop_timeout_keeps_owner_and_rejects_impostor(self):
+        private_directory(self.runtime)
+        with daemon.DaemonLock(self.runtime / "owner.lock") as owner, socket.socket() as listener:
+            self.assertTrue(owner.acquire())
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            write_private_json(self.runtime / "endpoint.json", {
+                "pid": os.getpid(), "protocol": 1,
+                "port": listener.getsockname()[1], "key": secrets.token_hex(32),
+            })
+            with patch.object(daemon, "DAEMON_RUNTIME", self.runtime), patch.object(daemon, "STOP_TIMEOUT", 0.15):
+                started = time.monotonic()
+                with self.assertRaisesRegex(DaemonError, "timed out") as failure:
+                    daemon.daemon_stop()
+                self.assertEqual(failure.exception.code, "shutdown_timeout")
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertTrue(daemon._daemon_running())
+            self.assertTrue((self.runtime / "endpoint.json").exists())
+
+    def test_control_rejects_bad_authentication_and_stays_usable(self):
+        self.cli("daemon", "start")
+        endpoint = json.loads((self.runtime / "endpoint.json").read_text(encoding="utf-8"))
+        with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=2) as sock:
+            key = bytes.fromhex(endpoint["key"])
+            hello = daemon._read_frame(sock, key, b"hello", time.monotonic() + 2)
+            nonce = bytes.fromhex(hello["nonce"])
+            sock.sendall(daemon._encode_frame(bytes(32), b"request" + nonce, {
+                "action": "stop", "deadline": time.monotonic() + 2,
+            }))
+            self.assertEqual(sock.recv(1), b"")
+        self.assertEqual(self.cli("daemon", "status")["daemon"], "running")
+
+    def test_idle_unauthenticated_connections_time_out(self):
+        self.cli("daemon", "start")
+        endpoint = json.loads((self.runtime / "endpoint.json").read_text(encoding="utf-8"))
+        with ExitStack() as stack:
+            address = ("127.0.0.1", endpoint["port"])
+            sockets = [stack.enter_context(socket.create_connection(address, timeout=1)) for _ in range(16)]
+            for sock in sockets:
+                # Read and discard the challenge, leaving the connection unauthenticated.
+                key = bytes.fromhex(endpoint["key"])
+                daemon._read_frame(sock, key, b"hello", time.monotonic() + 1)
+            for sock in sockets:
+                self.assertEqual(sock.recv(1), b"")
+            self.assertEqual(self.cli("daemon", "status")["daemon"], "running")
+
+    def test_crashed_process_releases_ownership_and_stale_endpoint_is_replaced(self):
+        process = subprocess.Popen(
+            [sys.executable, str(CLIENT / "cli.py"), "_serve"], env=self.env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 8
+            while not (self.runtime / "endpoint.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.cli("daemon", "status")["pid"], process.pid)
+        finally:
+            process.kill()  # This is the child owned by the test.
+            process.wait(timeout=5)
+        self.assertTrue((self.runtime / "endpoint.json").exists())
+        self.assertEqual(self.cli("daemon", "status")["daemon"], "stopped")
+        self.assertNotEqual(self.cli("daemon", "start")["pid"], process.pid)
+
+    def test_startup_timeout_is_bounded_and_leaves_existing_owner_alone(self):
+        private_directory(self.runtime)
+        with daemon.DaemonLock(self.runtime / "owner.lock") as owner:
+            self.assertTrue(owner.acquire())
+            with patch.object(daemon, "protect_config"), patch.object(daemon, "load_config"), \
+                    patch.object(daemon, "DAEMON_RUNTIME", self.runtime), \
+                    patch.object(daemon, "START_TIMEOUT", 0.15), patch.object(daemon.subprocess, "Popen") as spawn:
+                with self.assertRaises(DaemonError) as failure:
+                    daemon.daemon_start()
+                self.assertEqual(failure.exception.code, "startup_timeout")
+                spawn.assert_not_called()
+
+    def test_private_endpoint_permissions_and_credential_separation(self):
+        result = self.cli("daemon", "start")
+        endpoint = self.runtime / "endpoint.json"
+        self.assertNotIn(self.token, endpoint.read_text(encoding="utf-8"))
+        if sys.platform == "win32":
+            import win32api
+            import win32security
+
+            handle = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+            try:
+                sid = win32security.GetTokenInformation(handle, win32security.TokenUser)[0]
+            finally:
+                handle.Close()
+            acl = win32security.GetNamedSecurityInfo(
+                str(endpoint), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION,
+            ).GetSecurityDescriptorDacl()
+            self.assertEqual(acl.GetAceCount(), 1)
+            self.assertEqual(acl.GetAce(0)[-1], sid)
+            processes = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={result['pid']}').CommandLine"],
+                check=True, capture_output=True, text=True, timeout=10,
+            )
+            self.assertIn("_serve", processes.stdout)
+            self.assertNotIn(self.token, processes.stdout)
+        else:
+            self.assertEqual(self.runtime.stat().st_mode & 0o077, 0)
+            self.assertEqual(endpoint.stat().st_mode & 0o077, 0)
+
+    def test_bad_config_bytes_are_reported_as_json_with_no_traceback(self):
+        path = self.root / "config.json"
+        original = path.read_bytes()
+        try:
+            path.write_bytes(b'{"token":"' + self.token.encode() + b'\xff"}')
+            for args in (("daemon", "status"), ("daemon", "start"), ("daemon", "stop")):
+                self.assertEqual(self.cli(*args, exit_code=3)["code"], "invalid_config")
+            if sys.platform == "win32":
+                for command in ("mount", "unmount"):
+                    self.assertEqual(self.cli(command, exit_code=3)["code"], "invalid_config")
+            with patch.object(config, "CONFIG_FILE", path):
+                with self.assertRaises(config.ConfigError) as error:
+                    config.load_config()
+                self.assertIsNone(error.exception.__context__)
+                self.assertNotIn(self.token, repr(error.exception))
+        finally:
+            path.write_bytes(original)
+
+    def test_stop_waits_for_start_lifecycle_lock_before_deciding_stopped(self):
+        private_directory(self.runtime)
+        with daemon.DaemonLock(self.runtime / "lifecycle.lock") as lifecycle:
+            self.assertTrue(lifecycle.acquire())
+            with patch.object(daemon, "DAEMON_RUNTIME", self.runtime), patch.object(daemon, "STOP_TIMEOUT", 0.1), \
+                    patch.object(daemon, "_daemon_running") as running:
+                with self.assertRaises(DaemonError) as outcome:
+                    daemon.daemon_stop()
+                self.assertEqual(outcome.exception.code, "busy")
+                running.assert_not_called()
+
+    def test_start_rejects_hardlinked_credentials(self):
+        path = self.root / "config.json"
+        alias = self.root / "alias"
+        try:
+            os.link(path, alias)
+        except OSError:
+            self.skipTest("Test filesystem does not support hard links")
+        self.assertEqual(self.cli("daemon", "start", exit_code=1)["code"], "data_access")
+        self.assertTrue(alias.samefile(path))
+
+    @unittest.skipUnless(sys.platform == "win32", "Native Windows mapping recovery")
+    def test_stop_fails_closed_for_an_unreadable_orphan_journal(self):
+        path = self.runtime / f"mapping-{daemon.windows_logon()}.json"
+        private_directory(self.runtime)
+        path.write_text("invalid journal", encoding="utf-8")
+        try:
+            self.assertEqual(self.cli("daemon", "status")["mount"], "recovery_required")
+            self.assertEqual(self.cli("daemon", "stop", exit_code=1)["code"], "mapping_state_invalid")
+        finally:
+            path.unlink()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ACLs")
+    def test_start_tightens_explicit_acl_and_save_keeps_a_protected_user_only_file(self):
+        import ntsecuritycon
+        import win32security
+
+        path = self.root / "config.json"
+        sid, _ = config._windows_security(False)
+        object_type = win32security.SE_FILE_OBJECT
+        security_fields = win32security.DACL_SECURITY_INFORMATION | win32security.OWNER_SECURITY_INFORMATION
+
+        def inject_broad_ace():
+            descriptor = win32security.GetNamedSecurityInfo(str(path), object_type, security_fields)
+            acl = descriptor.GetSecurityDescriptorDacl()
+            acl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_GENERIC_READ,
+                                    win32security.CreateWellKnownSid(win32security.WinWorldSid))
+            win32security.SetNamedSecurityInfo(
+                str(path), object_type,
+                win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, acl, None,
+            )
+
+        def verify():
+            descriptor = win32security.GetNamedSecurityInfo(str(path), object_type, security_fields)
+            self.assertEqual(descriptor.GetSecurityDescriptorOwner(), sid)
+            self.assertTrue(descriptor.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED)
+            acl = descriptor.GetSecurityDescriptorDacl()
+            self.assertEqual(acl.GetAceCount(), 1)
+            self.assertEqual(acl.GetAce(0)[-1], sid)
+
+        inject_broad_ace()
+        self.cli("daemon", "start")
+        verify()
+        inject_broad_ace()
+        with patch.object(config, "CONFIG_DIR", self.root), patch.object(config, "CONFIG_FILE", path):
+            config.save_config({"token": self.token})
+        verify()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ACLs")
+    def test_windows_creation_assigns_token_user_with_protected_acl(self):
+        import win32api
+        import win32security
+
+        handle = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+        try:
+            user = win32security.GetTokenInformation(handle, win32security.TokenUser)
+        finally:
+            handle.Close()
+        admin = win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid)
+        token = Mock()
+        with patch.object(win32security, "OpenProcessToken", return_value=token), \
+                patch.object(win32security, "GetTokenInformation", side_effect=lambda _, kind:
+                             user if kind == win32security.TokenUser else admin) as metadata:
+            _, attrs = config._windows_security(True)
+        metadata.assert_called_once_with(token, win32security.TokenUser)
+        self.assertEqual(attrs.SECURITY_DESCRIPTOR.GetSecurityDescriptorOwner(), user[0])
+        self.assertTrue(attrs.SECURITY_DESCRIPTOR.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED)
+        private_directory(self.runtime)
+        real = win32security.GetNamedSecurityInfo(str(self.runtime), win32security.SE_FILE_OBJECT,
+                                                win32security.OWNER_SECURITY_INFORMATION)
+        self.assertEqual(real.GetSecurityDescriptorOwner(), user[0])
+
+    @unittest.skipIf(sys.platform == "win32", "Native Windows drives are supported")
+    def test_platform_can_start_and_stop_but_cannot_mount(self):
+        self.assertEqual(self.cli("daemon", "start")["mount"], "unsupported")
+        self.assertEqual(self.cli("mount", exit_code=4)["code"], "unsupported_platform")
+        self.assertEqual(self.cli("unmount", exit_code=4)["code"], "unsupported_platform")
+        self.assertEqual(self.cli("daemon", "stop")["daemon"], "stopped")
+
+
+class FakeDrive:
+    def __init__(self):
+        self.targets = {}
+        self.cancelled = []
+
+    def target(self, drive):
+        return self.targets.get(drive, "")
+
+    def mount(self, mapping):
+        self.targets[mapping.drive] = mapping.remote
+
+    def unmount(self, mapping):
+        self.cancelled.append(mapping.drive)
+        self.targets.pop(mapping.drive)
+
+
+class RelayReadinessTests(unittest.TestCase):
+    def test_expired_trickling_probe_allows_immediate_healthy_config_retry(self):
+        reached = threading.Event()
+        disconnected = threading.Event()
+        release = threading.Event()
+
+        class Trickle(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "4096")
+                self.end_headers()
+                reached.set()
+                try:
+                    while not release.wait(0.1):
+                        self.wfile.write(b"x")
+                except OSError:
+                    disconnected.set()
+
+            def log_message(self, *_):
+                pass
+
+        class Healthy(Trickle):
+            def do_GET(self):
+                body = b'{"servers":[]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory() as root, \
+                ThreadingHTTPServer(("127.0.0.1", 0), Trickle) as slow, \
+                ThreadingHTTPServer(("127.0.0.1", 0), Healthy) as healthy:
+            for relay in (slow, healthy):
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+            service = MountService(Path(root), "test")
+            token = secrets.token_hex(16)
+            settings = MountConfig("Z", 8766, f"http://127.0.0.1:{slow.server_port}", token)
+            try:
+                with self.assertRaises(DaemonError) as timeout:
+                    service._require_relay(settings)
+                self.assertEqual(timeout.exception.code, "relay_timeout")
+                self.assertTrue(reached.is_set())
+                expired = service.relay_check
+                corrected = MountConfig("Z", 8766, f"http://127.0.0.1:{healthy.server_port}", token)
+                self.assertEqual(service._require_relay(corrected).servers, 0)
+                self.assertTrue(expired.done.is_set())
+                self.assertTrue(disconnected.wait(2), "The timed-out HTTP connection survived the probe.")
+            finally:
+                release.set()
+                slow.shutdown()
+                healthy.shutdown()
+
+
+class MountLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="mcclaude-mount-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 0))
+            self.port = port.getsockname()[1]
+        self.saved = MountConfig("Z", self.port, "http://127.0.0.1:1", "test-token")
+        config_stub = patch("mount_service.saved_mount_settings", side_effect=lambda: self.saved)
+        config_stub.start()
+        self.addCleanup(config_stub.stop)
+        self.service = MountService(self.root, "test")
+        self.service.native = FakeDrive()
+        readiness = patch.object(RelayCheck, "run", lambda check: (setattr(check, "servers", 0), check.done.set()))
+        readiness.start()
+        self.addCleanup(readiness.stop)
+        self.addCleanup(self.clean_mount)
+
+    def clean_mount(self):
+        self.service.unmount()
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+
+    def test_mount_is_idempotent_and_remount_recovers_lost_mapping(self):
+        self.service.mount()
+        journal = read_mapping(self.service.journal)
+        self.assertEqual(self.service.status(True)["mount"], "mounted")
+        self.service.mount()
+        self.assertEqual(read_mapping(self.service.journal), journal)
+        self.service.native.targets.clear()
+        self.assertEqual(self.service.status(True)["mount"], "mapping_lost")
+        self.service.mount()
+        self.assertEqual(read_mapping(self.service.journal), journal)
+        self.service.unmount()
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+        self.assertEqual(self.service.status(True)["mount"], "unmounted")
+        self.service.mount()
+        self.assertEqual(self.service.status(True)["mount"], "mounted")
+
+    def test_crash_recovery_adopts_only_matching_journal_and_windows_session(self):
+        self.service.mount()
+        journal = read_mapping(self.service.journal)
+        self.service._stop_dav()  # A crash can leave the Windows mapping in place.
+        self.assertTrue(wait_dav_drains(tuple(self.service.drains), time.monotonic() + 5))
+        self.assertEqual(self.service.status(True)["mount"], "orphaned")
+        self.assertEqual(self.service.status(False)["mount"], "other_session")
+        self.service.mount()
+        self.assertEqual(self.service.status(True)["mount"], "mounted")
+        self.assertEqual(read_mapping(self.service.journal), journal)
+
+    def test_config_change_keeps_mapping_until_reapplied(self):
+        self.service.mount()
+        journal = read_mapping(self.service.journal)
+        server = self.service.server
+        self.saved = MountConfig("Z", self.port, "http://127.0.0.1:2", "new-token")
+        self.assertEqual(self.service.status(True)["mount"], "config_changed")
+        self.service.mount()
+        self.assertIs(self.service.server, server)
+        self.assertEqual(read_mapping(self.service.journal), journal)
+        self.assertEqual(self.service.active_settings, self.saved)
+        self.assertEqual(self.service.native.cancelled, [])
+
+    def test_mount_refuses_conflicts_without_unmapping_other_drives(self):
+        native = self.service.native
+        native.targets["Z"] = r"\\other\share"
+        with self.assertRaises(DaemonError) as error:
+            self.service.mount()
+        self.assertEqual(error.exception.code, "drive_conflict")
+        self.assertEqual(native.cancelled, [])
+        native.targets.clear()
+        self.service.mount()
+        native.targets["Z"] = r"\\other\share"
+        self.assertEqual(self.service.status(True)["mount"], "drive_conflict")
+        self.service.unmount()
+        self.assertTrue(native.targets["Z"])
+        self.assertEqual(native.cancelled, [])
+
+    def test_occupied_new_port_leaves_existing_mount_available(self):
+        self.service.mount()
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            self.saved = MountConfig("Z", occupied.getsockname()[1], "http://127.0.0.1:1", "test-token")
+            with self.assertRaises(DaemonError) as error:
+                self.service.mount()
+            self.assertEqual(error.exception.code, "port_unavailable")
+        self.assertEqual(self.service.status(True)["mount"], "config_changed")
+        self.assertEqual(self.service.status(True)["dav_port"], self.port)
+        self.assertEqual(self.service.native.cancelled, [])
+
+    def test_unsupported_mount_message(self):
+        self.service.native = None
+        self.assertEqual(self.service.status(True)["mount"], "unsupported")
+        with self.assertRaises(DaemonError) as error:
+            self.service.mount()
+        self.assertEqual(error.exception.code, "unsupported_platform")
+        self.assertIn("only on Windows", str(error.exception))
+
+    def test_daemon_exit_has_a_bounded_webdav_drain(self):
+        with daemon.ControlServer(self.root, "test") as control:
+            control.mount_service = self.service
+            release = threading.Event()
+            self.service.server = Mock()
+            self.service.server.stop.side_effect = release.wait
+            self.addCleanup(release.set)
+            try:
+                with patch.object(daemon, "DAV_SHUTDOWN_GRACE", 0.1):
+                    start = time.monotonic()
+                    reply, _ = control.dispatch({"action": "unmount", "logon": "test", "deadline": start + 2})
+                    self.assertEqual(reply["mount"], "draining")
+                    self.assertLess(time.monotonic() - start, 1)
+                    reply, _ = control.dispatch({"action": "status", "logon": "test", "deadline": start + 2})
+                    self.assertEqual(reply["mount"], "draining")
+                    reply, _ = control.dispatch({"action": "mount", "logon": "test", "deadline": start + 2})
+                    self.assertEqual(reply["code"], "webdav_draining")
+                    reply, stopping = control.dispatch({"action": "stop", "logon": "test", "deadline": start + 2})
+                    self.assertTrue(stopping)
+                    self.assertEqual(reply["webdav"], "interrupted")
+                    control.stop_ack.set()
+                    self.assertTrue(control.stopped.wait(1))
+            finally:
+                release.set()
+
+    def test_late_replacement_failures_preserve_previous_mapping_and_journal(self):
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        native = self.service.native
+        real_mount = native.mount
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            other_port = available.getsockname()[1]
+        for drive, port in (("Y", self.port), ("Z", other_port)):
+            self.saved = MountConfig(drive, port, self.saved.url, self.saved.token)
+
+            def mount(mapping):
+                if mapping != original:
+                    raise DaemonError("mount_failed", "Fixture mapping failure")
+                real_mount(mapping)
+
+            with self.subTest(drive=drive), patch.object(native, "mount", side_effect=mount):
+                with self.assertRaises(DaemonError) as error:
+                    self.service.mount()
+                self.assertEqual(error.exception.code, "mount_failed")
+                self.assertEqual(native.target("Z"), original.remote)
+                self.assertEqual(read_mapping(self.service.journal), original)
+                self.assertFalse(self.service.pending.exists())
+
+    def test_dav_lock_refresh_survives_failed_same_port_replacement(self):
+        relay = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), fixture_handler(self.saved.token)))
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.shutdown)
+        self.saved = MountConfig("Z", self.port, f"http://127.0.0.1:{relay.server_port}", self.saved.token)
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        original_path = f"/{original.share}/Fixture/example.txt"
+
+        def dav(method, path, body=None, headers=None):
+            connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                connection.request(method, path, body=body, headers=headers or {})
+                response = connection.getresponse()
+                response.read()
+                return response.status, response.getheader("Lock-Token")
+            finally:
+                connection.close()
+
+        body = (b'<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>'
+                b'<D:locktype><D:write/></D:locktype><D:owner>test</D:owner></D:lockinfo>')
+        status, lock = dav("LOCK", original_path, body, {"Content-Type": "application/xml", "Timeout": "Second-60"})
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(lock)
+        refresh = {"If": f"({lock})", "Timeout": "Second-60"}
+        self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+
+        candidates = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def fail_mount(mapping):
+            candidates.append(mapping)
+            started.set()
+            release.wait(10)
+            raise DaemonError("mount_failed", "Fixture mapping failure")
+
+        self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
+        try:
+            with patch.object(self.service.native, "mount", side_effect=fail_mount), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(self.service.mount)
+                try:
+                    self.assertTrue(started.wait(5))
+                    candidate_path = f"/{candidates[0].share}/Fixture/example.txt"
+                    self.assertEqual(dav("PROPFIND", candidate_path, headers={"Depth": "0"})[0], 207)
+                    self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+                finally:
+                    release.set()
+                with self.assertRaises(DaemonError) as failure:
+                    result.result(timeout=5)
+                self.assertEqual(failure.exception.code, "mount_failed")
+            self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+        finally:
+            with suppress(OSError):
+                dav("UNLOCK", original_path, headers={"Lock-Token": lock})
+
+    def test_failed_journal_commit_restores_original_mount(self):
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
+
+        def persist(path, value):
+            if path == self.service.journal:
+                raise OSError("fixture commit failure")
+            write_private_json(path, value)
+
+        with patch("mount_service.write_private_json", side_effect=persist):
+            with self.assertRaises(OSError):
+                self.service.mount()
+        self.assertEqual(read_mapping(self.service.journal), original)
+        self.assertEqual(self.service.native.target("Z"), original.remote)
+        self.assertFalse(self.service.native.target("Y"))
+        self.assertFalse(self.service.pending.exists())
+
+    def test_unmount_cleans_both_intents_after_interrupted_replacement(self):
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        candidate = Mapping("Y", original.port, "mc-" + secrets.token_hex(16))
+        write_private_json(self.service.pending, asdict(candidate))
+        self.service.native.mount(candidate)
+        self.assertEqual(self.service.status(True)["mount"], "recovery_required")
+        self.service.unmount()
+        self.assertEqual(self.service.native.targets, {})
+        self.assertFalse(self.service.has_mapping_state())
+
+    def test_native_operation_timeout_reports_pending_and_leaves_control_responsive(self):
+        release = threading.Event()
+        entered = threading.Event()
+        self.service.mount()
+        original = self.service.native.unmount
+
+        def slow_unmount(mapping):
+            entered.set()
+            release.wait(5)
+            original(mapping)
+
+        with daemon.ControlServer(self.root, "test") as control, \
+                patch.object(self.service.native, "unmount", side_effect=slow_unmount):
+            control.mount_service = self.service
+            try:
+                deadline = time.monotonic() + 0.4
+                with self.assertRaises(DaemonError) as outcome:
+                    control.dispatch({"action": "unmount", "logon": "test", "deadline": deadline})
+                self.assertTrue(entered.is_set())
+                self.assertEqual(outcome.exception.code, "operation_pending")
+                reply, _ = control.dispatch({"action": "status", "logon": "test", "deadline": deadline + 1})
+                self.assertEqual(reply["operation"], "unmount")
+            finally:
+                release.set()
+                self.assertTrue(control.operation.acquire(timeout=2))
+                control.operation.release()
+
+    def test_unreachable_relay_keeps_previous_server_and_reports_degraded_state(self):
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        with patch.object(RelayCheck, "run", lambda check: check.done.set()):
+            with self.assertRaises(DaemonError) as error:
+                self.service.mount()
+        self.assertEqual(error.exception.code, "relay_unavailable")
+        self.assertEqual(error.exception.state["mount"], "mounted")
+        self.assertEqual(error.exception.state["relay"], "unavailable")
+        self.assertEqual(self.service.native.target("Z"), original.remote)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Native Windows API mocks")
+class WindowsMappingSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.mapping = Mapping("Z", 8766, "mc-" + secrets.token_hex(16))
+
+    def test_detects_replacement_before_calling_native_cancel(self):
+        import win32wnet
+
+        with patch.object(WindowsDrive, "target", return_value=r"\\other\share"), \
+                patch.object(win32wnet, "WNetCancelConnection2") as cancel:
+            with self.assertRaises(DaemonError) as error:
+                WindowsDrive.unmount(self.mapping)
+            self.assertEqual(error.exception.code, "drive_conflict")
+            cancel.assert_not_called()
+
+    def test_webclient_disabled_and_open_files_return_sanitized_errors(self):
+        import pywintypes
+        import win32serviceutil
+        import win32wnet
+
+        hidden = secrets.token_hex(24)
+        with patch.object(win32serviceutil, "QueryServiceStatus", return_value=(0, 1)), \
+                patch.object(win32serviceutil, "StartService", side_effect=pywintypes.error(1058, "", hidden)), \
+                patch.object(win32wnet, "WNetAddConnection2", side_effect=pywintypes.error(1203, "", hidden)):
+            with self.assertRaises(DaemonError) as error:
+                WindowsDrive.mount(self.mapping)
+            self.assertEqual(error.exception.code, "mount_failed")
+            self.assertNotIn(hidden, str(error.exception))
+        with patch.object(WindowsDrive, "target", return_value=self.mapping.remote), \
+                patch.object(win32wnet, "WNetCancelConnection2", side_effect=pywintypes.error(2401, "", hidden)) as cancel:
+            with self.assertRaises(DaemonError) as error:
+                WindowsDrive.unmount(self.mapping)
+            self.assertEqual(error.exception.code, "unmount_failed")
+            self.assertNotIn(hidden, str(error.exception))
+            cancel.assert_called_once_with("Z:", 0, False)
