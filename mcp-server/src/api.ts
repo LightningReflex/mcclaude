@@ -12,6 +12,7 @@ try {
 
 import { createHash, randomUUID } from "crypto";
 import { encryptRaw, decryptRaw } from "./crypto.js";
+import type { GuiDiffQuery, MetricsQuery } from "./feature-schemas.js";
 
 const API_URL = (process.env.MCCLAUDE_URL || process.env.MCCLAUDE_API_URL || "http://localhost:3000").replace(
   /\/$/,
@@ -148,6 +149,10 @@ export async function getServerInfo(server: string): Promise<ApiResponse> {
   return rpc(server, { type: "server_info", data: {} });
 }
 
+export function getServerMetrics(server: string, data: MetricsQuery, signal?: AbortSignal): Promise<ApiResponse> {
+  return rpc(server, { type: "get_server_metrics", data }, signal);
+}
+
 export async function listPlugins(server: string): Promise<ApiResponse> {
   return rpc(server, { type: "plugins_list", data: {} });
 }
@@ -183,24 +188,51 @@ export async function skriptRuntime(
 
 // ── GUI Designer ───────────────────────────────────────────────────
 
+const guiServers = new Set<string>();
+const MAX_GUI_SERVERS = 128;
+let closingGuiObservers = false;
+
+function guiRequest(server: string, type: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse> {
+  if (closingGuiObservers) return Promise.reject(new Error("The GUI observer is closing"));
+  guiServers.delete(server);
+  if (guiServers.size === MAX_GUI_SERVERS) {
+    const oldest = guiServers.values().next();
+    if (!oldest.done) guiServers.delete(oldest.value);
+  }
+  guiServers.add(server);
+  return rpc(server, { type, data: { ...data, client_id: OBSERVER_ID } }, signal);
+}
+
+export async function closeGuiObservers(): Promise<void> {
+  closingGuiObservers = true;
+  const signal = AbortSignal.timeout(1500);
+  await Promise.allSettled(Array.from(guiServers, server =>
+    rpc(server, { type: "gui_observer_close", data: { client_id: OBSERVER_ID } }, signal)));
+  guiServers.clear();
+}
+
 export async function guiOpen(server: string, player: string, invType: string | undefined, rows: number | undefined, title: string, slots?: Record<string, unknown>[]): Promise<ApiResponse> {
   const data: Record<string, unknown> = { player, title };
   if (invType) data.type = invType;
   if (rows !== undefined) data.rows = rows;
   if (slots) data.slots = slots;
-  return rpc(server, { type: "gui_open", data });
+  return guiRequest(server, "gui_open", data);
 }
 
-export async function guiRead(server: string, player: string): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_read", data: { player } });
+export async function guiRead(server: string, player: string, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_read", { player }, signal);
+}
+
+export function guiDiff(server: string, data: GuiDiffQuery, signal?: AbortSignal): Promise<ApiResponse> {
+  return guiRequest(server, "gui_diff", data, signal);
 }
 
 export async function guiSet(server: string, player: string, slots: Record<string, unknown>[]): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_set", data: { player, slots } });
+  return guiRequest(server, "gui_set", { player, slots });
 }
 
 export async function guiClose(server: string, player: string): Promise<ApiResponse> {
-  return rpc(server, { type: "gui_close", data: { player } });
+  return guiRequest(server, "gui_close", { player });
 }
 
 // ── SkriptHub syntax API (local, no MC server needed) ──────────────

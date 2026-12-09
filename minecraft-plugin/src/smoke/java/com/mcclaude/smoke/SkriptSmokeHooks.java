@@ -5,6 +5,9 @@ import ch.njol.skript.Skript;
 import ch.njol.skript.lang.Literal;
 import ch.njol.skript.lang.SkriptParser.ParseResult;
 import org.bukkit.Bukkit;
+import org.bukkit.NamespacedKey;
+import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.skriptlang.skript.lang.entry.EntryContainer;
@@ -36,6 +39,33 @@ public final class SkriptSmokeHooks extends JavaPlugin {
             }
             if (count == 1) {
                 Bukkit.getScheduler().runTaskLater(this, () -> Bukkit.getLogger().warning(marker + " independent"), 1L);
+            }
+            return true;
+        });
+        getCommand("mcclaude-smoke-gui-metrics").setExecutor((sender, command, label, args) -> {
+            if (!(sender instanceof ConsoleCommandSender) || args.length == 0) return true;
+            switch (args[0]) {
+                case "stall" -> {
+                    getLogger().info("metrics-stall-start");
+                    try {
+                        Thread.sleep(7000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    getLogger().info("metrics-stall-end");
+                }
+                case "meta" -> {
+                    var player = Bukkit.getPlayerExact(args[1]);
+                    var inv = player.getOpenInventory().getTopInventory();
+                    int slot = Integer.parseInt(args[2]);
+                    var item = inv.getItem(slot);
+                    item.editMeta(meta -> meta.getPersistentDataContainer().set(
+                            new NamespacedKey(this, "smoke_item"), PersistentDataType.INTEGER, 1));
+                    inv.setItem(slot, item);
+                    getLogger().info("gui-meta-changed");
+                }
+                case "disable" -> Bukkit.getPluginManager().disablePlugin(this);
+                default -> throw new IllegalArgumentException(args[0]);
             }
             return true;
         });

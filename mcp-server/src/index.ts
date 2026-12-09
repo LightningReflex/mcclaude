@@ -11,17 +11,21 @@ import {
   sendCommand,
   sendCommandAs,
   getServerInfo,
+  getServerMetrics,
   listPlugins,
   getPlayerInfo,
   getOpenInventory,
   guiOpen,
   guiRead,
+  guiDiff,
   guiSet,
   guiClose,
+  closeGuiObservers,
   searchSkriptSyntax,
   skriptEval,
   skriptRuntime,
 } from "./api.js";
+import { guiDiffInput, guiDiffOutput, metricsInput, metricsOutput } from "./feature-schemas.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
@@ -44,6 +48,47 @@ function textResult(data: unknown) {
 
 function errorResult(message: string) {
   return { content: [{ type: "text" as const, text: `Error: ${message}` }], isError: true as const };
+}
+
+function structuredResult(data: Record<string, unknown>) {
+  return { ...textResult(data), structuredContent: data, isError: data.success === false };
+}
+
+function featureError(code: string, message: string) {
+  return structuredResult({ success: false, error: { code, message } });
+}
+
+async function handleFeature(tool: "gui_diff" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
+  const prefix = tool === "gui_diff" ? "gui_diff" : "metrics";
+  try {
+    const res = await fn();
+    if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      return structuredResult(res.data as Record<string, unknown>);
+    }
+    if (typeof res.data === "object" && res.data !== null && "error" in res.data
+        && res.data.error === `Unknown message type: ${tool}`) {
+      return featureError(`${prefix}_capability_unavailable`, `The server's McClaude plugin does not implement ${tool}.`);
+    }
+    return featureError(`${prefix}_request_failed`, `The RPC returned HTTP ${res.status} without a tool response.`);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return featureError(`${prefix}_cancelled`, "The request was cancelled");
+    }
+    return featureError(`${prefix}_request_failed`, "Could not complete the encrypted RPC");
+  }
+}
+
+async function handleGui(fn: () => ReturnType<typeof guiRead>) {
+  try {
+    const res = await fn();
+    if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data
+        && res.data.success === false) {
+      return structuredResult(res.data as Record<string, unknown>);
+    }
+    return handleApi(async () => res);
+  } catch (error) {
+    return errorResult(error instanceof Error ? error.message : "The GUI request failed");
+  }
 }
 
 async function handleApi(
@@ -214,6 +259,18 @@ server.tool(
     handleApi(() => getServerInfo(serverId))
 );
 
+server.registerTool(
+  "get_server_metrics",
+  {
+    description: "Get a bounded server, JVM, and world metrics snapshot. TPS is in ticks/second, MSPT is in milliseconds/tick, JVM time is in milliseconds, and heap sizes are in bytes.",
+    inputSchema: metricsInput,
+    outputSchema: metricsOutput,
+    annotations: { readOnlyHint: true },
+  },
+  async ({ server: serverId, ...options }, { signal }) =>
+    handleFeature("get_server_metrics", () => getServerMetrics(serverId, options, signal))
+);
+
 server.tool(
   "list_plugins",
   "List all plugins installed on a Minecraft server, including name, version, enabled status, and dependencies.",
@@ -268,27 +325,38 @@ server.tool(
   },
   async ({ server: serverId, player, type, rows, title, slots }) => {
     const parsedSlots = slots ? JSON.parse(slots) : undefined;
-    return handleApi(() => guiOpen(serverId, player, type, rows, title, parsedSlots));
+    return handleGui(() => guiOpen(serverId, player, type, rows, title, parsedSlots));
   }
 );
 
 server.tool(
   "gui_read",
   "Read the current state of a player's design GUI. Returns all non-empty slots with type, name, name_styled (&-codes), lore, lore_styled, and enchantments. " +
-    "Also records a snapshot — if the player modifies the GUI after this read, gui_set will detect the conflict and require you to re-read. " +
-    "Think of this as the Read tool for GUI design.",
+    "Refreshes your gui_diff baseline and acknowledges the version for gui_set conflict checks.",
   {
     server: z.string().describe("Server ID"),
     player: z.string().describe("Player with an active design session"),
   },
-  async ({ server: serverId, player }) =>
-    handleApi(() => guiRead(serverId, player))
+  async ({ server: serverId, player }, { signal }) =>
+    handleGui(() => guiRead(serverId, player, signal))
+);
+
+server.registerTool(
+  "gui_diff",
+  {
+    description: "Compare this design session with your last successful gui_read. Returns sorted added, removed and changed slots, or a session/baseline status. Call gui_read to refresh the baseline and acknowledge edits for gui_set.",
+    inputSchema: guiDiffInput,
+    outputSchema: guiDiffOutput,
+    annotations: { readOnlyHint: true },
+  },
+  async ({ server: serverId, ...options }, { signal }) =>
+    handleFeature("gui_diff", () => guiDiff(serverId, options, signal))
 );
 
 server.tool(
   "gui_set",
   "Set specific slots in a player's design GUI (incremental — unspecified slots are untouched). " +
-    "CONFLICT DETECTION: if the player modified the GUI since your last gui_read, this returns {conflict: true} with the current state instead of applying changes. You must gui_read first to acknowledge the player's changes. " +
+    "If the GUI changed since your last acknowledged version, this returns {conflict: true} with the current layout. Call gui_read to acknowledge it before editing. " +
     "Think of this as the Edit tool for GUI design. Set type to 'air' to clear a slot. " +
     "Item format is the same as gui_read output — you can take items from a read and pass them back with modifications.",
   {
@@ -298,7 +366,7 @@ server.tool(
   },
   async ({ server: serverId, player, slots }) => {
     const parsedSlots = JSON.parse(slots);
-    return handleApi(() => guiSet(serverId, player, parsedSlots));
+    return handleGui(() => guiSet(serverId, player, parsedSlots));
   }
 );
 
@@ -311,7 +379,7 @@ server.tool(
     player: z.string().describe("Player with an active design session"),
   },
   async ({ server: serverId, player }) =>
-    handleApi(() => guiClose(serverId, player))
+    handleGui(() => guiClose(serverId, player))
 );
 
 // ── Skript tools ───────────────────────────────────────────────────
@@ -411,7 +479,8 @@ async function main() {
     closing = true;
     process.stdin.off("end", closeInput);
     process.stdin.off("close", closeInput);
-    void server.close().catch(error => {
+    const cleanupGui = closeGuiObservers();
+    void Promise.all([server.close(), cleanupGui]).catch(error => {
       console.error("[mcclaude-mcp] Failed to close MCP transport:", error);
       process.exitCode = 1;
     });

@@ -15,12 +15,14 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 | `send_command` | Execute a server command as console (no leading slash) |
 | `send_command_as` | Execute a command as a specific online player (proper sender, captures console output — chat-only output is not captured) |
 | `get_server_info` | Live TPS, MOTD, player count, version |
+| `get_server_metrics` | Read bounded tick, JVM, player, plugin, and per-world metrics |
 | `list_plugins` | Installed plugins with versions |
 | `get_player_info` | Player details: health, location, gamemode, armor, effects (optional full inventory; optional `styled` for `&`-coded names/lore) |
 | `get_open_inventory` | Read the GUI/inventory a player currently has open (slots, items, title) — useful for verifying custom GUIs without screenshots |
 | `gui_open` | Open a collaborative GUI design canvas for a player (free item movement). Supports all inventory types: chest, hopper, anvil, furnace, workbench, etc. Session persists when closed — reopen with `/mcclaude gui` |
-| `gui_read` | Read current design GUI state. Records a snapshot for conflict detection |
-| `gui_set` | Set specific slots (incremental). Detects if player modified since last read — forces re-read before overwriting |
+| `gui_read` | Read the layout, refresh your diff baseline, and acknowledge the current version for editing |
+| `gui_diff` | Compare the current design layout with your last successful read |
+| `gui_set` | Set specific slots incrementally, with a conflict check against your acknowledged version |
 | `gui_close` | End design session, return final layout for conversion to code |
 | `get_server_capabilities` | Check the selected server's Skript version and runtime-tool availability |
 | `list_skripts` | Compare files in Skript's scripts tree with Skript's live registry |
@@ -45,6 +47,38 @@ Both tools take a `server` ID from `list_servers`. They accept an optional nonne
 - `read_console` keeps its formatted `lines` and retained count `total`. A clipped line or response includes a text marker. Both command tools add `request_id`, `response_truncated`, and `console_range` to their existing response. The range gives the stream ID, exclusive `start_cursor`, inclusive `end_cursor`, and any retention gap. It covers the dispatch and the following five server ticks for console commands or one tick for player commands, and can include unrelated server or addon logs. A boundary rotation marks `stream_reset` and reports the retained interval from the new stream. The byte budget keeps the newest output and reports any omissions independently of the range. The legacy `success` field indicates a handled response. Dispatch failures appear in `output`. Output emitted later or sent directly to a player's chat may be absent. Use the structured Skript runtime tools to determine Skript outcomes.
 - Both encrypted and legacy plaintext responses preserve explicit JSON null fields. The plugin checks the serialized reply and send queue before enqueueing frames. On a busy connection it reserves space for a small delivery error. A delivery error can arrive after command execution, so verify server state before repeating an operation.
 - An updated relay keeps the first connected instance for a given server identity. That plugin instance can replace its own connection during reload. The relay retires the old socket and fails its pending requests before routing to the replacement. Such failures can arrive after command execution. A different current plugin with the same identity receives a terminal conflict and needs an explicit reconnect after the owner disconnects. Older plugins can retry in the background without displacing the owner.
+
+### GUI snapshots and conflicts
+
+1. Use `gui_open` with an online player. Keep the returned `session_id` if you want to detect a replacement even after reconnecting.
+2. Use `gui_read` with that player. A successful response sets your comparison baseline and acknowledges the session version for editing.
+3. Use `gui_diff` with `server`, `player`, and optionally `session_id`. You can repeat it against the same baseline. Use `gui_read` again to refresh the baseline and acknowledge the new version before editing.
+
+- A comparable result has `status: "changed"` or `"unchanged"`, the current `session_id` and `version`, and the `baseline_version`. Its `added`, `removed`, and `changed` arrays are sorted by zero-based slot index. An empty slot is JSON null. Item records include material and amount, plus the same names, lore, and enchantments as `gui_read` when present. A record over 1 KiB retains material and amount with `details_truncated: true`. The plugin compares full Paper item serialization, including components outside the public item fields. `unrepresented_change: true` means the item changed while the returned before and after fields are equal.
+- A slot's `source` is `agent` for changes captured around `gui_set`, `player_interaction` for changes observed around an uncancelled inventory click or drag, `unknown` for other detected changes, or `mixed` when more than one source category was observed for that slot since the baseline. A click or drag can coincide with a plugin or game mechanic changing the inventory. `player_interaction_since_baseline` also covers interactions that leave the layout unchanged. The version can advance even when the diff has no net slot changes.
+- When the active session ID differs from the reference, the result is `session_reset`. With a reference and no active session, it is `session_closed`, with an `end_reason` when retained. An active session without a baseline returns `no_snapshot`. Without a reference or active design, the result is `no_session` or `player_offline`. `reference_session_id` identifies the explicit or last observed comparison session. Closing the inventory window keeps the design alive for `/mcclaude gui`. `gui_close` and player disconnect end the design.
+- For an identified MCP observer, a successful `gui_open` or its own `gui_set` acknowledges the returned version for subsequent writes. Only `gui_read` captures the diff baseline. `gui_set` returns `conflict: true` with the current layout if the session changed, the version advanced, or the observer has no current write acknowledgement. Reads and edits advance acknowledgements only when the plugin queues the successful reply. An updated relay forwards cancellations so a queued read can be skipped. If delivery is interrupted after enqueueing, use `gui_read` to re-establish your view.
+- The plugin retains up to 128 observer/player records, each with at most 54 slots, scoped to the relay connection and MCP instance. A baseline expires after ten minutes from its read. The cap evicts the oldest acknowledgement first. Ending a design releases its item snapshots immediately and can retain temporary session metadata. Relay disconnect, graceful MCP shutdown, and plugin disable clear the relevant records. Abrupt MCP exits fall back to lease expiry. Older plugins return `gui_diff_capability_unavailable` and keep their original GUI behavior.
+
+### Server metrics
+
+Call `get_server_metrics` with a `server` ID. It returns a read-only snapshot with a UTC `captured_at` timestamp.
+
+| Section | Fields and units |
+|---|---|
+| `server` | Server implementation name, version, Bukkit version, and Minecraft version |
+| `tick` | Paper TPS in ticks per second over one, five, and fifteen minutes. `mspt` is Paper's average milliseconds per tick |
+| `jvm` | JVM process uptime in milliseconds, Java version and vendor, VM name and version, and available logical processors |
+| `jvm.heap` | Used, committed, and maximum JVM heap in bytes |
+| `jvm.threads` | Live, daemon, and peak platform-thread counts from the JVM |
+| `jvm.gc` | Up to 16 JVM collectors, each with a lifetime collection count and approximate cumulative collection time in milliseconds |
+| `players`, `plugins` | Online and maximum player counts, plus enabled and total installed plugin counts |
+| `worlds` | World ID, name, environment, loaded chunk count, player count, and entity-count availability |
+
+- `world_offset` defaults to 0. `world_limit` defaults to 16 and accepts integers from 1 to 64. Use `next_offset` to request the next page. `total`, `offset`, `limit`, `returned`, and `truncated` describe each page. World order follows the server's live world list and can change between calls.
+- An unavailable measurement is JSON null. Its containing object gives a reason under `unavailable`. Paper's public entity-count method iterates all loaded entities on the server thread, so `worlds.items[].entities` is null with reason `no_bounded_entity_count_api`. Metrics use Paper's chunk and player counters and do not enumerate players or entities, load chunks, or read JVM arguments, environment variables, or file paths.
+- Server counters are collected on the server thread. The snapshot takes Bukkit's installed-plugin and loaded-world lists, counts enabled plugins, and reads counters for the requested world page. JVM counters are collected separately on the RPC thread, so the two samples can differ slightly in time. Each plugin relay client allows four concurrent samples and replies with `metrics_busy` beyond that limit. A sample that misses the five-second server-thread deadline returns `metrics_timeout`. Queued work that times out is cancelled. Successful snapshots are capped at 96 KiB before encryption.
+- Older plugins return `metrics_capability_unavailable`. `get_server_info` keeps its original fields and remains available to older clients.
 
 ### Skript runtime tools
 
@@ -200,6 +234,12 @@ Use `--console-only` to exercise console cursors, waits, and command correlation
 Use `--disable-case upgrade` to disable during a held HTTP upgrade, or `--disable-case first-load` to disable during the first native reload on a filesystem with secure directory handles. Both cases record JVM exception traces.
 Run `node tests/smoke_relay_cancel.mjs` after building the relay to check legacy framing and cancellation negotiation.
 Use `--startup-case failed` or `--startup-case late` to check failure and late plugin attachment.
+
+For the GUI and metrics smoke test, build the same plugin, fixture, and TypeScript projects.
+Install Mineflayer outside the repo with `npm install --prefix /path/to/smoke-deps mineflayer`.
+Then run `python tests/smoke_gui_metrics.py --paper /path/to/paper.jar --skript /path/to/Skript-2.17.2.jar --mineflayer /path/to/smoke-deps/node_modules/mineflayer --accept-eula`.
+The runner starts disposable Paper on loopback, a local relay, two MCP instances, and an offline-mode player.
+Pass `--legacy-plugin /path/to/older/McClaude.jar` to also verify capability errors and legacy tool behavior.
 
 ## A note on AI assistance
 
