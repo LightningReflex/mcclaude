@@ -5,7 +5,6 @@ import ch.njol.skript.Skript;
 import ch.njol.skript.config.Config;
 import ch.njol.skript.log.LogEntry;
 import ch.njol.skript.log.RetainingLogHandler;
-import ch.njol.util.OpenCloseable;
 import org.bukkit.plugin.Plugin;
 import org.skriptlang.skript.lang.script.Script;
 
@@ -18,14 +17,22 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
     private final Skript skript;
     private final SkriptStartup startup;
     private final AtomicReference<ScriptLoader.ScriptLoadEvent> activeListener = new AtomicReference<>();
+    private final ReentrantLock completion = new ReentrantLock();
+    private volatile boolean retired;
+    private CompletableFuture<?> observation;
+    private CompletableFuture<?> continuation;
+    private CompletableFuture<Load> pendingLoad;
     private Path carrier;
 
     Skript217Runtime(Plugin plugin) {
@@ -52,10 +59,29 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
 
     @Override
     public void close() {
+        retired = true;
         startup.close();
         ScriptLoader.ScriptLoadEvent listener = activeListener.getAndSet(null);
         if (listener != null) {
             ScriptLoader.eventRegistry().unregister(listener);
+        }
+        if (continuation != null) {
+            // Cancel our dependent work and JDK observation, never Skript's own future.
+            continuation.cancel(false);
+            observation.cancel(false);
+        }
+        try {
+            if (completion.tryLock(1, TimeUnit.SECONDS)) {
+                completion.unlock();
+            } else {
+                Logger.getLogger("McClaude").severe("McClaude could not confirm Skript callback quiescence within the teardown budget.");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Logger.getLogger("McClaude").severe("McClaude's Skript callback shutdown was interrupted.");
+        }
+        if (pendingLoad != null) {
+            pendingLoad.cancel(false);
         }
     }
 
@@ -99,6 +125,9 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
         Config source;
         boolean previousUnloaded = false;
         AtomicReference<Script> loadedIdentity = new AtomicReference<>();
+        // The verified carrier represents one Config. Skript opens and closes this handler
+        // for its parse and structure phases, which run sequentially for the single load.
+        RetainingLogHandler nativeLog = new RetainingLogHandler();
         CompletableFuture<ScriptLoader.ScriptInfo> loading;
         try (RetainingLogHandler initial = new RetainingLogHandler().start()) {
             try {
@@ -114,7 +143,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
                     previousUnloaded = true;
                     unloadedPrevious.run();
                 }
-                loading = loadConfig(source, carrierName, log, loadedIdentity);
+                loading = loadConfig(source, carrierName, nativeLog, loadedIdentity);
             } catch (RuntimeException e) {
                 loading = CompletableFuture.failedFuture(e);
             } finally {
@@ -122,30 +151,62 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
             }
         }
         boolean unloaded = previousUnloaded;
-        return loading.handle((info, error) -> {
-            Script loaded = loadedIdentity.get();
-            if (error != null) {
-                log.error("Skript's loader raised " + error.getClass().getSimpleName());
-            } else if (loaded != null && loaded.getStructures().size() < info.structures) {
-                log.error("Skript discarded one or more structures during loading");
+        var result = new CompletableFuture<Load>();
+        pendingLoad = result;
+        // The native future only holds a JDK relay. Our cancelable copy owns the plugin callback.
+        var observed = loading.copy();
+        observation = observed;
+        continuation = observed.whenComplete((info, error) -> {
+            if (retired) {
+                return;
             }
-            return new Load(info == null ? 0 : info.files, error == null, loaded, unloaded, log.diagnostics());
+            completion.lock();
+            try {
+                if (retired) {
+                    return;
+                }
+                var listener = activeListener.getAndSet(null);
+                if (listener != null) {
+                    ScriptLoader.eventRegistry().unregister(listener);
+                }
+                log.collect(nativeLog);
+                Script loaded = loadedIdentity.get();
+                if (error != null) {
+                    log.error("Skript's loader raised " + error.getClass().getSimpleName());
+                } else if (loaded != null && loaded.getStructures().size() < info.structures) {
+                    log.error("Skript discarded one or more structures during loading");
+                }
+                result.complete(new Load(info == null ? 0 : info.files, error == null, loaded, unloaded, log.diagnostics()));
+            } catch (RuntimeException | LinkageError e) {
+                result.completeExceptionally(e);
+            } finally {
+                completion.unlock();
+            }
         });
+        return result;
     }
 
     private CompletableFuture<ScriptLoader.ScriptInfo> loadConfig(Config source, String carrierName,
-            LoadLog log, AtomicReference<Script> identity) {
+            RetainingLogHandler log, AtomicReference<Script> identity) {
         Thread callingThread = Thread.currentThread();
         ScriptLoader.ScriptPreInitEvent replace = configs -> {
-            if (Thread.currentThread() == callingThread && configs.size() == 1
+            if (!retired && Thread.currentThread() == callingThread && configs.size() == 1
                     && carrierName.equals(configs.iterator().next().getFileName())) {
                 configs.clear();
                 configs.add(source);
             }
         };
         ScriptLoader.ScriptLoadEvent loaded = (parser, script) -> {
-            if (script.getConfig() == source) {
-                identity.set(script);
+            if (retired) {
+                return;
+            }
+            completion.lock();
+            try {
+                if (!retired && script.getConfig() == source) {
+                    identity.set(script);
+                }
+            } finally {
+                completion.unlock();
             }
         };
         var registry = ScriptLoader.eventRegistry();
@@ -153,8 +214,7 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
         activeListener.set(loaded);
         registry.register(loaded);
         try {
-            return ScriptLoader.loadScripts(Set.of(carrier.toFile()), log)
-                    .whenComplete((result, error) -> clearListener(loaded));
+            return ScriptLoader.loadScripts(Set.of(carrier.toFile()), log);
         } catch (RuntimeException | LinkageError e) {
             clearListener(loaded);
             throw e;
@@ -186,25 +246,8 @@ final class Skript217Runtime implements SkriptRuntime, AutoCloseable {
         return new Unload(unloaded, log.diagnostics());
     }
 
-    private static final class LoadLog implements OpenCloseable {
-        // Skript installs log handlers per thread. The loader can open this on its worker thread
-        // for parsing and again for the structure lifecycle, even when called from the server thread.
-        private final ThreadLocal<RetainingLogHandler> handlers = new ThreadLocal<>();
-        private final List<Diagnostic> diagnostics = Collections.synchronizedList(new ArrayList<>());
-
-        @Override
-        public void open() {
-            handlers.set(new RetainingLogHandler().start());
-        }
-
-        @Override
-        public void close() {
-            try (RetainingLogHandler handler = handlers.get()) {
-                collect(handler);
-            } finally {
-                handlers.remove();
-            }
-        }
+    private static final class LoadLog {
+        private final List<Diagnostic> diagnostics = new ArrayList<>();
 
         void collect(RetainingLogHandler handler) {
             for (LogEntry entry : handler.getLog()) {

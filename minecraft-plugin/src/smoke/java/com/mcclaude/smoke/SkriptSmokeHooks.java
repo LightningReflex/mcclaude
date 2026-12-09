@@ -57,6 +57,10 @@ public final class SkriptSmokeHooks extends JavaPlugin {
             }
         });
         ScriptLoader.eventRegistry().register(ScriptLoader.ScriptLoadEvent.class, (parser, script) -> {
+            if (script.getConfig().getFileName().endsWith("first-disable.sk")
+                    && ScriptLoader.getLoadedScripts().contains(script)) {
+                mark("cold-load-registered");
+            }
             if (script.getConfig().getFileName().endsWith("load-callback-exception.sk")) {
                 mark("load-callback-exception");
                 throw new IllegalStateException("mcclaude smoke load callback exception");

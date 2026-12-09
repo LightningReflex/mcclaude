@@ -62,8 +62,11 @@ public final class SkriptTools {
     }
 
     public void shutdown() {
-        operations.pause();
-        closeRuntime();
+        try {
+            operations.shutdown();
+        } finally {
+            closeRuntime();
+        }
     }
 
     private void closeRuntime() {
@@ -108,19 +111,24 @@ public final class SkriptTools {
 
     private static JsonObject deadline(SkriptOperations.Deadline deadline) {
         if (!deadline.started()) {
-            JsonObject result = SkriptManager.error("skript_operation_not_started", "The operation expired before the server could start it");
+            JsonObject result = SkriptManager.error("skript_operation_not_started", deadline.disabled()
+                    ? "McClaude shut down before starting the operation"
+                    : "The operation expired before the server could start it");
             result.addProperty("retryable", true);
             return result;
         }
         JsonObject progress = deadline.attempt().pendingResult();
-        if (progress != null) {
-            return progress;
+        if (progress == null) {
+            progress = SkriptManager.error("skript_operation_pending", "The operation is still in progress");
+            progress.addProperty("operation_pending", true);
+            progress.addProperty("state_known", false);
+            progress.addProperty("registration_verified", false);
         }
-        JsonObject result = SkriptManager.error("skript_operation_pending", "The operation is still in progress");
-        result.addProperty("operation_pending", true);
-        result.addProperty("state_known", false);
-        result.addProperty("registration_verified", false);
-        return result;
+        if (deadline.disabled()) {
+            progress.add("error", SkriptManager.error("skript_verification_interrupted",
+                    "McClaude shut down before verification. The operation may have run.").get("error"));
+        }
+        return progress;
     }
 
     private JsonObject capabilities() {

@@ -22,7 +22,7 @@ public class McClaudePlugin extends JavaPlugin {
     private WebSocketClient webSocketClient;
     private SkriptTools skriptTools;
     private boolean startedOnce;
-    private boolean restartRequired;
+    private String restartRequired;
     private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
     private final String connectionOwnerId = UUID.randomUUID().toString();
     private final ReentrantLock fileLock = new ReentrantLock();
@@ -56,7 +56,7 @@ public class McClaudePlugin extends JavaPlugin {
     public void onEnable() {
         if (startedOnce) {
             // Paper can close the plugin archive on disable. The old instance cannot safely load classes.
-            restartRequired = true;
+            restartRequired = RESTART_REQUIRED_MESSAGE;
             getLogger().severe(RESTART_REQUIRED_MESSAGE);
             return;
         }
@@ -80,14 +80,19 @@ public class McClaudePlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        if (webSocketClient != null) {
-            webSocketClient.disconnect();
-            webSocketClient = null;
-        }
-        consoleHandler.shutdown();
-        if (skriptTools != null) {
-            skriptTools.shutdown();
-            skriptTools = null;
+        try {
+            if (webSocketClient != null) {
+                var relay = webSocketClient;
+                webSocketClient = null;
+                relay.disconnect();
+            }
+        } finally {
+            consoleHandler.shutdown();
+            if (skriptTools != null) {
+                var tools = skriptTools;
+                skriptTools = null;
+                tools.shutdown();
+            }
         }
         getLogger().info("McClaude plugin disabled.");
     }
@@ -223,23 +228,24 @@ public class McClaudePlugin extends JavaPlugin {
         return null;
     }
 
-    public void reconnect() {
-        if (restartRequired) {
-            getLogger().warning(RESTART_REQUIRED_MESSAGE);
-            return;
+    public boolean reconnect() {
+        if (restartRequired != null) {
+            return false;
         }
-        if (webSocketClient != null) {
-            webSocketClient.disconnect();
+        if (webSocketClient != null && !webSocketClient.disconnect()) {
+            restartRequired = "McClaude is offline because the old relay dispatcher did not stop. Restart the server to reconnect.";
+            return false;
         }
         webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
         webSocketClient.connect();
+        return true;
     }
 
     public WebSocketClient getWebSocketClient() {
         return webSocketClient;
     }
 
-    boolean restartRequired() {
+    String restartRequired() {
         return restartRequired;
     }
 

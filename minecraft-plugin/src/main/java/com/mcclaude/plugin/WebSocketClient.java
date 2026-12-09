@@ -32,6 +32,8 @@ public class WebSocketClient extends WebSocketListener {
 
     private final McClaudePlugin plugin;
     private static final Set<Integer> TERMINAL_RELAY_CLOSE_CODES = Set.of(4008, 4009);
+    private static final long DISPATCHER_DRAIN_MS = 1500;
+    private static final long DISPATCHER_INTERRUPT_DRAIN_MS = 250;
     private final CryptoUtil crypto;
     private final ConsoleHandler consoleHandler;
     private final CommandHandler commandHandler;
@@ -91,20 +93,52 @@ public class WebSocketClient extends WebSocketListener {
         webSocket = httpClient.newWebSocket(request, this);
     }
 
-    public synchronized void disconnect() {
-        intentionalDisconnect = true;
-        cancelReconnect();
-
-        if (webSocket != null) {
-            WebSocket socket = webSocket;
-            retireConnection(socket);
-            socket.close(1000, "Plugin disconnecting");
+    public boolean disconnect() {
+        WebSocket socket;
+        OkHttpClient client;
+        synchronized (this) {
+            intentionalDisconnect = true;
+            cancelReconnect();
+            socket = webSocket;
+            client = httpClient;
+            if (socket != null) {
+                retireConnection(socket);
+            }
         }
-        if (httpClient != null) {
-            httpClient.dispatcher().executorService().shutdown();
-            httpClient = null;
+        // A graceful WebSocket close queues a frame and can leave an HTTP upgrade waiting.
+        // Cancel before joining the dispatcher, with no listener monitor held.
+        if (socket != null) {
+            socket.cancel();
         }
-        connected = false;
+        if (client == null) {
+            return true;
+        }
+        var dispatcher = client.dispatcher();
+        dispatcher.cancelAll();
+        client.connectionPool().evictAll();
+        var executor = dispatcher.executorService();
+        executor.shutdown();
+        try {
+            boolean drained = executor.awaitTermination(DISPATCHER_DRAIN_MS, TimeUnit.MILLISECONDS);
+            if (!drained) {
+                executor.shutdownNow();
+                drained = executor.awaitTermination(DISPATCHER_INTERRUPT_DRAIN_MS, TimeUnit.MILLISECONDS);
+            }
+            if (drained) {
+                synchronized (this) {
+                    if (httpClient == client) {
+                        httpClient = null;
+                    }
+                }
+                return true;
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        plugin.getLogger().severe("McClaude could not confirm relay dispatcher shutdown within the teardown budget. "
+                + "Restart the server before reconnecting.");
+        return false;
     }
 
     public boolean isConnected() {

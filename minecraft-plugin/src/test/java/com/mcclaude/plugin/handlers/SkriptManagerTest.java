@@ -276,20 +276,65 @@ class SkriptManagerTest {
     }
 
     @Test
-    void acceptedDeadlineAndDisableNeverReleaseAnUnsettledNativeOperation() throws Exception {
+    void acceptedDeadlineKeepsTheLaneUntilTheNativeOperationSettles() throws Exception {
         SkriptOperations queue = new SkriptOperations(Runnable::run, Duration.ofMillis(50));
         var nativeResult = new CompletableFuture<String>();
         var accepted = queue.submit("reload", ignored -> nativeResult, name -> fail(),
                 deadline -> deadline.started() ? "pending" : "not started");
         assertEquals("pending", accepted.get(2, TimeUnit.SECONDS));
         assertTrue(queue.overdue());
-        queue.pause();
         assertEquals("reload", queue.active());
         assertEquals("busy", queue.submit("disable", ignored -> fail(), name -> "busy",
                 deadline -> fail()).join());
         nativeResult.complete("settled");
         assertNull(queue.active());
         assertEquals("pending", accepted.join());
+    }
+
+    @Test
+    void shutdownSettlesTheCallerAndRetiresVerificationWithoutCancellingNativeLoad() throws Exception {
+        Path path = write("shutdown.sk");
+        FakeRuntime runtime = new FakeRuntime(temp);
+        runtime.loaded.put(path, new Object());
+        var nativeResult = new CompletableFuture<SkriptRuntime.Load>();
+        runtime.pendingLoad = nativeResult;
+        List<Runnable> scheduled = new ArrayList<>();
+        var manager = new SkriptManager(runtime, scheduled::add);
+        var queue = new SkriptOperations(Runnable::run);
+        var source = new SkriptFiles(temp);
+
+        var response = queue.submit("reload", attempt -> {
+            try {
+                return manager.mutate(source, RELOAD, "shutdown.sk", attempt);
+            } catch (IOException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }, name -> fail(), deadline -> {
+            assertTrue(deadline.disabled() && deadline.started());
+            assertTrue(deadline.attempt().retired());
+            return deadline.attempt().pendingResult();
+        });
+        queue.shutdown();
+        var interrupted = response.get(2, TimeUnit.SECONDS);
+        assertNull(queue.active());
+        assertFalse(interrupted.get("state_known").getAsBoolean());
+        assertTrue(interrupted.get("unload_completed").getAsBoolean());
+        assertFalse(nativeResult.isDone());
+        assertTrue(nativeResult.complete(new SkriptRuntime.Load(1, true, null, false, List.of())));
+        assertTrue(scheduled.isEmpty());
+        assertSame(interrupted, response.join());
+    }
+
+    @Test
+    void shutdownMarksQueuedWorkAsNeverStarted() {
+        List<Runnable> scheduled = new ArrayList<>();
+        var queue = new SkriptOperations(scheduled::add);
+        var response = queue.<String>submit("reload", attempt -> fail(), name -> fail(),
+                deadline -> deadline.disabled() && !deadline.started() ? "not started" : fail());
+        queue.shutdown();
+        scheduled.getFirst().run();
+        assertEquals("not started", response.join());
+        assertNull(queue.active());
     }
 
     @Test

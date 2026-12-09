@@ -353,6 +353,47 @@ def check_console(mcp, fixture, mount, online, args, work, env):
     assert "zip file closed" not in log()
 
 
+def assert_disable_clean(work):
+    log = (work / "paper.log").read_text(encoding="utf-8", errors="replace")
+    trace = (work / "jvm-exceptions.log").read_text(encoding="utf-8", errors="replace")
+    assert "same-instance re-enable. Restart the server" in log
+    problems = ("zip file closed", "The plugin classloader for McClaude has thrown a zip file error",
+                "could not confirm relay dispatcher shutdown", "could not confirm Skript callback quiescence")
+    matches = [line for line in (log + trace).splitlines() if any(problem in line for problem in problems)]
+    assert not matches, matches[:12]
+    assert "NoClassDefFoundError" not in log
+
+
+def check_disable_upgrade(fixture, work):
+    wait_for(lambda: (work / "upgrade-held").exists(), "held WebSocket upgrade", timeout=45)
+    wait_for(lambda: (fixture / "startup-entered").exists(), "async startup barrier", timeout=45)
+    assert not (work / "upgrade-cancelled").exists()
+    write(fixture / "reenable")
+    wait_for(lambda: (fixture / "reenabled").exists(), "disable during held HTTP upgrade", timeout=10)
+    wait_for(lambda: (work / "upgrade-cancelled").exists(), "client to cancel the held upgrade", timeout=5)
+    write(fixture / "startup-release")
+    wait_for(lambda: (fixture / "final-entered").exists(), "native startup to proceed independently", timeout=15)
+    write(fixture / "final-release")
+    wait_for(lambda: "Finished loading." in (work / "paper.log").read_text(encoding="utf-8", errors="replace"),
+             "Skript startup to finish", timeout=15)
+    assert_disable_clean(work)
+
+
+def check_disable_first_load(mcp, fixture, scripts, work, online):
+    write(scripts / "first-disable.sk", "mcclaude smoke reload barrier\n")
+    request = mcp.send_tool("reload_skript", path="first-disable.sk")
+    wait_for(lambda: (fixture / "reload-entered").exists(), "first native reload to enter the barrier", timeout=10)
+    write(fixture / "reenable")
+    wait_for(lambda: (fixture / "reenabled").exists(), "disable during cold native reload", timeout=10)
+    failed = mcp.collect(request)[request]
+    assert failed["isError"] and "operation may have run" in failed["content"][0]["text"].lower(), failed
+    assert online() is None
+    write(fixture / "reload-release")
+    wait_for(lambda: (fixture / "cold-load-registered").exists(), "Skript to register the script independently", timeout=15)
+    time.sleep(2)  # Keep Paper alive while the native future drains its completion stack.
+    assert_disable_clean(work)
+
+
 def check(mcp, fixture, scripts, args, work, env):
     def online():
         result = mcp.call("tools/call", {"name": "list_servers", "arguments": {}})
@@ -396,6 +437,9 @@ def check(mcp, fixture, scripts, args, work, env):
         return
     ready = wait_for(lambda: (caps if (caps := capabilities())["unavailable_reason"] != startup_error else None),
                      "Skript startup completion", timeout=10)
+    if args.disable_case == "first-load":
+        check_disable_first_load(mcp, fixture, scripts, work, online)
+        return
     def mount(operation, **data):
         return mounted_request(args, work, env, mcp.server, {"type": operation, "data": data})
 
@@ -618,11 +662,16 @@ def main():
                         default="authorized")
     parser.add_argument("--startup-case", choices=("normal", "failed", "late"), default="normal")
     parser.add_argument("--console-only", action="store_true", help="Exercise console and command RPCs after normal startup")
+    parser.add_argument("--disable-case", choices=("upgrade", "first-load"), help="Disable during a held operation")
     parser.add_argument("--log-parent", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--accept-eula", action="store_true", required=True, help="Accept the Minecraft EULA for the disposable server")
     args = parser.parse_args()
     if args.console_only and args.startup_case != "normal":
         parser.error("--console-only requires normal startup")
+    if args.disable_case and (args.console_only or args.case != "authorized" or args.startup_case != "normal"):
+        parser.error("--disable-case requires normal authorized startup")
+    if args.disable_case == "upgrade":
+        args.relay_entry = ROOT / "tests/hold_websocket_upgrade.mjs"
     work = Path(tempfile.mkdtemp(prefix="mcclaude-skript-smoke-", dir=args.log_parent)).resolve()
     server = work / "server"
     alias = server / ALIAS
@@ -668,9 +717,13 @@ def main():
     if args.startup_case == "failed":
         write(fixture / "fail-startup")
     env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}", "MCCLAUDE_TOKEN": token}
+    if args.disable_case:
+        env["SMOKE_WORK"] = str(work)
     if not args.console_only:
         env["LOG_LEVEL"] = "2"
     java = [args.java, "-Xms512M", "-Xmx1G", "-Dterminal.ansi=false", "-Dterminal.jline=false"]
+    if args.disable_case:
+        java.append("-Xlog:exceptions=info:file=../jvm-exceptions.log")
     java_temp = work / "java-temp"
     java_temp.mkdir()
     java.append(f"-Djava.io.tmpdir={java_temp}")
@@ -716,9 +769,13 @@ def main():
         args.stop_paper, args.restart_paper = stop_paper, restart_paper
         mcp = None
         try:
-            mcp = subprocess.Popen([args.node, str(args.mcp_entry.resolve())],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=mcp_log, env=env, text=True, encoding="utf-8")
-            check(Mcp(mcp), fixture, scripts, args, work, env)
+            if args.disable_case == "upgrade":
+                check_disable_upgrade(fixture, work)
+            else:
+                mcp = subprocess.Popen([args.node, str(args.mcp_entry.resolve())],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=mcp_log,
+                                       env=env, text=True, encoding="utf-8")
+                check(Mcp(mcp), fixture, scripts, args, work, env)
         finally:
             for phase in ("startup", "final", "reload"):
                 write(fixture / f"{phase}-release")
@@ -727,8 +784,11 @@ def main():
                 mcp.wait(timeout=10)
             stop_paper()
             stop_relay()
-    feature = "Console observation" if args.console_only else "Skript 2.17.2"
-    print(f"PASS {os.name} {args.case} {args.startup_case}: {feature} through Paper, encrypted relay, and MCP")
+    if args.disable_case:
+        print(f"PASS {os.name}: disable during {args.disable_case} on Paper with JVM exception tracing")
+    else:
+        feature = "Console observation" if args.console_only else "Skript 2.17.2"
+        print(f"PASS {os.name} {args.case} {args.startup_case}: {feature} through Paper, encrypted relay, and MCP")
 
 
 if __name__ == "__main__":

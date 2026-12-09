@@ -16,6 +16,7 @@ final class SkriptOperations {
         private volatile Supplier<JsonObject> pending;
         private Runnable onPause;
         private boolean paused;
+        private volatile boolean retired;
 
         void pendingResult(Supplier<JsonObject> result) {
             pending = result;
@@ -41,15 +42,26 @@ final class SkriptOperations {
                 onPause = null;
             }
         }
+
+        void retire() {
+            retired = true;
+            pause();
+        }
+
+        boolean retired() {
+            return retired;
+        }
     }
 
-    record Deadline(Attempt attempt, boolean started) {}
+    record Deadline(Attempt attempt, boolean started, boolean disabled) {}
 
     private static final class Call<T> {
         final String name;
         final Attempt attempt = new Attempt();
         final CompletableFuture<T> response = new CompletableFuture<>();
+        final CompletableFuture<Void> alarm = new CompletableFuture<>();
         final Function<Deadline, T> expired;
+        CompletableFuture<Void> expiry;
         boolean started;
         boolean overdue;
 
@@ -57,11 +69,17 @@ final class SkriptOperations {
             this.name = name;
             this.expired = expired;
         }
+
+        void cancelDeadline() {
+            expiry.cancel(false);
+            alarm.cancel(false);
+        }
     }
 
     private final Executor executor;
-    private final Executor timer;
+    private final long timeoutMillis;
     private Call<?> active;
+    private boolean closed;
 
     SkriptOperations(Executor executor) {
         this(executor, Duration.ofSeconds(20));
@@ -69,7 +87,7 @@ final class SkriptOperations {
 
     SkriptOperations(Executor executor, Duration timeout) {
         this.executor = executor;
-        timer = CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        timeoutMillis = timeout.toMillis();
     }
 
     synchronized String active() {
@@ -84,13 +102,17 @@ final class SkriptOperations {
                                     Function<String, T> busy, Function<Deadline, T> expired) {
         Call<T> call;
         synchronized (this) {
+            if (closed) {
+                return CompletableFuture.failedFuture(new CancellationException("McClaude is disabled"));
+            }
             if (active != null) {
                 return CompletableFuture.completedFuture(busy.apply(active.name));
             }
             call = new Call<>(name, expired);
             active = call;
+            call.expiry = call.alarm.thenRun(() -> expire(call));
+            call.alarm.completeOnTimeout(null, timeoutMillis, TimeUnit.MILLISECONDS);
         }
-        timer.execute(() -> expire(call));
         try {
             executor.execute(() -> start(call, operation));
         } catch (RuntimeException e) {
@@ -99,22 +121,23 @@ final class SkriptOperations {
         return call.response;
     }
 
-    void pause() {
+    void shutdown() {
         Call<?> call;
         synchronized (this) {
+            closed = true;
             call = active;
+            active = null;
             if (call == null) {
                 return;
             }
-            if (!call.started) {
-                active = null;
-            }
+            call.cancelDeadline();
         }
-        if (call.started) {
-            call.attempt.pause();
-        } else {
-            call.response.completeExceptionally(new CancellationException("Plugin disabled before the operation started"));
-        }
+        settleDisabled(call);
+    }
+
+    private static <T> void settleDisabled(Call<T> call) {
+        call.attempt.retire();
+        call.response.complete(call.expired.apply(new Deadline(call.attempt, call.started, true)));
     }
 
     private <T> void start(Call<T> call, Function<Attempt, CompletableFuture<T>> operation) {
@@ -131,27 +154,25 @@ final class SkriptOperations {
         }
     }
 
-    private <T> void expire(Call<T> call) {
-        boolean started;
-        synchronized (this) {
-            if (active != call) {
-                return;
-            }
-            started = call.started;
-            if (started) {
-                call.overdue = true;
-            } else {
-                active = null;
-            }
+    private synchronized <T> void expire(Call<T> call) {
+        if (active != call) {
+            return;
         }
-        call.response.complete(call.expired.apply(new Deadline(call.attempt, started)));
+        if (call.started) {
+            call.overdue = true;
+        } else {
+            active = null;
+        }
+        call.response.complete(call.expired.apply(new Deadline(call.attempt, call.started, false)));
     }
 
     private <T> void done(Call<T> call, T result, Throwable error) {
         synchronized (this) {
-            if (active == call) {
-                active = null;
+            if (active != call) {
+                return;
             }
+            active = null;
+            call.cancelDeadline();
         }
         if (error == null) {
             call.response.complete(result);

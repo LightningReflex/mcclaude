@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
@@ -226,6 +227,9 @@ final class SkriptManager {
                 changes.unloadCompleted = true;
                 changes.runtimeChanged = true;
             }).handle((load, failure) -> {
+                if (attempt.retired()) {
+                    return CompletableFuture.<JsonObject>failedFuture(new CancellationException("McClaude is disabled"));
+                }
                 if (load != null) {
                     changes.runtimeChanged |= load.previousUnloaded() || load.identity() != null;
                 }

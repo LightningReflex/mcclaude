@@ -24,8 +24,8 @@ public class McClaudeCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command,
                              @NotNull String label, @NotNull String[] args) {
-        if (plugin.restartRequired()) {
-            sender.sendMessage(Component.text(McClaudePlugin.RESTART_REQUIRED_MESSAGE, NamedTextColor.RED));
+        if (plugin.restartRequired() != null) {
+            sender.sendMessage(Component.text(plugin.restartRequired(), NamedTextColor.RED));
             return true;
         }
         if (args.length == 0) {
@@ -77,9 +77,11 @@ public class McClaudeCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(Component.text("Reloading McClaude configuration...", NamedTextColor.YELLOW));
 
         plugin.loadConfiguration();
-        plugin.reconnect();
-
-        sender.sendMessage(Component.text("Configuration reloaded. Reconnecting to server.", NamedTextColor.GREEN));
+        if (plugin.reconnect()) {
+            sender.sendMessage(Component.text("Configuration reloaded. Reconnecting to server.", NamedTextColor.GREEN));
+        } else {
+            sender.sendMessage(Component.text(plugin.restartRequired(), NamedTextColor.RED));
+        }
     }
 
     private void handleGui(CommandSender sender) {
