@@ -24,7 +24,7 @@ import config
 import daemon
 from config import private_directory, write_private_json
 from mount_service import (
-    EXPLORER_MOUNT_POINTS, DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive,
+    EXPLORER_MOUNT_POINTS, DaemonError, LabelOutcome, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive,
     explorer_mount_point_key, read_mapping, wait_dav_drains,
 )
 from process_test_support import WINDOWLESS, assert_fixture_process
@@ -332,8 +332,12 @@ class FakeDrive:
 
     def set_label(self, mapping):
         if not mapping.matches(self.target(mapping.drive)):
-            return False
-        return self.labels.setdefault(mapping.explorer_remote, "McClaude") == "McClaude"
+            return LabelOutcome.SKIPPED
+        value = self.labels.get(mapping.explorer_remote, "")
+        if value:
+            return LabelOutcome.ALREADY_FRIENDLY if value == "McClaude" else LabelOutcome.CUSTOM_PRESERVED
+        self.labels[mapping.explorer_remote] = "McClaude"
+        return LabelOutcome.APPLIED
 
     def notify_label(self, mapping):
         if not mapping.matches(self.target(mapping.drive)):
@@ -504,16 +508,75 @@ class MountLifecycleTests(unittest.TestCase):
             self.assertNotIn("warnings", reply)
         self.assertEqual(self.service.native.labels, {read_mapping(self.service.journal).explorer_remote: "McClaude"})
 
+    @unittest.skipUnless(sys.platform == "win32", "Stages drive loss during the native label setter")
+    def test_drive_loss_after_status_keeps_prior_label_failure_until_a_verified_success(self):
+        import winreg
+
+        mapping = self.service.mount()
+        native = WindowsDrive()
+        fake_drive = self.service.native
+        base = r"Software\McClaudeStagedLabelTests-" + secrets.token_hex(16)
+        with patch("mount_service.EXPLORER_MOUNT_POINTS", base), \
+                patch.object(fake_drive, "set_label", wraps=native.set_label), \
+                patch.object(native, "target", return_value=mapping.remote) as live:
+            exact = explorer_mount_point_key(mapping.explorer_remote)
+            try:
+                with patch.object(winreg, "CreateKeyEx", side_effect=PermissionError("private fixture")):
+                    failed = self.request("status")
+                self.assertEqual(failed["mount"], "mounted")
+                self.assertEqual(failed["warnings"][0]["code"], "explorer_label_unavailable")
+
+                # Status sees the fixture's mapped drive. The real setter then sees drive loss.
+                live.return_value = ""
+                with patch.object(winreg, "CreateKeyEx", wraps=winreg.CreateKeyEx) as create:
+                    skipped = self.request("status")
+                self.assertEqual(skipped["mount"], "mounted")
+                self.assertEqual(skipped["warnings"], failed["warnings"])
+                self.assertNotIn("explorer_label", skipped)
+                create.assert_not_called()
+                self.assertFalse(fake_drive.notifications)
+
+                live.return_value = mapping.remote
+                recovered = self.request("status")
+                self.assertEqual(recovered["mount"], "mounted")
+                self.assertNotIn("warnings", recovered)
+                self.assertEqual(fake_drive.notifications, [mapping])
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, exact) as key:
+                    self.assertEqual(winreg.QueryValueEx(key, "_LabelFromReg"), ("McClaude", winreg.REG_SZ))
+            finally:
+                for path in (exact, base):
+                    with suppress(FileNotFoundError):
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+    def test_initial_skip_reports_pending_and_allows_the_next_probe_to_retry(self):
+        self.service.mount()
+        with patch.object(self.service.native, "set_label", return_value=LabelOutcome.SKIPPED):
+            skipped = self.request("status")
+        self.assertEqual(skipped["mount"], "mounted")
+        self.assertEqual(skipped["warnings"][0]["code"], "explorer_label_pending")
+        self.assertNotIn("explorer_label", skipped)
+        self.assertNotIn("warnings", self.request("status"))
+
     def test_replacement_and_stop_leave_previous_labels_in_place(self):
         self.request("mount")
         original = read_mapping(self.service.journal)
         native = self.service.native
         native.labels[original.explorer_remote] = "My files"
-        self.assertEqual(self.request("mount")["mount"], "mounted")
+        with patch.object(native, "set_label", side_effect=PermissionError):
+            self.assertEqual(self.request("mount")["warnings"][0]["code"], "explorer_label_unavailable")
+        with patch.object(native, "notify_label") as repaint:
+            custom = self.request("mount")
+            repaint.assert_not_called()
+        self.assertEqual(custom["mount"], "mounted")
+        self.assertEqual(custom["explorer_label"], "custom_preserved")
+        self.assertIn("Explorer custom label respected", daemon.describe_mount(custom))
+        self.assertNotIn("warnings", custom)
         self.assertEqual(native.labels, {original.explorer_remote: "My files"})
 
         self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
-        self.assertEqual(self.request("mount")["mount"], "mounted")
+        mounted = self.request("mount")
+        self.assertEqual(mounted["mount"], "mounted")
+        self.assertNotIn("explorer_label", mounted)
         replacement = read_mapping(self.service.journal)
         self.assertNotEqual(replacement.explorer_remote, original.explorer_remote)
         expected = {original.explorer_remote: "My files", replacement.explorer_remote: "McClaude"}
@@ -533,7 +596,7 @@ class MountLifecycleTests(unittest.TestCase):
         def delayed(_mapping):
             entered.set()
             release.wait(5)
-            return True
+            return LabelOutcome.ALREADY_FRIENDLY
 
         def request(action):
             return {"action": action, "logon": "test", "deadline": time.monotonic() + 5}
@@ -586,7 +649,7 @@ class MountLifecycleTests(unittest.TestCase):
                 release.wait(5)
                 # The native write may finish against its original key after replacement.
                 native.labels[mapping.explorer_remote] = "McClaude"
-                return True
+                return LabelOutcome.APPLIED
             return set_label(mapping)
 
         with patch.object(native, "set_label", side_effect=delayed):
@@ -863,7 +926,7 @@ class ExplorerLabelKeyTests(unittest.TestCase):
     def test_registry_operations_no_op_on_non_windows(self):
         mapping = Mapping("Z", 8766, "mc-" + "0" * 32)
         native = WindowsDrive()
-        self.assertFalse(native.set_label(mapping))
+        self.assertIs(native.set_label(mapping), LabelOutcome.SKIPPED)
         self.assertFalse(native.notify_label(mapping))
 
 
@@ -883,14 +946,13 @@ class WindowsMappingSafetyTests(unittest.TestCase):
                 patch.object(winreg, "QueryValueEx", side_effect=[FileNotFoundError, ("McClaude", winreg.REG_SZ)]), \
                 patch.object(winreg, "SetValueEx") as write, patch.object(shell, "SHChangeNotify") as notify, \
                 patch.object(shell, "SHILCreateFromPath", return_value=(item, 0)), \
-                patch.object(native, "target", side_effect=[self.mapping.remote, self.mapping.remote,
-                                                            self.mapping.remote, r"\\other\share",
-                                                            self.mapping.remote, self.mapping.remote]):
-            self.assertTrue(native.set_label(self.mapping))
-            self.assertTrue(native.set_label(self.mapping))
+                patch.object(native, "target", return_value=self.mapping.remote) as live:
+            self.assertIs(native.set_label(self.mapping), LabelOutcome.APPLIED)
+            self.assertIs(native.set_label(self.mapping), LabelOutcome.ALREADY_FRIENDLY)
             create.assert_called_with(winreg.HKEY_CURRENT_USER, path, access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE)
             write.assert_called_once_with(create.return_value.__enter__.return_value, "_LabelFromReg", 0,
                                           winreg.REG_SZ, "McClaude")
+            live.side_effect = [self.mapping.remote, r"\\other\share", self.mapping.remote, self.mapping.remote]
             self.assertFalse(native.notify_label(self.mapping))
             self.assertTrue(native.notify_label(self.mapping))
             notify.assert_called_once_with(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_IDLIST | shellcon.SHCNF_FLUSHNOWAIT,
@@ -923,6 +985,17 @@ class WindowsMappingSafetyTests(unittest.TestCase):
             write.assert_not_called()
             remove.assert_not_called()
 
+    def test_set_label_skips_when_drive_changes_while_opening_the_key(self):
+        import winreg
+
+        native = WindowsDrive()
+        with patch.object(native, "target", side_effect=[self.mapping.remote, ""]), \
+                patch.object(winreg, "CreateKeyEx"), patch.object(winreg, "QueryValueEx") as query, \
+                patch.object(winreg, "SetValueEx") as write:
+            self.assertIs(native.set_label(self.mapping), LabelOutcome.SKIPPED)
+            query.assert_not_called()
+            write.assert_not_called()
+
     def test_label_preserves_custom_name_and_sets_an_empty_value(self):
         import winreg
 
@@ -939,12 +1012,12 @@ class WindowsMappingSafetyTests(unittest.TestCase):
                     winreg.SetValueEx(key, "Unrelated", 0, winreg.REG_SZ, "fixture")
                 with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, child) as key:
                     winreg.SetValueEx(key, "Child", 0, winreg.REG_SZ, "fixture")
-                self.assertFalse(native.set_label(self.mapping))
+                self.assertIs(native.set_label(self.mapping), LabelOutcome.CUSTOM_PRESERVED)
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, leaf, access=winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
                     self.assertEqual(winreg.QueryValueEx(key, "_LabelFromReg"), ("My Name", winreg.REG_SZ))
                     self.assertEqual(winreg.QueryValueEx(key, "Unrelated")[0], "fixture")
                     winreg.SetValueEx(key, "_LabelFromReg", 0, winreg.REG_SZ, "")
-                self.assertTrue(native.set_label(self.mapping))
+                self.assertIs(native.set_label(self.mapping), LabelOutcome.APPLIED)
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, leaf) as key:
                     self.assertEqual(winreg.QueryValueEx(key, "_LabelFromReg"), ("McClaude", winreg.REG_SZ))
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, child) as key:

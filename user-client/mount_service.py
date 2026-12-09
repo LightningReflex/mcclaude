@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,6 +38,14 @@ EXPLORER_LABEL_WAIT = 0.15
 
 def explorer_mount_point_key(target: str) -> str:
     return EXPLORER_MOUNT_POINTS + "\\" + target.rstrip("\\").replace("\\", "#")
+
+
+class LabelOutcome(Enum):
+    APPLIED = "applied"
+    ALREADY_FRIENDLY = "already_friendly"
+    CUSTOM_PRESERVED = "custom_preserved"
+    SKIPPED = "skipped"
+    UNAVAILABLE = "unavailable"
 
 
 class DaemonError(Exception):
@@ -184,23 +193,25 @@ class WindowsDrive:
                     f"Windows could not unmap {mapping.drive}: (error {exc.winerror}). Close open drive files and retry.",
                 ) from None
 
-    def set_label(self, mapping: Mapping) -> bool:
-        """Set a missing or empty label. Return whether the product label is present."""
+    def set_label(self, mapping: Mapping) -> LabelOutcome:
+        """Set a missing or empty label on the verified mapping's exact key."""
         if sys.platform != "win32" or not mapping.matches(self.target(mapping.drive)):
-            return False
+            return LabelOutcome.SKIPPED
         import winreg
 
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, explorer_mount_point_key(mapping.explorer_remote),
                                 access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+            if not mapping.matches(self.target(mapping.drive)):
+                return LabelOutcome.SKIPPED
             try:
                 value, _ = winreg.QueryValueEx(key, EXPLORER_LABEL_VALUE)
             except FileNotFoundError:
                 value = ""
             if value != "":
-                return value == EXPLORER_DRIVE_LABEL
+                return LabelOutcome.ALREADY_FRIENDLY if value == EXPLORER_DRIVE_LABEL else LabelOutcome.CUSTOM_PRESERVED
             # Winreg has separate query and write operations for values.
             winreg.SetValueEx(key, EXPLORER_LABEL_VALUE, 0, winreg.REG_SZ, EXPLORER_DRIVE_LABEL)
-            return True
+            return LabelOutcome.APPLIED
 
     def notify_label(self, mapping: Mapping) -> bool:
         if sys.platform != "win32":
@@ -306,7 +317,7 @@ class MountService:
         self._label_done.set()
         self._label_mapping = None
         self._label_next = None
-        self._label_failed = False
+        self._label_outcome: LabelOutcome | None = None
         self.server = None
         self.thread = None
         self.active_settings = None
@@ -335,7 +346,7 @@ class MountService:
                     threading.Thread(target=self._probe_labels, args=(done,),
                                      name="mcclaude-explorer-label", daemon=True).start()
                 except Exception:
-                    self._label_failed = True
+                    self._label_outcome = LabelOutcome.UNAVAILABLE
                     done.set()
             elif committed is not None and committed != self._label_mapping:
                 # Retain one follow-up when the drive changes during a probe.
@@ -344,19 +355,22 @@ class MountService:
 
         done.wait(EXPLORER_LABEL_WAIT)
         with self._label_lock:
-            if self._label_failed:
+            if self._label_outcome is LabelOutcome.UNAVAILABLE:
                 result["warnings"] = [{"code": "explorer_label_unavailable",
                                        "message": "Could not apply or refresh the McClaude label in Explorer"}]
-            elif not self._label_done.is_set():
+            elif self._label_outcome is LabelOutcome.SKIPPED or not self._label_done.is_set():
                 result["warnings"] = [{"code": "explorer_label_pending",
-                                       "message": "Explorer label update is still in progress"}]
+                                       "message": "Explorer label update is pending"}]
+            elif self._label_outcome is LabelOutcome.CUSTOM_PRESERVED:
+                result["explorer_label"] = LabelOutcome.CUSTOM_PRESERVED.value
         return result
 
     def _probe_labels(self, done: threading.Event) -> None:
         while True:
             with self._label_lock:
                 self._label_next = None
-            current = latest = outcome = None
+            current = latest = None
+            outcome = LabelOutcome.SKIPPED
             try:
                 # Resolve the current mapping even if a newer mount superseded the request.
                 current = self._committed_label_mapping()
@@ -365,21 +379,27 @@ class MountService:
                     if self._label_next == current:
                         self._label_next = None
                 if current:
-                    product_label = self.native.set_label(current)
+                    candidate = self.native.set_label(current)
                     latest = self._committed_label_mapping()
-                    if latest == current and (not product_label or self.native.notify_label(current)):
+                    if latest == current and (
+                        candidate is LabelOutcome.CUSTOM_PRESERVED
+                        or (candidate in (LabelOutcome.APPLIED, LabelOutcome.ALREADY_FRIENDLY)
+                            and self.native.notify_label(current))
+                    ):
                         latest = self._committed_label_mapping()
-                        outcome = True
+                        if latest == current and current.matches(self.native.target(current.drive)):
+                            outcome = candidate
             except Exception:
                 # Registry, Shell and mapping errors can carry private paths.
-                outcome = False
+                outcome = LabelOutcome.UNAVAILABLE
             with self._label_lock:
-                if outcome is False:
-                    self._label_failed = True
-                if self._label_next is not None or (latest is not None and latest != current):
+                followup = self._label_next is not None or (latest is not None and latest != current)
+                if outcome is LabelOutcome.UNAVAILABLE or (not followup and outcome is not LabelOutcome.SKIPPED):
+                    self._label_outcome = outcome
+                elif self._label_outcome is not LabelOutcome.UNAVAILABLE:
+                    self._label_outcome = LabelOutcome.SKIPPED
+                if followup:
                     continue
-                if outcome is True and latest == current:
-                    self._label_failed = False
                 done.set()
                 return
 

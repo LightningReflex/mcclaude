@@ -63,6 +63,8 @@ def describe_mount(status: dict) -> str:
         label += ". Relay unavailable"
     if status.get("webdav") == "interrupted":
         label += ". WebDAV drain did not finish before shutdown"
+    if status.get("explorer_label") == "custom_preserved":
+        label += ". Explorer custom label respected"
     for warning in status.get("warnings", []):
         label += f". {warning['message']}"
     return label
