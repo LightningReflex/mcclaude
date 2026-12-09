@@ -339,7 +339,7 @@ class ControlServer(socketserver.ThreadingTCPServer):
     def __init__(self, runtime: Path, logon: str):
         self.key = secrets.token_bytes(32)
         self.logon = logon
-        self.mount_service = MountService(runtime, logon)
+        self.mount_service = MountService(runtime, logon, probe_entry=DAEMON_ENTRY)
         self.operation = threading.Lock()
         self.operation_name = None
         self.handshakes = threading.BoundedSemaphore(16)

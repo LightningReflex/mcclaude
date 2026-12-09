@@ -79,6 +79,27 @@ class InstructionTests(unittest.TestCase):
 
 
 class ChoiceUITests(unittest.IsolatedAsyncioTestCase):
+    async def test_quit_and_unmount_displays_interrupted_drain_before_closing(self):
+        result = {"daemon": "stopped", "mount": "unmounted", "webdav": "interrupted"}
+        app = App()
+        with patch.object(tui.MainScreen, "on_mount"), \
+                patch.object(tui, "daemon_stop", return_value=result) as stop, \
+                patch.object(app, "exit", wraps=app.exit) as exit_dashboard:
+            async with app.run_test(size=(100, 40)) as pilot:
+                await app.push_screen(tui.MainScreen())
+                await pilot.pause()
+                self.assertTrue(await pilot.click("#quit-unmount-btn"))
+                self.assertTrue(await pilot.click("#confirm-quit"))
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                stop.assert_called_once_with()
+                exit_dashboard.assert_not_called()
+                message = str(app.screen.query_one("#shutdown-warning", Static).render())
+                self.assertIn("WebDAV requests were interrupted", message)
+                self.assertIn("Check any file operation", message)
+                self.assertTrue(await pilot.click("#close-after-shutdown"))
+                exit_dashboard.assert_called_once_with()
+
     async def test_setup_and_settings_fail_privately_and_allow_retry(self):
         secret = secrets.token_hex(24)
         for screen_type, button, status_id in (

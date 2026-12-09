@@ -11,8 +11,10 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -22,6 +24,7 @@ import config
 import daemon
 from config import private_directory, write_private_json
 from mount_service import DaemonError, Mapping, MountConfig, MountService, RelayCheck, WindowsDrive, read_mapping, wait_dav_drains
+from smoke_headless_client import fixture_handler
 
 
 class DaemonLifecycleTests(unittest.TestCase):
@@ -320,6 +323,59 @@ class FakeDrive:
         self.targets.pop(mapping.drive)
 
 
+class RelayReadinessTests(unittest.TestCase):
+    def test_expired_trickling_probe_allows_immediate_healthy_config_retry(self):
+        reached = threading.Event()
+        disconnected = threading.Event()
+        release = threading.Event()
+
+        class Trickle(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "4096")
+                self.end_headers()
+                reached.set()
+                try:
+                    while not release.wait(0.1):
+                        self.wfile.write(b"x")
+                except OSError:
+                    disconnected.set()
+
+            def log_message(self, *_):
+                pass
+
+        class Healthy(Trickle):
+            def do_GET(self):
+                body = b'{"servers":[]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory() as root, \
+                ThreadingHTTPServer(("127.0.0.1", 0), Trickle) as slow, \
+                ThreadingHTTPServer(("127.0.0.1", 0), Healthy) as healthy:
+            for relay in (slow, healthy):
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+            service = MountService(Path(root), "test")
+            token = secrets.token_hex(16)
+            settings = MountConfig("Z", 8766, f"http://127.0.0.1:{slow.server_port}", token)
+            try:
+                with self.assertRaises(DaemonError) as timeout:
+                    service._require_relay(settings)
+                self.assertEqual(timeout.exception.code, "relay_timeout")
+                self.assertTrue(reached.is_set())
+                expired = service.relay_check
+                corrected = MountConfig("Z", 8766, f"http://127.0.0.1:{healthy.server_port}", token)
+                self.assertEqual(service._require_relay(corrected).servers, 0)
+                self.assertTrue(expired.done.is_set())
+                self.assertTrue(disconnected.wait(2), "The timed-out HTTP connection survived the probe.")
+            finally:
+                release.set()
+                slow.shutdown()
+                healthy.shutdown()
+
+
 class MountLifecycleTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="mcclaude-mount-test-")
@@ -466,6 +522,63 @@ class MountLifecycleTests(unittest.TestCase):
                 self.assertEqual(native.target("Z"), original.remote)
                 self.assertEqual(read_mapping(self.service.journal), original)
                 self.assertFalse(self.service.pending.exists())
+
+    def test_dav_lock_refresh_survives_failed_same_port_replacement(self):
+        relay = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), fixture_handler(self.saved.token)))
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.shutdown)
+        self.saved = MountConfig("Z", self.port, f"http://127.0.0.1:{relay.server_port}", self.saved.token)
+        self.service.mount()
+        original = read_mapping(self.service.journal)
+        original_path = f"/{original.share}/Fixture/example.txt"
+
+        def dav(method, path, body=None, headers=None):
+            connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                connection.request(method, path, body=body, headers=headers or {})
+                response = connection.getresponse()
+                response.read()
+                return response.status, response.getheader("Lock-Token")
+            finally:
+                connection.close()
+
+        body = (b'<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>'
+                b'<D:locktype><D:write/></D:locktype><D:owner>test</D:owner></D:lockinfo>')
+        status, lock = dav("LOCK", original_path, body, {"Content-Type": "application/xml", "Timeout": "Second-60"})
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(lock)
+        refresh = {"If": f"({lock})", "Timeout": "Second-60"}
+        self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+
+        candidates = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def fail_mount(mapping):
+            candidates.append(mapping)
+            started.set()
+            release.wait(10)
+            raise DaemonError("mount_failed", "Fixture mapping failure")
+
+        self.saved = MountConfig("Y", self.port, self.saved.url, self.saved.token)
+        try:
+            with patch.object(self.service.native, "mount", side_effect=fail_mount), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(self.service.mount)
+                try:
+                    self.assertTrue(started.wait(5))
+                    candidate_path = f"/{candidates[0].share}/Fixture/example.txt"
+                    self.assertEqual(dav("PROPFIND", candidate_path, headers={"Depth": "0"})[0], 207)
+                    self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+                finally:
+                    release.set()
+                with self.assertRaises(DaemonError) as failure:
+                    result.result(timeout=5)
+                self.assertEqual(failure.exception.code, "mount_failed")
+            self.assertEqual(dav("LOCK", original_path, headers=refresh)[0], 200)
+        finally:
+            with suppress(OSError):
+                dav("UNLOCK", original_path, headers={"Lock-Token": lock})
 
     def test_failed_journal_commit_restores_original_mount(self):
         self.service.mount()

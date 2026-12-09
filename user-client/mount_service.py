@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +27,7 @@ from drive import DAV_PORT, McclaudeDAVProvider
 
 DAV_SHUTDOWN_GRACE = 3
 RELAY_PROBE_TIMEOUT = 3
+RELAY_PROBE_PROCESS_TIMEOUT = RELAY_PROBE_TIMEOUT - 0.5
 RELAY_REFRESH_INTERVAL = 15
 
 
@@ -190,22 +193,30 @@ class ExclusiveDAVServer(CherootServer):
 @dataclass
 class RelayCheck:
     settings: MountConfig
+    entry: Path
     started: float = field(default_factory=time.monotonic)
     done: threading.Event = field(default_factory=threading.Event)
     servers: int | None = None
+    timed_out: bool = False
 
     def run(self) -> None:
         try:
-            api = McclaudeAPI(self.settings.url, self.settings.token)
-            api.timeout = (1, 1)
-            with api.session:
-                for scheme in ("http://", "https://"):
-                    api.session.mount(scheme, HTTPAdapter(max_retries=0))
-                servers = api.list_servers()
-                if isinstance(servers, list):
-                    self.servers = len(servers)
-        except Exception:
-            pass  # The upstream response or transport error may contain credentials.
+            # HTTP read timeouts bound inactivity. A process deadline also bounds
+            # DNS, response headers, and continuously arriving response bytes.
+            reply = subprocess.run(
+                [sys.executable, str(self.entry), "_check_relay"],
+                input=json.dumps([self.settings.url, self.settings.token]).encode("utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=max(0, self.started + RELAY_PROBE_PROCESS_TIMEOUT - time.monotonic()),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if reply.returncode == 0:
+                self.servers = int(reply.stdout)
+            self.timed_out = reply.returncode == 2
+        except subprocess.TimeoutExpired:
+            self.timed_out = True
+        except (OSError, ValueError):
+            pass
         finally:
             self.done.set()
 
@@ -217,15 +228,36 @@ class RelayCheck:
         return {"relay": "checking"}
 
 
+def run_relay_probe() -> int:
+    # Bound the helper even if its daemon exits during a background check.
+    deadline = threading.Timer(RELAY_PROBE_PROCESS_TIMEOUT, os._exit, args=(2,))
+    deadline.daemon = True
+    deadline.start()
+    try:
+        url, token = json.load(sys.stdin)
+        api = McclaudeAPI(url, token)
+        api.timeout = (1, 1)
+        with api.session:
+            for scheme in ("http://", "https://"):
+                api.session.mount(scheme, HTTPAdapter(max_retries=0))
+            print(len(api.list_servers()))
+        return 0
+    except Exception:
+        return 1  # Transport or upstream errors may contain credentials.
+    finally:
+        deadline.cancel()
+
+
 def _offline_dav(environ, start_response):
     start_response("503 Service Unavailable", [("Content-Length", "0")])
     return [b""]
 
 
 class MountService:
-    def __init__(self, runtime: Path, logon: str):
+    def __init__(self, runtime: Path, logon: str, *, probe_entry: Path | None = None):
         self.journal = runtime / f"mapping-{logon}.json"
         self.pending = runtime / f"pending-mapping-{logon}.json"
+        self.probe_entry = probe_entry or Path(__file__).with_name("cli.py")
         self.native = WindowsDrive() if sys.platform == "win32" else None
         self.server = None
         self.thread = None
@@ -301,7 +333,7 @@ class MountService:
             if (not force and current.settings == settings
                     and time.monotonic() - current.started < RELAY_REFRESH_INTERVAL):
                 return current
-        self.relay_check = RelayCheck(settings)
+        self.relay_check = RelayCheck(settings, self.probe_entry)
         threading.Thread(target=self.relay_check.run, name="mcclaude-relay-check", daemon=True).start()
         return self.relay_check
 
@@ -314,7 +346,7 @@ class MountService:
         state = self.status(True)
         state["relay"] = "unavailable"
         state.pop("server_count", None)
-        if not check or not check.done.is_set():
+        if not check or not check.done.is_set() or check.timed_out:
             raise DaemonError("relay_timeout", "Relay readiness check timed out.", state=state)
         raise DaemonError("relay_unavailable", "Could not list servers. Check the relay URL, token, and connection.", state=state)
 
@@ -343,13 +375,13 @@ class MountService:
 
     def _resume_mapping(self, mapping: Mapping, settings: MountConfig, readiness: RelayCheck, owned: bool) -> None:
         if self.server and self.thread.is_alive():
-            app = self._dav_app((mapping, settings)) if self.active_settings != settings else None
+            app = self._dav_app(mapping, settings) if self.active_settings != settings else None
             if not owned:
                 self._map_drive(mapping)
             if app is not None:
                 self.server.wsgi_app = app
         else:
-            server, thread = self._start_dav(mapping.port, self._dav_app((mapping, settings)))
+            server, thread = self._start_dav(mapping.port, self._dav_app(mapping, settings))
             try:
                 if not owned:
                     self._map_drive(mapping)
@@ -362,13 +394,12 @@ class MountService:
 
     def _replace_mapping(self, previous: Mapping | None, settings: MountConfig, readiness: RelayCheck) -> None:
         mapping = Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16))
-        app = self._dav_app((mapping, settings))
+        app = self._dav_app(mapping, settings)
         old_server = self.server
         old_app = old_server.wsgi_app if old_server else None
         old_mapped = bool(previous and previous.matches(self.native.target(previous.drive)))
         same_port = old_server is not None and settings.port == old_server.bind_addr[1]
         if same_port:
-            both_apps = self._dav_app((previous, self.active_settings), (mapping, settings))
             server, thread = old_server, self.thread
         else:
             server, thread = self._start_dav(mapping.port, app)
@@ -379,7 +410,15 @@ class MountService:
                 self._retire(server)
             raise
         if same_port:
-            server.wsgi_app = both_apps
+            candidate_path = "/" + mapping.share
+
+            def route(environ, start_response):
+                path = environ["PATH_INFO"].lower()
+                target = app if path == candidate_path or path.startswith(candidate_path + "/") else old_app
+                return target(environ, start_response)
+
+            # Keep the existing app and its DAV locks active throughout the transaction.
+            server.wsgi_app = route
         try:
             same_drive = previous and previous.drive == mapping.drive
             if same_drive and old_mapped:
@@ -430,11 +469,10 @@ class MountService:
             if mapping.matches(self.native.target(mapping.drive)):
                 raise DaemonError("unmount_failed", f"Windows still reports {mapping.drive}: as mapped.")
 
-    def _dav_app(self, *shares):
+    def _dav_app(self, mapping: Mapping, settings: MountConfig):
         return WsgiDAVApp({
             "provider_mapping": {
-                "/" + mapping.share: McclaudeDAVProvider(McclaudeAPI(settings.url, settings.token), settings.drive)
-                for mapping, settings in shares
+                "/" + mapping.share: McclaudeDAVProvider(McclaudeAPI(settings.url, settings.token), settings.drive),
             },
             "host": "127.0.0.1",
             "verbose": 0, "logging": {"enable": False},

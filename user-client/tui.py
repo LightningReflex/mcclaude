@@ -338,7 +338,23 @@ class MainScreen(Screen):
             self.query_one("#status", Static).update(f"[red]{escape(error)}[/red]")
             self.refresh_daemon()
         elif action == "quit":
-            self.app.exit()
+            if status["daemon"] != "stopped" or status["mount"] not in {"unmounted", "unsupported"}:
+                self._show_daemon_status(status)
+                self.query_one("#status", Static).update(
+                    "[yellow]Shutdown is incomplete. Check status and retry Quit & Unmount.[/yellow]"
+                )
+            elif status.get("webdav") not in {None, "drained"}:
+                self._show_daemon_status(status)
+                warning = (
+                    "WebDAV requests were interrupted during shutdown."
+                    if status["webdav"] == "interrupted" else "WebDAV cleanup did not report completion."
+                )
+                self.app.push_screen(
+                    QuitConfirmModal(warning=f"{warning} Check any file operation that was in progress."),
+                    lambda confirmed: self.app.exit() if confirmed else None,
+                )
+            else:
+                self.app.exit()
         elif action == "reset":
             try:
                 self.app.uninstall_screen("setup")
@@ -485,7 +501,7 @@ class UpdateModal(ModalScreen[bool]):
 
 
 class QuitConfirmModal(ModalScreen[bool]):
-    """Confirmation dialog for explicitly stopping the daemon."""
+    """Confirm shutdown or acknowledge an unfinished WebDAV drain."""
 
     CSS = """
     QuitConfirmModal {
@@ -509,19 +525,25 @@ class QuitConfirmModal(ModalScreen[bool]):
     }
     """
 
+    def __init__(self, *, warning: str | None = None):
+        super().__init__()
+        self.warning = warning
+
     def compose(self) -> ComposeResult:
         with Container(id="quit-dialog"):
-            yield Static("[b]Stop McClaude?[/b]")
-            yield Static("This unmounts the drive, stops the daemon, and closes the dashboard.")
-            with Horizontal(id="quit-buttons"):
-                yield Button("Quit & Unmount", classes="btn-quit",id="confirm-quit")
-                yield Button("Cancel", id="cancel-quit")
+            if self.warning:
+                yield Static("[b]Daemon stopped[/b]")
+                yield Static(self.warning, id="shutdown-warning")
+                yield Button("Close Dashboard", classes="btn-quit", id="close-after-shutdown")
+            else:
+                yield Static("[b]Stop McClaude?[/b]")
+                yield Static("This unmounts the drive, stops the daemon, and closes the dashboard.")
+                with Horizontal(id="quit-buttons"):
+                    yield Button("Quit & Unmount", classes="btn-quit", id="confirm-quit")
+                    yield Button("Cancel", id="cancel-quit")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "confirm-quit":
-            self.dismiss(True)
-        else:
-            self.dismiss(False)
+        self.dismiss(event.button.id in {"confirm-quit", "close-after-shutdown"})
 
 
 class McclaudeApp(App):

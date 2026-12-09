@@ -6,7 +6,7 @@ import sys
 
 from config import ConfigError
 from daemon import daemon_mount, daemon_start, daemon_status, daemon_stop, daemon_unmount, describe_mount, serve_daemon
-from mount_service import DaemonError
+from mount_service import DaemonError, run_relay_probe
 
 
 _EXIT_CODES = {
@@ -25,6 +25,8 @@ def cli_main(argv: list[str] | None = None) -> int:
 
         McclaudeApp().run()
         return 0
+    if argv == ["_check_relay"]:
+        return run_relay_probe()
     if argv and argv[0] == "_serve":
         try:
             return serve_daemon(float(argv[1]) if len(argv) == 2 else None)
