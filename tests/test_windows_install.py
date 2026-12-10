@@ -264,6 +264,8 @@ class WindowsInstallTests(unittest.TestCase):
             wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
         self.assertFalse(self.root.exists())
         self.assertEqual(config_sentinel.read_text(encoding="utf-8"), "keep")
+        transactions = wi.CONFIG_DIR / "transactions"
+        self.assertFalse(transactions.exists() and any(transactions.iterdir()))
         config_sentinel.unlink()
 
     def test_uninstall_refuses_foreign_directory(self):
@@ -750,6 +752,8 @@ class WindowsInstallTests(unittest.TestCase):
         original_remove = wi.shutil.rmtree
         def fail_remove(path, *args, **kwargs):
             if Path(path).name.startswith(".McClaude-removing-"):
+                (Path(path) / "install-id.json").unlink(missing_ok=True)
+                (Path(path) / "cleanup-pending").unlink(missing_ok=True)
                 raise PermissionError("active file")
             return original_remove(path, *args, **kwargs)
         with patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}), \
@@ -774,13 +778,15 @@ class WindowsInstallTests(unittest.TestCase):
             created = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
                                  manage_path=False, create_environment=False)
         candidate = created["version"]
-        transaction_id = json.loads((self.root / "releases" / candidate / "transaction-owner.json").read_text())["transaction_id"]
+        transaction_id = "a" * 32
         wi._save_journal({"operation": "install", "phase": "prepared", "root": str(self.root.resolve()),
                           "transaction_id": transaction_id, "candidate_created_by_transaction": True,
                           "old_version": old["version"], "candidate": candidate, "stage": None,
                           "task": {"installed": False, "enabled": False},
                           "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None,
                           "files": wi._file_snapshot_json({self.root / "current.json": original})})
+        wi._write_proof(self.root, transaction_id, "candidate", self.root / "releases" / candidate,
+                        digest=candidate)
         wi._recover_pending(self.root, scheduler)
         self.assertEqual((self.root / "current.json").read_bytes(), original)
         self.assertFalse((self.root / "releases" / candidate).exists())
@@ -894,9 +900,167 @@ class WindowsInstallTests(unittest.TestCase):
                           "task": {"installed": False, "enabled": False},
                           "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None,
                           "files": wi._file_snapshot_json({self.root / "current.json": current})})
+        wi._write_proof(self.root, transaction_id, "quarantine", quarantine,
+                        digest=old["version"])
         wi._recover_pending(self.root, scheduler)
         self.assertTrue(source.is_dir())
         self.assertFalse(quarantine.exists())
+
+    def test_partial_quarantine_delete_retries_after_in_tree_marker_is_gone(self):
+        candidate = "a" * 64
+        transaction_id = "c" * 32
+        quarantine = self.root / "releases" / (".quarantine-" + candidate + "-fixture1")
+        quarantine.mkdir(parents=True)
+        marker = quarantine / "quarantine-owner.json"
+        marker.write_text(json.dumps({"transaction_id": transaction_id}))
+        wi._save_journal({"operation": "install", "phase": "quarantine_cleanup",
+                          "root": str(self.root.resolve()), "transaction_id": transaction_id,
+                          "candidate": candidate, "candidate_created_by_transaction": False,
+                          "old_version": None, "stage": None, "quarantine": str(quarantine),
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "files": {}})
+        wi._write_proof(self.root, transaction_id, "quarantine", quarantine, digest=candidate)
+        remove = wi.shutil.rmtree
+        failed = False
+        def partial_delete(path, *args, **kwargs):
+            nonlocal failed
+            if Path(path) == quarantine and not failed:
+                failed = True
+                marker.unlink()
+                raise PermissionError("fixture lock")
+            return remove(path, *args, **kwargs)
+        with patch.object(wi.shutil, "rmtree", side_effect=partial_delete):
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._recover_pending(self.root, FakeScheduler())
+        self.assertEqual(error.exception.code, "cleanup_pending")
+        self.assertTrue(quarantine.exists())
+        self.assertTrue(wi._proof_path(transaction_id, "quarantine").exists())
+        wi._recover_pending(self.root, FakeScheduler())
+        self.assertFalse(quarantine.exists())
+        self.assertFalse(wi._journal_path().exists())
+        self.assertFalse(wi._proof_path(transaction_id, "quarantine").exists())
+
+    def test_partial_stage_delete_retries_after_in_tree_marker_is_gone(self):
+        candidate = "a" * 64
+        transaction_id = "d" * 32
+        stage = self.root / "releases" / ".stage-fixture1"
+        stage.mkdir(parents=True)
+        marker = stage / "transaction-owner.json"
+        marker.write_text(json.dumps({"transaction_id": transaction_id}))
+        wi._save_journal({"operation": "install", "phase": "prepared",
+                          "root": str(self.root.resolve()), "transaction_id": transaction_id,
+                          "candidate": candidate, "candidate_created_by_transaction": False,
+                          "old_version": None, "stage": stage.name,
+                          "task": {"installed": False, "enabled": False},
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None, "files": {}})
+        wi._write_proof(self.root, transaction_id, "stage", stage, digest=candidate)
+        remove = wi.shutil.rmtree
+        failed = False
+        def partial_delete(path, *args, **kwargs):
+            nonlocal failed
+            if Path(path) == stage and not failed:
+                failed = True
+                marker.unlink()
+                raise PermissionError("fixture lock")
+            return remove(path, *args, **kwargs)
+        with patch.object(wi.shutil, "rmtree", side_effect=partial_delete):
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._recover_pending(self.root, FakeScheduler())
+        self.assertEqual(error.exception.code, "recovery_required")
+        self.assertTrue(stage.exists())
+        wi._recover_pending(self.root, FakeScheduler())
+        self.assertFalse(stage.exists())
+        self.assertFalse(wi._proof_path(transaction_id, "stage").exists())
+
+    def test_empty_stage_created_before_file_id_update_recovers(self):
+        candidate = "a" * 64
+        transaction_id = "9" * 32
+        stage = self.root / "releases" / ".stage-fixture1"
+        wi._save_journal({"operation": "install", "phase": "prepared",
+                          "root": str(self.root.resolve()), "transaction_id": transaction_id,
+                          "candidate": candidate, "candidate_created_by_transaction": False,
+                          "old_version": None, "stage": stage.name,
+                          "task": {"installed": False, "enabled": False},
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None, "files": {}})
+        wi._write_proof(self.root, transaction_id, "stage", stage, digest=candidate)
+        stage.mkdir(parents=True)
+        wi._recover_pending(self.root, FakeScheduler())
+        self.assertFalse(stage.exists())
+        self.assertFalse(wi._journal_path().exists())
+
+    def test_partial_candidate_delete_retries_after_manifest_is_gone(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            old = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                             manage_path=False, create_environment=False)
+            old_pointer = (self.root / "current.json").read_bytes()
+            self.bundle.write_text("print('candidate')\n", encoding="utf-8")
+            candidate = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                   manage_path=False, create_environment=False)["version"]
+        transaction_id = "f" * 32
+        release = self.root / "releases" / candidate
+        wi._save_journal({"operation": "install", "phase": "prepared", "root": str(self.root.resolve()),
+                          "transaction_id": transaction_id, "candidate": candidate,
+                          "candidate_created_by_transaction": True, "old_version": old["version"],
+                          "stage": None, "task": {"installed": False, "enabled": False},
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None,
+                          "files": wi._file_snapshot_json({self.root / "current.json": old_pointer})})
+        wi._write_proof(self.root, transaction_id, "candidate", release, digest=candidate)
+        remove = wi.shutil.rmtree
+        failed = False
+        def partial_delete(path, *args, **kwargs):
+            nonlocal failed
+            if Path(path) == release and not failed:
+                failed = True
+                (release / "manifest.json").unlink()
+                raise PermissionError("fixture lock")
+            return remove(path, *args, **kwargs)
+        with patch.object(wi.shutil, "rmtree", side_effect=partial_delete):
+            with self.assertRaises(wi.InstallFailure):
+                wi._recover_pending(self.root, scheduler)
+        self.assertTrue(release.exists())
+        self.assertTrue(wi._proof_path(transaction_id, "candidate").exists())
+        wi._recover_pending(self.root, scheduler)
+        self.assertFalse(release.exists())
+        self.assertFalse(wi._proof_path(transaction_id, "candidate").exists())
+
+    def test_external_proof_corruption_and_target_replacement_fail_closed(self):
+        candidate = "a" * 64
+        transaction_id = "e" * 32
+        quarantine = self.root / "releases" / (".quarantine-" + candidate + "-fixture1")
+        quarantine.mkdir(parents=True)
+        unrelated = self.root.parent / "outside"
+        unrelated.mkdir()
+        sentinel = unrelated / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        wi._save_journal({"operation": "install", "phase": "quarantine_cleanup",
+                          "root": str(self.root.resolve()), "transaction_id": transaction_id,
+                          "candidate": candidate, "candidate_created_by_transaction": False,
+                          "old_version": None, "stage": None, "quarantine": str(quarantine),
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "files": {}})
+        wi._write_proof(self.root, transaction_id, "quarantine", quarantine, digest=candidate)
+        proof = wi._proof_path(transaction_id, "quarantine")
+        original = proof.read_text(encoding="utf-8")
+        corrupted = json.loads(original)
+        corrupted["target"] = str(unrelated)
+        proof.write_text(json.dumps(corrupted), encoding="utf-8")
+        with self.assertRaises(wi.InstallFailure):
+            wi._recover_pending(self.root, FakeScheduler())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        proof.write_text(original, encoding="utf-8")
+        junction = Path.is_junction
+        with patch.object(Path, "is_junction", autospec=True,
+                          side_effect=lambda item: item == proof.parent or junction(item)):
+            with self.assertRaises(wi.InstallFailure):
+                wi._recover_pending(self.root, FakeScheduler())
+        self.assertTrue(quarantine.exists())
+        moved = quarantine.with_name(quarantine.name + "-old")
+        quarantine.rename(moved)
+        quarantine.mkdir()
+        (quarantine / "replacement.txt").write_text("keep", encoding="utf-8")
+        with self.assertRaises(wi.InstallFailure):
+            wi._recover_pending(self.root, FakeScheduler())
+        self.assertTrue((quarantine / "replacement.txt").is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
 
     def test_install_resumes_partial_uninstall_tombstone(self):
         scheduler = FakeScheduler()
@@ -916,6 +1080,7 @@ class WindowsInstallTests(unittest.TestCase):
             wi._save_journal({"operation": "uninstall", "phase": "cleanup", "root": str(self.root.resolve()),
                               "transaction_id": transaction_id, "tombstone": str(tombstone),
                               "daemon": {"daemon": "stopped", "mount": "unmounted"}})
+            wi._write_proof(self.root, transaction_id, "tombstone", tombstone)
             repaired = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
                                   manage_path=False, create_environment=False)
         self.assertTrue(repaired["ok"])

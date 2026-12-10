@@ -19,8 +19,9 @@ import tui
 from api import ApiError, McclaudeAPI
 from mount_service import FRIENDLY_MAPPING_VERSION, Mapping, MountConfig, MountService
 from textual.app import App
+from textual.css.query import NoMatches
 from textual.events import Key
-from textual.widgets import Checkbox, Input, Static
+from textual.widgets import Button, Checkbox, Input, Static
 from textual.worker import WorkerCancelled
 from wsgidav.dav_error import DAVError
 
@@ -150,8 +151,20 @@ class ShutdownUITests(unittest.IsolatedAsyncioTestCase):
 
     async def _confirm_stop(self, pilot):
         self.assertTrue(await pilot.click("#quit-unmount-btn"))
+        deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            screen = pilot.app.screen
+            if isinstance(screen, tui.QuitConfirmModal):
+                try:
+                    confirm = screen.query_one("#confirm-quit", Button)
+                except NoMatches:
+                    confirm = None
+                if confirm is not None and confirm.is_mounted and confirm.is_on_screen:
+                    break
+            if asyncio.get_running_loop().time() >= deadline:
+                self.fail("Quit confirmation modal did not become visible")
+            await asyncio.sleep(0.01)
         self.assertTrue(await pilot.click("#confirm-quit"))
-        await pilot.pause()  # Let the modal dismissal and callback reach the dashboard.
 
     async def test_priority_quit_queued_at_confirmation_waits_for_stop_and_acknowledgement(self):
         press = tui.QuitConfirmModal.on_button_pressed

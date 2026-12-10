@@ -45,7 +45,11 @@ Installer transactions are recorded in the protected roaming McClaude config
 directory. A crash during integration changes is rolled back on the next
 install or uninstall; a crash during final file cleanup is resumed from an
 owned tombstone. Journal paths and release names are validated before recovery;
-a transaction marker must match before a newly created candidate is deleted.
+protected proofs under the roaming config's `transactions/` directory record
+the exact owned target, transaction ID, digest, and directory identity. The
+proof stays outside the tree being removed, so cleanup can retry after a
+partial deletion. Proofs are removed after the target is absent and the
+transaction is finalized.
 Previously existing inactive releases remain available after rollback.
 `autostart status` reports pending cleanup. MCP registrations
 are checked against the exact prior owned entry, including command, arguments,

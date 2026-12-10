@@ -54,24 +54,52 @@ if sys.argv[1:2] == ["_login"]:
 code = subprocess.call(args, env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.argv[1:2] == ["_login"] else 0)
 if code == 0 and (root / "cleanup-pending").is_file():
     pending = json.loads((root / "cleanup-pending").read_text(encoding="utf-8"))
-    cleanup = (
-        "import ctypes,shutil,sys,time\\n"
-        "from pathlib import Path\\n"
-        "p=int(sys.argv[1]); r=Path(sys.argv[2]); t=Path(sys.argv[3]); j=Path(sys.argv[4]); k=ctypes.windll.kernel32\\n"
-        "h=k.OpenProcess(0x00100000,False,p)\\n"
-        "k.WaitForSingleObject(h,30000) if h else None\\n"
-        "k.CloseHandle(h) if h else None\\n"
-        "for attempt in range(150):\\n"
-        "    try:\\n"
-        "        if r.exists() and not t.exists(): r.rename(t)\\n"
-        "        if t.exists(): shutil.rmtree(t)\\n"
-        "        j.unlink(missing_ok=True); break\\n"
-        "    except OSError:\\n"
-        "        time.sleep(.2)\\n"
-        "else:\\n"
-        "    try: Path(t if t.exists() else r,'cleanup-error.txt').write_text('cleanup_failed')\\n"
-        "    except OSError: pass\\n"
-    )
+    cleanup = r"""import ctypes,json,os,re,shutil,sys,time
+from pathlib import Path
+p=int(sys.argv[1]); r=Path(sys.argv[2]); t=Path(sys.argv[3]); j=Path(sys.argv[4])
+config=Path(os.environ["MCCLAUDE_CONFIG_DIR"]).resolve() if os.environ.get("MCCLAUDE_CONFIG_DIR") else Path(os.environ["APPDATA"])/"mcclaude"
+if j != config/"install-transaction.json" or j.is_symlink() or j.is_junction(): sys.exit(2)
+doc=json.loads(j.read_text(encoding="utf-8")); tx=doc.get("transaction_id")
+if (not isinstance(tx,str) or not re.fullmatch(r"[0-9a-f]{32}",tx)
+    or doc.get("schema")!=1 or doc.get("operation")!="uninstall" or doc.get("phase")!="cleanup"
+    or doc.get("root")!=str(r.resolve()) or doc.get("tombstone")!=str(t)
+    or t.parent.resolve()!=r.parent.resolve() or t.name!=".McClaude-removing-"+tx): sys.exit(2)
+proof_path=config/"transactions"/tx/"tombstone.json"
+base=config/"transactions"
+if (base.is_symlink() or base.is_junction() or proof_path.parent.is_symlink()
+    or proof_path.parent.is_junction() or proof_path.parent.resolve().parent!=base.resolve()
+    or proof_path.is_symlink() or proof_path.is_junction()): sys.exit(2)
+proof=json.loads(proof_path.read_text(encoding="utf-8"))
+if (proof.get("schema")!=1 or proof.get("transaction_id")!=tx or proof.get("kind")!="tombstone"
+    or proof.get("root")!=str(r.resolve()) or proof.get("target")!=str(t)
+    or proof.get("name")!=t.name or proof.get("digest") is not None
+    or proof.get("file_id") is None): sys.exit(2)
+k=ctypes.windll.kernel32; h=k.OpenProcess(0x00100000,False,p)
+k.WaitForSingleObject(h,30000) if h else None
+k.CloseHandle(h) if h else None
+for attempt in range(150):
+    try:
+        if r.exists() and t.exists(): sys.exit(2)
+        target=r if r.exists() else t
+        if target.exists() and (target.is_symlink() or target.is_junction()
+                                or target.stat().st_ino!=proof["file_id"]): sys.exit(2)
+        if r.exists(): r.rename(t)
+        if t.exists(): shutil.rmtree(t)
+        if not r.exists() and not t.exists():
+            j.unlink(missing_ok=True); proof_path.unlink(missing_ok=True); proof_path.parent.rmdir()
+            for directory in (config/"transactions").iterdir():
+                if not directory.is_dir() or directory.is_symlink() or directory.is_junction() or not re.fullmatch(r"[0-9a-f]{32}",directory.name): continue
+                for item in directory.glob("*.json"):
+                    try:
+                        record=json.loads(item.read_text(encoding="utf-8"))
+                        if record.get("root")==str(r.resolve()) and not Path(record["target"]).exists(): item.unlink()
+                    except (OSError,ValueError,TypeError,KeyError): pass
+                if not any(directory.iterdir()): directory.rmdir()
+            sys.exit(0)
+    except OSError:
+        time.sleep(.2)
+sys.exit(1)
+"""
     try:
         subprocess.Popen([sys._base_executable, "-c", cleanup, str(os.getpid()), str(root),
                           pending["tombstone"], pending["journal"]],
@@ -771,6 +799,95 @@ def _journal_path() -> Path:
     return CONFIG_DIR / "install-transaction.json"
 
 
+def _proof_path(transaction_id: str, kind: str) -> Path:
+    if re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None or kind not in {"stage", "candidate", "quarantine", "tombstone"}:
+        raise InstallFailure("recovery_required", "The maintenance proof identifier is invalid.")
+    return CONFIG_DIR / "transactions" / transaction_id / (kind + ".json")
+
+
+def _write_proof(root: Path, transaction_id: str, kind: str, target: Path,
+                 *, digest: str | None = None, source: Path | None = None) -> None:
+    path = _proof_path(transaction_id, kind)
+    private_directory(CONFIG_DIR / "transactions")
+    private_directory(path.parent)
+    identity_source = source or target
+    file_id = identity_source.stat().st_ino if identity_source.exists() else None
+    write_private_json(path, {"schema": 1, "transaction_id": transaction_id,
+                              "kind": kind, "root": str(root.resolve()),
+                              "target": str(target), "name": target.name,
+                              "digest": digest, "file_id": file_id})
+
+
+def _require_proof(root: Path, transaction_id: str, kind: str, target: Path,
+                   *, digest: str | None = None, source: Path | None = None) -> None:
+    path = _proof_path(transaction_id, kind)
+    try:
+        base = CONFIG_DIR / "transactions"
+        if (base.is_symlink() or base.is_junction() or path.parent.is_symlink()
+                or path.parent.is_junction() or path.parent.resolve().parent != base.resolve()
+                or path.is_symlink() or path.is_junction() or not path.is_file()):
+            raise ValueError
+        data = json.loads(path.read_text(encoding="utf-8"))
+        expected = {"schema": 1, "transaction_id": transaction_id,
+                    "kind": kind, "root": str(root.resolve()),
+                    "target": str(target), "name": target.name, "digest": digest}
+        if any(data.get(key) != value for key, value in expected.items()):
+            raise ValueError
+        identity_source = source or target
+        if identity_source.exists():
+            if identity_source.is_symlink() or identity_source.is_junction() or not identity_source.is_dir():
+                raise ValueError
+            file_id = data.get("file_id")
+            if file_id is None:
+                # The only creation-before-proof-update gap is an empty stage.
+                if kind != "stage" or any(identity_source.iterdir()):
+                    raise ValueError
+            elif identity_source.stat().st_ino != file_id:
+                raise ValueError
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise InstallFailure("recovery_required", "An external maintenance proof is missing or does not match the owned target.") from None
+
+
+def _finish_proofs(transaction_id: str) -> None:
+    directory = _proof_path(transaction_id, "stage").parent
+    if not directory.exists() or directory.is_symlink() or directory.is_junction():
+        return
+    for kind in ("stage", "candidate", "quarantine", "tombstone"):
+        proof = _proof_path(transaction_id, kind)
+        if not proof.is_file():
+            continue
+        try:
+            target = Path(json.loads(proof.read_text(encoding="utf-8"))["target"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Preserve an unreadable proof for inspection.
+        if not target.exists():
+            proof.unlink()
+    if not any(directory.iterdir()):
+        directory.rmdir()
+
+
+def _prune_absent_proofs(root: Path) -> None:
+    base = CONFIG_DIR / "transactions"
+    if not base.is_dir() or base.is_symlink() or base.is_junction():
+        return
+    for directory in base.iterdir():
+        if (not directory.is_dir() or directory.is_symlink() or directory.is_junction()
+                or re.fullmatch(r"[0-9a-f]{32}", directory.name) is None):
+            continue
+        for proof in directory.glob("*.json"):
+            try:
+                data = json.loads(proof.read_text(encoding="utf-8"))
+                if data.get("root") != str(root.resolve()) or data.get("transaction_id") != directory.name:
+                    continue
+                target = Path(data["target"])
+                if not target.exists():
+                    proof.unlink()
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        if not any(directory.iterdir()):
+            directory.rmdir()
+
+
 def _save_journal(data: dict) -> None:
     data = {"schema": 1, "transaction_id": secrets.token_hex(16), **data}
     private_directory(CONFIG_DIR)
@@ -792,6 +909,8 @@ def _read_journal(root: Path) -> dict | None:
     if not path.is_file():
         return None
     try:
+        if path.is_symlink() or path.is_junction():
+            raise ValueError
         if path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -831,17 +950,22 @@ def _validate_journal(root: Path, data: dict) -> None:
         if data.get("old_version") is not None and re.fullmatch(r"[0-9a-f]{64}", data["old_version"]) is None:
             raise ValueError("bad previous release")
         if data.get("stage") is not None:
-            _journal_child(releases, data["stage"], r"\.stage-[A-Za-z0-9_-]{8,32}")
+            stage = _journal_child(releases, data["stage"], r"\.stage-[A-Za-z0-9_-]{8,32}")
+            if stage.exists():
+                _require_proof(root, data["transaction_id"], "stage", stage, digest=candidate)
         quarantine = data.get("quarantine")
         if quarantine is not None:
             name = Path(quarantine).name
             expected = _journal_child(releases, name, r"\.quarantine-[0-9a-f]{64}-[A-Za-z0-9_-]{8,32}")
             if Path(quarantine) != expected or not name.startswith(".quarantine-" + candidate + "-"):
                 raise ValueError("bad quarantine path")
-            if expected.exists() and not _transaction_marker(expected, "quarantine-owner.json", data["transaction_id"]):
-                raise ValueError("unowned quarantine")
+            if expected.exists():
+                _require_proof(root, data["transaction_id"], "quarantine", expected, digest=candidate)
         if type(data.get("candidate_created_by_transaction", False)) is not bool:
             raise ValueError("bad candidate ownership")
+        candidate_path = releases / candidate
+        if data.get("candidate_created_by_transaction") and candidate_path.exists():
+            _require_proof(root, data["transaction_id"], "candidate", candidate_path, digest=candidate)
     else:
         tombstone = data.get("tombstone")
         if tombstone is None:
@@ -849,6 +973,10 @@ def _validate_journal(root: Path, data: dict) -> None:
         expected = _journal_child(root.parent, Path(tombstone).name, r"\.McClaude-removing-[0-9a-f]{32}")
         if Path(tombstone) != expected or expected.name != ".McClaude-removing-" + data["transaction_id"]:
             raise ValueError("bad tombstone path")
+        if root.exists():
+            _require_proof(root, data["transaction_id"], "tombstone", expected, source=root)
+        elif expected.exists():
+            _require_proof(root, data["transaction_id"], "tombstone", expected)
         if data.get("old_version") is not None and re.fullmatch(r"[0-9a-f]{64}", data["old_version"]) is None:
             raise ValueError("bad previous release")
     daemon = data.get("daemon")
@@ -871,18 +999,14 @@ def _validate_journal(root: Path, data: dict) -> None:
 
 
 def _finish_journal() -> None:
+    transaction = json.loads(_journal_path().read_text(encoding="utf-8")) if _journal_path().is_file() else None
     _journal_path().unlink(missing_ok=True)
-
-
-def _transaction_marker(directory: Path, name: str, transaction_id: str) -> bool:
-    try:
-        marker = directory / name
-        if marker.is_symlink() or marker.is_junction() or not marker.is_file():
-            return False
-        value = json.loads(marker.read_text(encoding="utf-8"))
-        return value == {"transaction_id": transaction_id}
-    except (OSError, ValueError, TypeError):
-        return False
+    if transaction:
+        try:
+            _finish_proofs(transaction["transaction_id"])
+            _prune_absent_proofs(Path(transaction["root"]))
+        except OSError:
+            pass  # An orphaned proof is safer than a false failed activation.
 
 
 def _recover_pending(root: Path, scheduler=None) -> None:
@@ -911,8 +1035,9 @@ def _recover_pending(root: Path, scheduler=None) -> None:
         quarantine = Path(journal["quarantine"])
         if quarantine.parent.resolve() != (root / "releases").resolve() or not quarantine.name.startswith(".quarantine-"):
             raise InstallFailure("recovery_required", "The quarantined release path is invalid.")
-        if quarantine.exists() and not _transaction_marker(quarantine, "quarantine-owner.json", journal["transaction_id"]):
-            raise InstallFailure("recovery_required", "The quarantined release does not match this transaction.")
+        if quarantine.exists():
+            _require_proof(root, journal["transaction_id"], "quarantine", quarantine,
+                           digest=journal["candidate"])
         try:
             if quarantine.exists():
                 shutil.rmtree(quarantine)
@@ -938,7 +1063,6 @@ def _recover_pending(root: Path, scheduler=None) -> None:
         lambda: _remove_owned_stage(root, journal),
         lambda: Path(journal["quarantine"]).rename(root / "releases" / journal["candidate"])
                 if journal.get("quarantine") and Path(journal["quarantine"]).exists()
-                and _transaction_marker(Path(journal["quarantine"]), "quarantine-owner.json", journal["transaction_id"])
                 and not (root / "releases" / journal["candidate"]).exists() else None,
     ):
         try:
@@ -956,9 +1080,8 @@ def _remove_owned_candidate(root: Path, journal: dict) -> None:
     candidate = root / "releases" / journal["candidate"]
     if not candidate.exists():
         return
-    if (not _transaction_marker(candidate, "transaction-owner.json", journal["transaction_id"])
-            or not _verify_release(candidate, journal["candidate"], runtime=False, acl=False)):
-        raise InstallFailure("recovery_required", "The candidate release is not verified as this transaction's artifact.")
+    _require_proof(root, journal["transaction_id"], "candidate", candidate,
+                   digest=journal["candidate"])
     shutil.rmtree(candidate)
 
 
@@ -968,8 +1091,8 @@ def _remove_owned_stage(root: Path, journal: dict) -> None:
     stage = root / "releases" / journal["stage"]
     if not stage.exists():
         return
-    if not _transaction_marker(stage, "transaction-owner.json", journal["transaction_id"]):
-        raise InstallFailure("recovery_required", "The staged release is not owned by this transaction.")
+    _require_proof(root, journal["transaction_id"], "stage", stage,
+                   digest=journal["candidate"])
     shutil.rmtree(stage)
 
 
@@ -1225,18 +1348,20 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
         identity_created = _ensure_install_identity(root)
         _atomic_text(root / "task-fingerprint.json", json.dumps(_expected_task_fingerprint(root), sort_keys=True) + "\n")
         private_directory(root / "releases")
+        _write_proof(root, transaction_id, "stage", stage, digest=digest)
         if release.exists():
             if not _verify_release(release, digest, runtime=create_environment, acl=create_environment):
                 if old_version == digest:
                     raise InstallFailure("release_corrupt", "The active release failed integrity checks; inspect it before repair.")
                 if release.is_symlink() or release.is_junction() or not release.is_dir() or release.parent.resolve() != (root / "releases").resolve():
                     raise InstallFailure("release_foreign", "The damaged release path is not a private McClaude directory.")
-                _atomic_text(release / "quarantine-owner.json", json.dumps({"transaction_id": transaction_id}) + "\n")
+                _write_proof(root, transaction_id, "quarantine", quarantine,
+                             digest=digest, source=release)
                 release.rename(quarantine)
                 quarantined = True
         if not release.exists():
             private_directory(stage)
-            _atomic_text(stage / "transaction-owner.json", json.dumps({"transaction_id": transaction_id}) + "\n")
+            _write_proof(root, transaction_id, "stage", stage, digest=digest)
             shutil.copy2(bundle, stage / "mcclaude.py")
             shutil.copy2(lock, stage / "requirements.lock")
             _stage_environment(stage, create_environment=create_environment)
@@ -1247,6 +1372,8 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
                 "dependencies_sha256": _sha(stage / "dependency-manifest.json")}, sort_keys=True) + "\n")
             if not _verify_release(stage, digest, runtime=create_environment, acl=create_environment):
                 raise InstallFailure("release_unverified", "The staged release failed integrity or import checks.")
+            _write_proof(root, transaction_id, "candidate", release,
+                         digest=digest, source=stage)
             pending = _read_journal(root)
             pending["candidate_created_by_transaction"] = True
             _save_journal(pending)
@@ -1375,6 +1502,11 @@ def uninstall(*, stop: bool = False, purge: bool = False, root: Path | None = No
                    "old_version": old_version, "task": old_task, "daemon": daemon_before,
                    "path": _path_snapshot_json(path_snapshot), "files": _file_snapshot_json(snapshots),
                    "tombstone": str(tombstone)})
+    try:
+        _write_proof(root, transaction_id, "tombstone", tombstone, source=root)
+    except Exception:
+        _finish_journal()
+        raise
     daemon_stopping = False
     task_changed = False
     path_changed = False
