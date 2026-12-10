@@ -2,7 +2,7 @@ name: McClaude
 version: '1.0.0'
 main: com.mcclaude.plugin.McClaudePlugin
 api-version: '1.21'
-softdepend: [Skript]
+softdepend: [Skript, FastAsyncWorldEdit, WorldEdit, BlueMap]
 description: Bridge between Claude Code or Codex and your Minecraft server
 commands:
   mcclaude:

@@ -12,9 +12,14 @@ java {
     }
 }
 
+
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
+    maven("https://maven.enginehub.org/repo/")
+    maven("https://repo.bluecolored.de/releases") {
+        content { includeGroup("de.bluecolored") }
+    }
     exclusiveContent {
         forRepository { maven("https://repo.skriptlang.org/releases") }
         filter { includeModule("com.github.SkriptLang", "Skript") }
@@ -26,16 +31,28 @@ dependencies {
     compileOnly(paperApi)
     compileOnly("org.apache.logging.log4j:log4j-core:2.24.3")
     compileOnly("com.github.SkriptLang:Skript:2.17.2")
+    // FAWE supplies the WorldEdit API at runtime. Never bundle either plugin's classes.
+    compileOnly("com.fastasyncworldedit:FastAsyncWorldEdit-Core:2.16.3") { isTransitive = false }
+    compileOnly("com.fastasyncworldedit:FastAsyncWorldEdit-Bukkit:2.16.3") { isTransitive = false }
+    compileOnly("de.bluecolored:bluemap-api:2.7.8") { isTransitive = false }
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("net.java.dev.jna:jna:5.15.0")
     testImplementation("com.google.code.gson:gson:2.11.0")
     // The GUI preflight test uses an ItemStack double, with no running Bukkit server.
     testImplementation(paperApi) { isTransitive = false }
     testImplementation("com.google.guava:guava:33.3.1-jre")
+    testRuntimeOnly("org.yaml:snakeyaml:2.3")
     testImplementation("net.kyori:adventure-text-serializer-legacy:4.20.0")
     testImplementation("net.kyori:adventure-text-serializer-plain:4.20.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+// Resolution-only compatibility matrix: standalone WorldEdit is not packaged with McClaude.
+val worldEditCompatibility = configurations.create("worldEditCompatibility")
+dependencies {
+    worldEditCompatibility("com.sk89q.worldedit:worldedit-core:7.4.6") { isTransitive = false }
+    worldEditCompatibility("com.sk89q.worldedit:worldedit-bukkit:7.4.6") { isTransitive = false }
 }
 
 val smoke by sourceSets.creating

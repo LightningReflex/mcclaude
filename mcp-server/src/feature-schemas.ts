@@ -1,5 +1,18 @@
 import { z } from "zod";
 
+/** Preserve legacy Skript capability fields while labeling optional features absent on old plugins. */
+export function withOptionalFeatureCapabilities(data: Record<string, unknown>): Record<string, unknown> {
+  if (data.success !== true || data.features) return data;
+  return {
+    ...data,
+    schema_version: 2,
+    features: {
+      worldedit: { available: false, unavailable_reason: "worldedit_capability_unavailable" },
+      rendering: { available: false, unavailable_reason: "rendering_capability_unavailable" },
+    },
+  };
+}
+
 const server = z.string().describe("Server ID from list_servers");
 const player = z.string().min(1).max(64).describe("Exact Minecraft player name");
 const sessionId = z.string().uuid();

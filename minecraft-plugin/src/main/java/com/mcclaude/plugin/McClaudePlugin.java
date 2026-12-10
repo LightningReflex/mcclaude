@@ -35,6 +35,12 @@ public class McClaudePlugin extends JavaPlugin {
     private List<String> blockedCommands;
     private int reconnectDelaySeconds;
     private int maxFileSizeKb;
+    private boolean worldEditEnabled;
+    private String worldEditVersionPolicy;
+    private int worldEditMaxOperationVolume;
+    private int worldEditMaxConcurrentOperations;
+    private boolean worldEditJarConflict;
+    private boolean worldEditJarInventoryUnavailable;
 
     private static final String[] ADJECTIVES = {
         "brave", "swift", "calm", "dark", "bold", "keen", "wild", "pure",
@@ -154,6 +160,13 @@ public class McClaudePlugin extends JavaPlugin {
         cfg.setComments("skript.external-root", List.of(
                 "Exact absolute, canonical target of plugins/Skript/scripts. Leave empty to disable external access."));
 
+        cfg.setComments("worldedit.enabled", List.of("WorldEdit/FAWE feature availability. Defaults to true; no edit tools exist in this release."));
+        cfg.set("worldedit.enabled", true);
+        cfg.setComments("worldedit.version-policy", List.of("tested-only or compatible-api. Compatible API still requires successful linkage checks."));
+        cfg.set("worldedit.version-policy", "tested-only");
+        cfg.set("worldedit.max-operation-volume", 32768);
+        cfg.set("worldedit.max-concurrent-operations", 1);
+
         cfg.setComments("reconnect-delay-seconds", List.of(
                 "",
                 " Advanced",
@@ -188,6 +201,22 @@ public class McClaudePlugin extends JavaPlugin {
         blockedCommands = getConfig().getStringList("blocked-commands");
         reconnectDelaySeconds = getConfig().getInt("reconnect-delay-seconds", 10);
         maxFileSizeKb = getConfig().getInt("max-file-size-kb", 102400);
+        WorldEditSettings worldEdit = WorldEditSettings.parse(getConfig().get("worldedit.enabled"),
+                getConfig().get("worldedit.version-policy"), getConfig().get("worldedit.max-operation-volume"),
+                getConfig().get("worldedit.max-concurrent-operations"));
+        worldEditEnabled = worldEdit.enabled();
+        worldEditVersionPolicy = worldEdit.versionPolicy();
+        worldEditMaxOperationVolume = worldEdit.maxVolume();
+        worldEditMaxConcurrentOperations = worldEdit.maxConcurrent();
+        if (worldEdit.invalid()) getLogger().warning("Invalid WorldEdit configuration; safe defaults were used.");
+        try {
+            worldEditJarConflict = WorldEditJarInventory.hasBoth(getDataFolder().toPath().getParent());
+            worldEditJarInventoryUnavailable = false;
+        } catch (IOException e) {
+            worldEditJarConflict = false;
+            worldEditJarInventoryUnavailable = true;
+            getLogger().warning("WorldEdit plugin jar inventory is unavailable; WorldEdit capability will be denied.");
+        }
         externalSkriptRoot = loadExternalSkriptRoot();
 
         // These must be set
@@ -284,4 +313,16 @@ public class McClaudePlugin extends JavaPlugin {
     public int getMaxFileSizeKb() {
         return maxFileSizeKb;
     }
+
+    public boolean isWorldEditEnabled() { return worldEditEnabled; }
+
+    public String getWorldEditVersionPolicy() { return worldEditVersionPolicy; }
+
+    public int getWorldEditMaxOperationVolume() { return worldEditMaxOperationVolume; }
+
+    public int getWorldEditMaxConcurrentOperations() { return worldEditMaxConcurrentOperations; }
+
+    public boolean hasWorldEditJarConflict() { return worldEditJarConflict; }
+
+    public boolean isWorldEditJarInventoryUnavailable() { return worldEditJarInventoryUnavailable; }
 }

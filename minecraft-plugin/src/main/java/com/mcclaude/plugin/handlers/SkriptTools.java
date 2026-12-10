@@ -21,6 +21,7 @@ public final class SkriptTools {
     private record Availability(SkriptFiles files, Map<String, String> unavailable) {}
 
     private final McClaudePlugin plugin;
+    private final FeatureCapabilities featureCapabilities;
     private final Executor serverThread;
     private final SkriptOperations operations;
     private Plugin skriptPlugin;
@@ -31,11 +32,13 @@ public final class SkriptTools {
 
     public SkriptTools(McClaudePlugin plugin) {
         this.plugin = plugin;
+        this.featureCapabilities = new FeatureCapabilities(plugin);
         serverThread = task -> Bukkit.getScheduler().runTask(plugin, task);
         operations = new SkriptOperations(serverThread);
         // Register lifecycle observers during soft-dependency enable, before Skript starts its delayed load.
         SkriptSupport support = support();
         lastCapabilities = support.capabilities(unavailable("skript_initializing").unavailable(), null);
+        // The constructor runs on plugin enable, so optional APIs may not be ready yet.
     }
 
     private SkriptSupport support() {
@@ -84,10 +87,13 @@ public final class SkriptTools {
             if (active == null) {
                 response = CompletableFuture.supplyAsync(this::capabilities, serverThread);
             } else {
-                JsonObject snapshot = lastCapabilities.deepCopy();
-                snapshot.getAsJsonObject("skript").addProperty("active_operation", active);
-                snapshot.getAsJsonObject("skript").addProperty("operation_overdue", operations.overdue());
-                response = CompletableFuture.completedFuture(snapshot);
+                response = CompletableFuture.supplyAsync(() -> {
+                    JsonObject snapshot = lastCapabilities.deepCopy();
+                    snapshot.getAsJsonObject("skript").addProperty("active_operation", active);
+                    snapshot.getAsJsonObject("skript").addProperty("operation_overdue", operations.overdue());
+                    featureCapabilities.addTo(snapshot);
+                    return snapshot;
+                }, serverThread);
             }
         } else {
             response = operations.submit(type, attempt -> run(type, data, attempt), this::busy, SkriptTools::deadline);
@@ -150,6 +156,7 @@ public final class SkriptTools {
     private JsonObject rememberCapabilities(SkriptSupport support, Map<String, String> unavailable) {
         JsonObject result = support.capabilities(unavailable, operations.active());
         lastCapabilities = result;
+        featureCapabilities.addTo(result);
         return result;
     }
 

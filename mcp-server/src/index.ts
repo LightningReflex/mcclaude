@@ -28,6 +28,7 @@ import {
 } from "./api.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
+  withOptionalFeatureCapabilities,
 } from "./feature-schemas.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -129,14 +130,18 @@ async function handleApi(
   }
 }
 
-async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>) {
+async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>, capabilities = false) {
   try {
     const res = await fn();
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      // Older McClaude plugins return the original Skript-only shape. Preserve it and
+      // make the missing optional feature support explicit to new MCP clients.
+      const data = capabilities ? withOptionalFeatureCapabilities(res.data as Record<string, unknown>)
+        : res.data as Record<string, unknown>;
       return {
-        ...textResult(res.data),
-        structuredContent: res.data as Record<string, unknown>,
-        isError: res.data.success === false,
+        ...textResult(data),
+        structuredContent: data,
+        isError: data.success === false,
       };
     }
     if (typeof res.data === "object" && res.data !== null && "error" in res.data
@@ -417,9 +422,9 @@ const serverInput = z.string().describe("Server ID (get this from list_servers)"
 
 server.tool(
   "get_server_capabilities",
-  "Check whether the server supports McClaude's Skript runtime tools, and see the detected and supported Skript versions.",
+  "Check Skript, WorldEdit/FAWE and optional BlueMap capability. WorldEdit operation tools and private rendering are planned but unavailable in this release.",
   { server: serverInput },
-  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities")),
+  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities"), true),
 );
 
 server.tool(

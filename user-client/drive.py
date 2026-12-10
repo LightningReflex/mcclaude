@@ -122,10 +122,15 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "- `mcclaude send_command` — execute server commands as console",
         "- `mcclaude send_command_as` — execute a command as a specific online player",
         "- `mcclaude get_server_info` — get live TPS, player count, version",
-        "- `mcclaude get_server_capabilities` — check Skript runtime tool support",
+        "- `mcclaude get_server_capabilities` — check Skript, FAWE/WorldEdit and BlueMap availability",
         "- `mcclaude get_player_info` — player details (health, location, inventory, etc.)",
         "- `mcclaude get_open_inventory` — read a player's currently open GUI",
         "- `mcclaude gui_open/gui_read/gui_set/gui_close` — collaborative GUI designer with conflict detection",
+        "",
+        "## World building capability",
+        "",
+        "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true; when false, it disables WorldEdit availability but capability reporting still works. Phase 1 reports detection only: region edits, selections, schematics, patterns, masks, shapes and BlueMap capture tools are not yet available. Plan an explicit world, bounded region and block pattern for later phases; do not dispatch raw WorldEdit or FAWE commands as a fallback.",
+        "BlueMap is optional for future private rendering. Do not install it or expose a public renderer automatically.",
         "",
         "## Player safety",
         "",
@@ -162,7 +167,7 @@ def _tools_list(server_id: str, plugin_names: set) -> str:
         f'- `mcclaude send_command` — execute server commands like tps, say, give as console (server={server_id})',
         f'- `mcclaude send_command_as` — execute a command AS a specific online player (server={server_id}, player=name, command=...). Use when sender identity matters (permissions, `sender instanceof Player`, etc.). Only console output is captured — messages sent directly to the player\'s chat are not visible. Subject to the Player safety rules above.',
         f'- `mcclaude get_server_info` — get live TPS, player count, version (server={server_id})',
-        f'- `mcclaude get_server_capabilities` — check Skript runtime tool support (server={server_id})',
+        f'- `mcclaude get_server_capabilities` — check Skript, FAWE/WorldEdit and BlueMap availability (server={server_id})',
         f'- `mcclaude list_plugins` — list all installed plugins (server={server_id})',
         f'- `mcclaude get_player_info` — get player details: health, location, gamemode, armor, effects (server={server_id}, player=name, inventory=true/false, styled=true/false). Pass `styled=true` to also get `name_styled`/`lore_styled` with `&`-codes.',
         f'- `mcclaude get_open_inventory` — read the GUI/inventory a player currently has open (slots, items, title). Use to verify custom GUIs you built without screenshots (server={server_id}, player=name, styled=true/false). Pass `styled=true` to get `name_styled`/`lore_styled`/`title_styled` with `&`-codes — useful when a GUI uses color meaningfully (red=locked, green=available).',
@@ -254,6 +259,10 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
         note_lines.append("- **Vault** is installed — economy/permissions/chat API bridge. Used by other plugins for economy access (balance, pay, etc.).")
 
     # General notes (always included)
+    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` before planning FAWE/WorldEdit work. `worldedit.enabled` is a single global toggle, defaults to true, and never hides capability reporting. Phase 1 exposes detection only; selection, region edits, schematics, masks, patterns, shapes and private BlueMap capture are planned but unavailable. For future operations, plan an explicit world and bounded coordinates. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
+    if "BlueMap" not in plugin_names:
+        rec_lines.append("- **BlueMap** is optional for private future render capture; mention it only when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")
     note_lines.append("")
     note_lines.append("**YAML warning**: Minecraft configs (`.yml`) are strict about indentation. Always use spaces (not tabs), maintain consistent indentation, and don't break existing formatting. A single indentation error will break the entire config.")
     note_lines.append("")
