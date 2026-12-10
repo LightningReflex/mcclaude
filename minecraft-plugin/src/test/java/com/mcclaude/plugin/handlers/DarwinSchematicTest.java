@@ -26,6 +26,15 @@ class DarwinSchematicTest {
     @TempDir Path temp;
     private static final byte[] PAYLOAD = {4, 8, 15, 16, 23, 42};
 
+    @Test void onlyNative64BitArmDarwinIsEnabled() {
+        assertNull(SchematicFiles.platformReason(Platform.MAC, true, true));
+        assertEquals("worldedit_schematic_darwin_unverified", SchematicFiles.platformReason(Platform.MAC, false, true));
+        assertEquals("worldedit_schematic_darwin_unverified", SchematicFiles.platformReason(Platform.MAC, true, false));
+        assertEquals("worldedit_schematic_platform_unsupported", SchematicFiles.platformReason(Platform.FREEBSD, true, true));
+        assertNull(SchematicFiles.platformReason(Platform.WINDOWS, false, true));
+        assertNull(SchematicFiles.platformReason(Platform.LINUX, true, true));
+    }
+
     @Test void contractRejectsOpenedIdentityAndLinkFailuresBeforeReading() throws IOException {
         var fixture = new Fixture();
         try (var root = DarwinSchematicIo.open(temp.toRealPath(), fixture.api())) {
@@ -186,10 +195,12 @@ class DarwinSchematicTest {
     }
 
     @Test void nativeApfsDescriptorSmoke() throws IOException {
-        assumeTrue(Platform.isMac(), "Native APFS smoke requires a Mac");
+        assumeTrue(SchematicFiles.darwinVerified(), "Native APFS smoke requires Apple Silicon");
         Path rootPath = Files.createDirectory(temp.resolve("native-root")).toRealPath();
-        assertEquals("worldedit_schematic_darwin_unverified", SchematicFiles.probe(rootPath).readReason());
-        assertThrows(IOException.class, () -> SchematicFiles.save(rootPath, "production.schem", PAYLOAD, () -> true));
+        assertEquals(new SchematicFiles.Health(null, null), SchematicFiles.probe(rootPath));
+        assertTrue(SchematicFiles.save(rootPath, "production.schem", PAYLOAD, () -> true));
+        assertArrayEquals(PAYLOAD, SchematicFiles.read(rootPath, "production.schem"));
+        assertEquals(1, SchematicFiles.list(rootPath).getAsJsonArray("items").size());
         try (var root = DarwinSchematicIo.openNative(rootPath)) {
             var volume = root.verifiedVolume();
             assertEquals("apfs", volume.type());
@@ -238,7 +249,7 @@ class DarwinSchematicTest {
     }
 
     @Test void nativeRejectsInheritedAclWithoutChangingConfiguredRoot() throws IOException, InterruptedException {
-        assumeTrue(Platform.isMac(), "Native ACL smoke requires a Mac");
+        assumeTrue(SchematicFiles.darwinVerified(), "Native ACL smoke requires Apple Silicon");
         Path rootPath = Files.createDirectory(temp.resolve("inheriting-root")).toRealPath();
         run("/bin/chmod", "+a", "everyone allow list,search,readattr,file_inherit,directory_inherit", rootPath.toString());
         var before = aclEntries(rootPath);
@@ -246,12 +257,10 @@ class DarwinSchematicTest {
         Path control = Files.createDirectory(rootPath.resolve("inheritance-control"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         assertTrue(aclEntries(control).stream().anyMatch(ace -> ace.contains("inherited")), "Fixture must inherit the grant.");
-        try (var root = DarwinSchematicIo.openNative(rootPath)) {
-            var failure = assertThrows(IOException.class, () -> root.save("rejected.schem", PAYLOAD,
-                    () -> fail("Inherited ACL must be rejected before commit authorization"), () -> true));
-            assertTrue(failure.getMessage().contains("extended ACL"), failure.toString());
-            assertFalse(Files.exists(rootPath.resolve("rejected.schem")));
-        }
+        var failure = assertThrows(IOException.class, () -> SchematicFiles.save(rootPath, "rejected.schem", PAYLOAD,
+                () -> fail("Inherited ACL must be rejected before commit authorization"), () -> true));
+        assertTrue(failure.getMessage().contains("extended ACL"), failure.toString());
+        assertFalse(Files.exists(rootPath.resolve("rejected.schem")));
         assertEquals(before, aclEntries(rootPath));
         try (var files = Files.list(rootPath)) {
             assertEquals(List.of(control), files.toList());
@@ -259,7 +268,7 @@ class DarwinSchematicTest {
     }
 
     @Test void nativeExistingSecondPrincipalCannotAccessStagedBytes() throws IOException {
-        assumeTrue(Platform.isMac(), "Native second-principal smoke requires a Mac");
+        assumeTrue(SchematicFiles.darwinVerified(), "Native second-principal smoke requires Apple Silicon");
         String probe = System.getenv("MCCLAUDE_DARWIN_SECOND_PRINCIPAL_PROBE");
         assumeTrue(probe != null && !probe.isBlank(), "No separately authenticated, nonprivileged local probe configured");
         Path runner = Path.of(probe);

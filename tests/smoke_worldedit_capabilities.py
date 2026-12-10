@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import subprocess
@@ -19,7 +20,7 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_plans(mcp, world_id, identity, schematic_root, epoch):
+def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics=False):
     preview_tool = "worldedit_preview_plan"
     status_tool = "worldedit_operation_status"
     start_tool = "worldedit_execute_plan"
@@ -278,16 +279,20 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     saving = mcp.tool(save_tool, **params)
     assert mcp.tool(save_tool, **params)["operation_id"] == saving["operation_id"]
     saved = finished(saving)
-    assert saved["state"] == "completed" and saved["schematic"] == name, saved
+    assert saved["state"] == "completed" and saved["publication_admitted"] and saved["schematic"] == name, saved
     saved_file = schematic_root / name
     original = saved_file.read_bytes()
     assert original.startswith(b"\x1f\x8b")
     listing = mcp.tool("worldedit_list_schematics")
     assert listing["items"] == [{"name": name, "bytes": len(original), "format": "sponge_v3_candidate"}], listing
     collision = finished(mcp.tool(save_tool, **{**params, "idempotency_key": str(uuid4())}))
-    assert collision["detail"] == "schematic_already_exists" and saved_file.read_bytes() == original, collision
+    assert collision["state"] == "failed" and collision["detail"] == "schematic_already_exists", collision
+    assert saved_file.read_bytes() == original
     loaded = finished(mcp.tool(load_tool, epoch=epoch, name=name, idempotency_key=str(uuid4())))
-    assert loaded["state"] == "completed" and loaded["clipboard_id"] != clip, loaded
+    assert loaded["state"] == "completed" and loaded["publication_admitted"] and loaded["schematic"] == name, loaded
+    assert loaded["clipboard_id"] != clip, loaded
+    assert next(item for item in mcp.tool("worldedit_get_context")["clipboards"]
+                if item["clipboard_id"] == loaded["clipboard_id"])["dimensions"] == [2, 1, 3]
     command("fill 16 155 2 17 155 4 red_wool")
     command("setblock 17 155 2 chest")
     paste.update(clipboard_id=loaded["clipboard_id"], destination=[16, 155, 2], rotation=0, mirror="z", ignore_air=False)
@@ -305,6 +310,48 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     assert rejected_file["state"] == "failed" and "clipboard_id" not in rejected_file, rejected_file
     mcp.tool(load_tool, error="worldedit_operation_epoch_unavailable", epoch=str(uuid4()), name=name,
              idempotency_key=str(uuid4()))
+    if darwin_schematics:
+        result = command("mcclaude-smoke-schematic")
+        assert "McClaude native Sponge v3 interchange fixture ready" in result, result
+        native_file = schematic_root / "editor.schem"
+        assert native_file.is_file() and any(item["name"] == native_file.name
+                                            for item in mcp.tool("worldedit_list_schematics")["items"])
+        imported = finished(mcp.tool(load_tool, epoch=epoch, name=native_file.name, idempotency_key=str(uuid4())))
+        assert imported["state"] == "completed" and imported["schematic"] == native_file.name, imported
+        assert next(item for item in mcp.tool("worldedit_get_context")["clipboards"]
+                    if item["clipboard_id"] == imported["clipboard_id"])["dimensions"] == [3, 1, 1]
+        command("fill 20 155 2 22 155 2 red_wool")
+        native_paste = {**paste, "clipboard_id": imported["clipboard_id"], "destination": [20, 155, 2], "mirror": "none"}
+        imported_paste = finished(execute(preview([native_paste])))
+        assert imported_paste["state"] == "completed" and imported_paste["changed_blocks"] == 3, imported_paste
+        check_block(20, 155, 2, "lime_wool")
+        check_block(21, 155, 2, "air")
+        check_block(22, 155, 2, "oak_stairs[facing=west]")
+
+        invalid = mcp.collect(mcp.send_tool(load_tool, epoch=epoch, name="../fixture.schem", idempotency_key=str(uuid4())))
+        assert next(iter(invalid.values()))["isError"], invalid
+        outside = schematic_root.parent / "outside.schem"
+        outside.write_bytes(original)
+        (schematic_root / "linked.schem").symlink_to(outside)
+        os.link(outside, schematic_root / "hardlink.schem")
+        (schematic_root / "directory.schem").mkdir()
+        names = {item["name"] for item in mcp.tool("worldedit_list_schematics")["items"]}
+        for unsafe in ("linked.schem", "hardlink.schem", "directory.schem"):
+            assert unsafe not in names, names
+            refusal = finished(mcp.tool(load_tool, epoch=epoch, name=unsafe, idempotency_key=str(uuid4())))
+            assert refusal["state"] == "failed" and "clipboard_id" not in refusal, refusal
+        assert outside.read_bytes() == original
+
+        pending = mcp.tool(save_tool, **{**params, "name": "race.schem", "idempotency_key": str(uuid4())})
+        mcp.tool("worldedit_cancel_operation", operation_id=pending["operation_id"])
+        raced = finished(pending)
+        destination = schematic_root / "race.schem"
+        if raced["publication_admitted"]:
+            assert raced["state"] == "completed" and raced["schematic"] == "race.schem", raced
+            assert destination.read_bytes() == original
+        else:
+            assert raced["state"] == "cancelled" and "schematic" not in raced and not destination.exists(), raced
+        print(f"production Darwin native interchange, type/path refusal and signed cancellation race ({raced['state']}) passed")
     too_big_copy = [{"type": "copy", "bounds": bounds([0, 170, 0], [31, 185, 15])}]
     before_abort = {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]}
     cancelled_copy = execute(preview(too_big_copy))
@@ -319,7 +366,7 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     return preview(too_big_copy)["plan_id"]
 
 
-def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False):
+def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -338,6 +385,9 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
     shutil.copyfile(legacy_plugin or ROOT / "minecraft-plugin/build/libs/McClaude.jar", server / "plugins/McClaude.jar")
     for jar in extra_jars:
         shutil.copyfile(jar, server / "plugins" / jar.name)
+    if darwin_schematics:
+        probe = ROOT / "minecraft-plugin/build/libs/WorldEditSmokeHooks.jar"
+        shutil.copyfile(probe, server / "plugins" / probe.name)
     schematic_root = work / "configured-schematic-folder"
     if name in {"fawe", "worldedit"}:
         schematic_root.mkdir()
@@ -437,8 +487,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                     print(f"{name}: production Darwin schematic quarantine verified")
                     return
                 world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
-                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch)
-                if name == "worldedit":
+                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics)
+                if name == "worldedit" or darwin_schematics:
                     names = ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic")
 
                     def schematic_status(expected):
@@ -447,12 +497,47 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                             return status
 
                     wait_for(lambda: schematic_status(None), "fresh usable root capability", timeout=15)
+                    if darwin_schematics:
+                        assert schematic_root.stat().st_dev == work.stat().st_dev
+                        caps = mcp.tool("get_server_capabilities")["features"]["worldedit"]["schematics"]
+                        assert caps["darwin_verified"], caps
+                        assert caps["root_read_unavailable_reason"] is None and caps["root_write_unavailable_reason"] is None, caps
+                        # The root can remain readable while save is unavailable.
+                        schematic_root.chmod(0o500)
+                        try:
+                            assert mcp.tool("worldedit_list_schematics")["items"]
+                            caps = mcp.tool("get_server_capabilities")["features"]["worldedit"]
+                            assert caps["schematics"]["root_read_unavailable_reason"] is None, caps
+                            assert caps["schematics"]["root_write_unavailable_reason"] == "worldedit_schematic_root_not_writable", caps
+                            assert caps["per_tool"]["worldedit_load_schematic"]["available"], caps
+                            assert not caps["per_tool"]["worldedit_save_schematic"]["available"], caps
+                            clip = mcp.tool("worldedit_get_context")["clipboards"][0]["clipboard_id"]
+                            started = mcp.tool("worldedit_save_schematic", epoch=epoch, name="denied.schem",
+                                               clipboard_id=clip, idempotency_key=str(uuid4()))
+
+                            def settled_denial():
+                                operation = mcp.tool("worldedit_operation_status", operation_id=started["operation_id"])
+                                return operation if operation["quiesced"] else None
+
+                            denied = wait_for(settled_denial, "denied save", timeout=15)
+                            assert denied["state"] == "failed" and denied["detail"] == "worldedit_schematic_root_not_writable", denied
+                            assert not (schematic_root / "denied.schem").exists()
+                        finally:
+                            schematic_root.chmod(0o700)
                     moved_root = schematic_root.with_name("moved-schematic-folder")
                     schematic_root.rename(moved_root)
                     mcp.tool("worldedit_list_schematics", error="worldedit_schematic_root_missing")
                     missing = wait_for(lambda: schematic_status("worldedit_schematic_root_missing"),
                                        "root capability after removal", timeout=15)
                     assert all(not missing[tool]["available"] for tool in names)
+                    if darwin_schematics:
+                        schematic_root.symlink_to(moved_root, target_is_directory=True)
+                        try:
+                            mcp.tool("worldedit_list_schematics", error="worldedit_schematic_root_inaccessible")
+                            wait_for(lambda: schematic_status("worldedit_schematic_root_inaccessible"),
+                                     "root capability after link substitution", timeout=15)
+                        finally:
+                            schematic_root.unlink()
                     moved_root.rename(schematic_root)
                     wait_for(lambda: schematic_status(None), "root capability after restoration", timeout=15)
                     print("read-only root capabilities refreshed after removal and restoration")
@@ -499,15 +584,20 @@ def main():
     parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
     parser.add_argument("--legacy-plugin", type=Path, help="Also test a phase 1 McClaude jar")
     parser.add_argument("--case", choices=("none", "fawe", "worldedit", "both", "bluemap", "legacy"))
-    parser.add_argument("--darwin-quarantine", action="store_true", help="Check production schematic denial on a disposable Mac server")
+    darwin = parser.add_mutually_exclusive_group()
+    darwin.add_argument("--darwin-quarantine", action="store_true", help="Check production schematic denial on an unsupported Mac JVM")
+    darwin.add_argument("--darwin-schematics", action="store_true", help="Require native Apple Silicon schematic I/O and editor interchange")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     if args.darwin_quarantine and (sys.platform != "darwin" or args.case not in {"fawe", "worldedit"}):
         parser.error("--darwin-quarantine requires macOS and --case fawe or --case worldedit")
+    if args.darwin_schematics and (sys.platform != "darwin" or platform.machine() != "arm64"
+                                  or args.case not in {"fawe", "worldedit"}):
+        parser.error("--darwin-schematics requires native arm64 macOS and --case fawe or --case worldedit")
     for name, jars in (("none", []), ("fawe", [args.fawe]),
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         if args.case is None or name == args.case:
-            run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine)
+            run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine, darwin_schematics=args.darwin_schematics)
     if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
     if args.legacy_plugin and args.case in (None, "legacy"):

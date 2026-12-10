@@ -12,11 +12,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
-/** Darwin native contract. The production route stays quarantined until the APFS fixture is verified. */
+/** Descriptor-backed schematic I/O for the verified arm64 Darwin ABI on local APFS. */
 final class DarwinSchematicIo implements AutoCloseable {
     private static final int NOFOLLOW = 0x100, DIRECTORY = 0x100000, CLOEXEC = 0x1000000, NONBLOCK = 4;
     private static final int DIR_FLAGS = DIRECTORY | NOFOLLOW | CLOEXEC;
@@ -28,7 +27,7 @@ final class DarwinSchematicIo implements AutoCloseable {
     private static final int FILESEC_ACL = 5;
     // Darwin's public 64-bit struct statfs layout (sys/mount.h).
     private static final int STATFS_FSID = 48, STATFS_FLAGS = 64, STATFS_TYPE = 72;
-    private static final int MNT_LOCAL = 0x00001000, MNT_IGNORE_OWNERSHIP = 0x00200000;
+    private static final int MNT_RDONLY = 0x00000001, MNT_LOCAL = 0x00001000, MNT_IGNORE_OWNERSHIP = 0x00200000;
 
     interface NativeApi extends Library {
         int open(String path, int flags);
@@ -57,6 +56,7 @@ final class DarwinSchematicIo implements AutoCloseable {
     record Mount(int fsid0, int fsid1, int flags, String type) {
         boolean sameVolume(Mount other) { return fsid0 == other.fsid0 && fsid1 == other.fsid1; }
         boolean enforcesOwnership() { return (flags & MNT_IGNORE_OWNERSHIP) == 0; }
+        boolean readOnly() { return (flags & MNT_RDONLY) != 0; }
     }
 
     static final class MountPolicyException extends IOException {
@@ -105,15 +105,9 @@ final class DarwinSchematicIo implements AutoCloseable {
     }
 
     static DarwinSchematicIo openNative(Path path) throws IOException {
-        if (!Platform.isMac() || !Platform.is64Bit()) throw new IOException("Darwin native fixture requires 64-bit macOS.");
+        if (!SchematicFiles.darwinVerified()) throw new IOException("Darwin schematic I/O requires native Apple Silicon.");
         try {
-            com.sun.jna.FunctionMapper symbols = (library, method) -> {
-                String name = method.getName();
-                return Platform.isIntel() && (name.equals("fstatx_np") || name.equals("fstatfs"))
-                        ? name + "$INODE64" : name;
-            };
-            return open(path, Native.load(Platform.C_LIBRARY_NAME, NativeApi.class,
-                    Map.of(Library.OPTION_FUNCTION_MAPPER, symbols)));
+            return open(path, Native.load(Platform.C_LIBRARY_NAME, NativeApi.class));
         } catch (LinkageError ex) {
             throw new IOException("Darwin schematic primitives are unavailable.", ex);
         }
@@ -260,10 +254,12 @@ final class DarwinSchematicIo implements AutoCloseable {
         }
     }
 
-    void verifyFileMetadata(String name) throws IOException {
+    long fileSize(String name) throws IOException {
         if (!SchematicFiles.validName(name)) throw new IOException("Invalid schematic name.");
         verify();
-        lookup(dir, name, true).requireFile();
+        var metadata = lookup(dir, name, true);
+        metadata.requireFile();
+        return metadata.size();
     }
 
     byte[] read(String name) throws IOException {
@@ -287,6 +283,7 @@ final class DarwinSchematicIo implements AutoCloseable {
                 bytes.write(buffer, 0, count);
             }
             verify();
+            verifyVolume(file);
             if (bytes.size() != opened.size() || !opened.equals(descriptor(file, true)) || !opened.equals(lookup(dir, name, true))) {
                 throw new IOException("Darwin schematic changed during read.");
             }
@@ -324,6 +321,7 @@ final class DarwinSchematicIo implements AutoCloseable {
             stagedFile.requirePrivate(api.geteuid(), 0600, REGULAR);
             fileIdentity = stagedFile;
             verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
+            verifyPrivateDescriptor(stage, stageIdentity, 0700, DIR);
             verifiedVolume();
             if (api.write(file, bytes, new NativeLong(bytes.length)).longValue() != bytes.length || api.fsync(file) != 0) {
                 throw new IOException("Could not finish staging Darwin schematic.");

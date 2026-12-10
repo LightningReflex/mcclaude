@@ -135,6 +135,11 @@ class WorldEditSchematicTest {
             return true;
         }, stopped.lease()::beginPublication).committed());
         assertTrue(stopped.lease().settle(WorldEditOperationRegistry.Evidence.STOPPED));
+        var stoppedResult = registry.lookup("owner", stopped.operation().operationId(), false).operation();
+        assertEquals(WorldEditOperationRegistry.State.CANCELLED, stoppedResult.state());
+        assertTrue(stoppedResult.quiesced());
+        assertFalse(stoppedResult.publicationAdmitted());
+        assertNull(stoppedResult.schematicName());
         assertFalse(Files.exists(root.resolve("stopped.schem")));
 
         var committed = registry.admit("owner", UUID.randomUUID().toString(), "a".repeat(64), timeout, 1);
@@ -151,6 +156,10 @@ class WorldEditSchematicTest {
         }).committed());
         assertArrayEquals(bytes, SchematicFiles.read(root, "committed.schem"));
         assertTrue(committed.lease().settle(WorldEditOperationRegistry.Evidence.COMPLETED, 0, null, null, "committed.schem"));
+        var committedResult = registry.lookup("owner", committed.operation().operationId(), false).operation();
+        assertEquals(WorldEditOperationRegistry.State.COMPLETED, committedResult.state());
+        assertTrue(committedResult.quiesced() && committedResult.timedOut() && committedResult.publicationAdmitted());
+        assertEquals("committed.schem", committedResult.schematicName());
         assertEquals(0, registry.activeCount());
     }
 

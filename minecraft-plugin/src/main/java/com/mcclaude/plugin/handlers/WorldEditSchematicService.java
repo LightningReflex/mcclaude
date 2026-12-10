@@ -74,7 +74,7 @@ final class WorldEditSchematicService {
         files.addProperty("root_probe_max_age_seconds", HEALTH_TTL / 1_000_000_000);
         files.addProperty("root_read_unavailable_reason", health.readReason());
         files.addProperty("root_write_unavailable_reason", health.writeReason());
-        files.addProperty("darwin_verified", SchematicFiles.DARWIN_VERIFIED);
+        files.addProperty("darwin_verified", SchematicFiles.darwinVerified());
     }
 
     private SchematicFiles.Health observed(Settings setting) {
@@ -225,7 +225,7 @@ final class WorldEditSchematicService {
             case "worldedit_operation_epoch_unavailable" -> "The server lifetime changed. Check capabilities before starting again.";
             case "worldedit_clipboard_unavailable" -> "Clipboard expired or is unavailable to this installation.";
             case "worldedit_schematic_invalid" -> "Invalid schematic action or file name.";
-            case "worldedit_schematic_darwin_unverified" -> "Schematic I/O on macOS is quarantined pending native verification.";
+            case "worldedit_schematic_darwin_unverified" -> "Schematic I/O on macOS requires a native Apple Silicon JVM.";
             case "worldedit_schematic_darwin_ownership_ignored" -> "The Darwin volume is mounted with ownership checks disabled.";
             case "worldedit_schematic_darwin_ownership_unverified" -> "Could not verify ownership enforcement on the pinned Darwin volume.";
             case "worldedit_schematic_darwin_volume_unsupported" -> "Darwin schematic I/O requires a local APFS volume.";

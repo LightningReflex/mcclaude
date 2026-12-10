@@ -1,0 +1,9 @@
+name: WorldEditSmokeHooks
+version: '1.0.0'
+main: com.mcclaude.smoke.WorldEditSmokeHooks
+api-version: '1.21'
+depend: [WorldEdit]
+softdepend: [FastAsyncWorldEdit]
+commands:
+  mcclaude-smoke-schematic:
+    description: Check native Sponge v3 interchange in a disposable editor

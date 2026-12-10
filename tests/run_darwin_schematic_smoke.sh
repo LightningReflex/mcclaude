@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $(uname -s) != Darwin || $# != 3 ]]; then
-    printf 'Usage on macOS: bash %s /abs/path/purpur.jar /abs/path/fawe.jar /abs/path/worldedit.jar\n' "$0" >&2
+if [[ $(uname -s) != Darwin || $(uname -m) != arm64 || $# != 3 ]]; then
+    printf 'Usage on native Apple Silicon: bash %s /abs/path/purpur.jar /abs/path/fawe.jar /abs/path/worldedit.jar\n' "$0" >&2
     exit 2
 fi
 
@@ -25,15 +25,18 @@ export TMPDIR="$scratch"
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=\"$scratch\""
 
 # Requires Gradle 9.8.x and an installed Java 21 Gradle toolchain, plus Java 25 on PATH.
-"${GRADLE:-gradle}" -p minecraft-plugin test --tests '*DarwinSchematicTest' --rerun-tasks
-"${GRADLE:-gradle}" -p minecraft-plugin build
+"${GRADLE:-gradle}" -p minecraft-plugin test --tests '*DarwinSchematicTest' --tests '*WorldEditSchematicTest' --rerun-tasks
+"${GRADLE:-gradle}" -p minecraft-plugin build worldEditSmokeJar
 npm --prefix mcp-server ci
 npm --prefix mcp-server run build
 npm --prefix intermediate-server ci
 npm --prefix intermediate-server run build
 
-# Watch the real server explicitly refuse the still-quarantined production route.
+# The production relay defaults to a wildcard listener. Isolate only the test process.
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require=\"$repo/tests/loopback_relay.cjs\""
+export MCCLAUDE_SMOKE_BIND_LOG="${MCCLAUDE_SMOKE_BIND_LOG:-$scratch/relay-binds.log}"
+mkdir -p "$(dirname "$MCCLAUDE_SMOKE_BIND_LOG")"
 for backend in fawe worldedit; do
     python3 tests/smoke_worldedit_capabilities.py \
-        --server "$1" --fawe "$2" --worldedit "$3" --case "$backend" --darwin-quarantine --accept-eula
+        --server "$1" --fawe "$2" --worldedit "$3" --case "$backend" --darwin-schematics --accept-eula
 done

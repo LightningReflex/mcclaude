@@ -39,16 +39,25 @@ final class SchematicFiles {
     private static final int LIST_LIMIT = 32;
     private static final int SCAN_LIMIT = 2048;
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
-    static final boolean DARWIN_VERIFIED = false; // Requires independent APFS and disposable-editor confirmation.
-
     record Health(String readReason, String writeReason) {}
     record Publication(boolean committed, String detail) {
         static Publication stopped() { return new Publication(false, null); }
     }
 
     static String platformReason() {
-        if (Platform.isMac()) return DARWIN_VERIFIED ? null : "worldedit_schematic_darwin_unverified";
-        return Platform.isWindows() || Platform.isLinux() ? null : "worldedit_schematic_platform_unsupported";
+        return platformReason(Platform.getOSType(), Platform.isARM(), Platform.is64Bit());
+    }
+
+    static String platformReason(int os, boolean arm, boolean wide) {
+        return switch (os) {
+            case Platform.MAC -> arm && wide ? null : "worldedit_schematic_darwin_unverified";
+            case Platform.WINDOWS, Platform.LINUX -> null;
+            default -> "worldedit_schematic_platform_unsupported";
+        };
+    }
+
+    static boolean darwinVerified() {
+        return Platform.isMac() && platformReason() == null;
     }
 
     static Health probe(Path path) {
@@ -57,20 +66,16 @@ final class SchematicFiles {
         try {
             Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW);
             try (var root = Root.open(path)) {
-                if (!Files.isReadable(root.path) || Platform.isLinux() && !Files.isExecutable(root.path)) {
-                    return new Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+                Health health;
+                if (!Files.isReadable(root.path) || !Platform.isWindows() && !Files.isExecutable(root.path)) {
+                    health = new Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+                } else if (root.readOnly() || !Files.isWritable(root.path)) {
+                    health = new Health(null, "worldedit_schematic_root_not_writable");
+                } else {
+                    health = new Health(null, root.publicationSupported() ? null : "worldedit_schematic_publication_unsupported");
                 }
-                var store = Files.getFileStore(root.path);
-                if (store.isReadOnly() || !Files.isWritable(root.path)) {
-                    return new Health(null, "worldedit_schematic_root_not_writable");
-                }
-                String type = store.type().toLowerCase(Locale.ROOT);
-                if (!root.publicationSupported()
-                        || Platform.isMac() && !type.equals("apfs")
-                        || Platform.isLinux() && (type.equals("vfat") || type.equals("exfat") || type.equals("msdos"))) {
-                    return new Health(null, "worldedit_schematic_publication_unsupported");
-                }
-                return new Health(null, null);
+                root.verify();
+                return health;
             }
         } catch (DarwinSchematicIo.MountPolicyException e) {
             return new Health(e.reason(), e.reason());
@@ -99,10 +104,10 @@ final class SchematicFiles {
                 String name = entry.getFileName().toString();
                 if (!validName(name)) continue;
                 try {
-                    var attrs = root.regular(name);
+                    long size = root.listedSize(name);
                     var item = new JsonObject();
                     item.addProperty("name", name);
-                    item.addProperty("bytes", attrs.size());
+                    item.addProperty("bytes", size);
                     item.addProperty("format", "sponge_v3_candidate");
                     items.add(item);
                 } catch (IOException ignored) {
@@ -158,8 +163,7 @@ final class SchematicFiles {
             if (!path.normalize().equals(path)) throw new IOException("Unsafe schematic directory path.");
             if (Platform.isWindows()) return WindowsRoot.openPinned(path);
             if (Platform.isLinux()) return PosixRoot.openPinned(path);
-            if (Platform.isMac() && DARWIN_VERIFIED) return new DarwinRoot(path);
-            if (Platform.isMac()) throw new IOException("Darwin schematic operations require native verification.");
+            if (darwinVerified()) return new DarwinRoot(path);
             throw new IOException("This filesystem cannot pin the schematic directory.");
         }
 
@@ -190,7 +194,9 @@ final class SchematicFiles {
         }
         abstract Publication publish(String name, byte[] bytes, BooleanSupplier allowed,
                                      BooleanSupplier commit) throws IOException;
-        boolean publicationSupported() { return true; }
+        long listedSize(String name) throws IOException { return regular(name).size(); }
+        boolean readOnly() throws IOException { return Files.getFileStore(path).isReadOnly(); }
+        boolean publicationSupported() throws IOException { return true; }
         @Override public abstract void close();
     }
 
@@ -203,10 +209,8 @@ final class SchematicFiles {
         }
 
         @Override void verify() throws IOException { io.verify(); }
-        @Override BasicFileAttributes regular(String name) throws IOException {
-            io.verifyFileMetadata(name);
-            return super.regular(name);
-        }
+        @Override long listedSize(String name) throws IOException { return io.fileSize(name); }
+        @Override boolean readOnly() throws IOException { return io.verifiedVolume().readOnly(); }
         @Override byte[] readChecked(String name) throws IOException { return io.read(name); }
         @Override byte[] read(String name, BasicFileAttributes ignored) throws IOException { return io.read(name); }
         @Override Publication publish(String name, byte[] bytes, BooleanSupplier allowed, BooleanSupplier commit) throws IOException {
@@ -341,6 +345,13 @@ final class SchematicFiles {
     }
 
     private static final class PosixRoot extends Root {
+        @Override boolean publicationSupported() throws IOException {
+            return switch (Files.getFileStore(path).type().toLowerCase(Locale.ROOT)) {
+                case "vfat", "exfat", "msdos" -> false;
+                default -> true;
+            };
+        }
+
         private static final int NO_LINK = 0x20000;
         private static final int DIRECTORY = 0x10000;
         private static final int NONBLOCK = 0x800;

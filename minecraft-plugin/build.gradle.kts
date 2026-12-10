@@ -62,6 +62,13 @@ tasks.register<Jar>("skriptSmokeJar") {
     from(smoke.output)
 }
 
+val worldEditSmoke by sourceSets.creating
+configurations[worldEditSmoke.compileOnlyConfigurationName].extendsFrom(configurations.compileOnly.get())
+tasks.register<Jar>("worldEditSmokeJar") {
+    archiveFileName.set("WorldEditSmokeHooks.jar")
+    from(worldEditSmoke.output)
+}
+
 tasks {
     test {
         useJUnitPlatform()
