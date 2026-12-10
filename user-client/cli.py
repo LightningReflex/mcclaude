@@ -7,6 +7,7 @@ import sys
 from config import ConfigError
 from daemon import daemon_mount, daemon_start, daemon_status, daemon_stop, daemon_unmount, describe_mount, serve_daemon
 from mount_service import DaemonError, run_relay_probe
+from windows_install import InstallFailure, autostart, install, uninstall, login_bootstrap
 
 
 _EXIT_CODES = {
@@ -33,6 +34,8 @@ def cli_main(argv: list[str] | None = None) -> int:
         except Exception:
             print("Could not start the McClaude daemon.", file=sys.stderr)
             return 1
+    if argv == ["_login"]:
+        return 0 if login_bootstrap()["ok"] else 1
     parser = argparse.ArgumentParser(prog="mcclaude", description="Manage the McClaude background daemon and Windows drive.")
     commands = parser.add_subparsers(dest="command", required=True)
     control = commands.add_parser("daemon", help="Manage the background daemon")
@@ -40,7 +43,54 @@ def cli_main(argv: list[str] | None = None) -> int:
     control.add_argument("--json", action="store_true", help="Print machine-readable status")
     commands.add_parser("mount", help="Mount or refresh the drive").add_argument("--json", action="store_true")
     commands.add_parser("unmount", help="Unmount the drive").add_argument("--json", action="store_true")
+    commands.add_parser("tui", help="Open the dashboard")
+    installation = commands.add_parser("install", help="Install for this Windows user")
+    choice = installation.add_mutually_exclusive_group()
+    choice.add_argument("--autostart", action="store_true", help="Start daemon and mount at login")
+    choice.add_argument("--no-autostart", action="store_true", help="Do not create a login task")
+    installation.add_argument("--json", action="store_true")
+    removal = commands.add_parser("uninstall", help="Remove the per-user installation")
+    removal.add_argument("--stop", action="store_true", help="Stop daemon and unmount first")
+    removal.add_argument("--purge-config", action="store_true", help="Also delete saved settings")
+    removal.add_argument("--json", action="store_true")
+    startup = commands.add_parser("autostart", help="Manage login startup")
+    startup.add_argument("action", choices=("enable", "disable", "status"))
+    startup.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "tui":
+        from tui import McclaudeApp
+
+        McclaudeApp().run()
+        return 0
+    if args.command in {"install", "uninstall", "autostart"}:
+        try:
+            if args.command == "install":
+                if args.autostart:
+                    enabled = True
+                elif args.no_autostart:
+                    enabled = False
+                elif sys.stdin.isatty():
+                    answer = input("Start daemon and mount at Windows login? [Y/n] ").strip().lower()
+                    enabled = answer not in {"n", "no"}
+                else:
+                    enabled = True
+                result = install(enable_autostart=enabled)
+            elif args.command == "uninstall":
+                if args.purge_config and sys.stdin.isatty():
+                    if input("Delete saved McClaude settings and credentials? Type DELETE: ").strip() != "DELETE":
+                        raise InstallFailure("cancelled", "Configuration purge was cancelled.")
+                result = uninstall(stop=args.stop, purge=args.purge_config)
+            else:
+                result = autostart(args.action)
+        except InstallFailure as exc:
+            result = {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception:
+            result = {"ok": False, "code": "install_failed", "message": "McClaude could not change the installation. Check permissions and retry."}
+        if args.json:
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(result.get("message", f"McClaude {result['code']}.") , file=sys.stdout if result["ok"] else sys.stderr)
+        return 0 if result["ok"] else _EXIT_CODES.get(result["code"], 1)
     commands_by_action = {
         "start": daemon_start, "status": daemon_status, "stop": daemon_stop,
         "mount": daemon_mount, "unmount": daemon_unmount,

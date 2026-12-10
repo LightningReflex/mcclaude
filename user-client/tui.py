@@ -22,6 +22,7 @@ from config import ClientConfig, ConfigError, load_config, save_config, CONFIG_F
 from installer import AGENT_NAMES, selected_agents, install_mcp_server, _get_mcp_js_path, _find_mcp_source, codex_config_path
 from daemon import daemon_mount, daemon_status, daemon_stop, daemon_unmount, describe_mount
 from mount_service import DaemonError
+from windows_install import InstallFailure, autostart
 
 
 # ── MCP Server Installation ────────────────────────────────────────
@@ -428,11 +429,11 @@ class SettingsScreen(Screen):
         max-height: 100%;
         overflow-y: auto;
         border: solid $accent;
-        padding: 2 4;
+        padding: 1 3;
         background: $surface;
     }
-    .settings-label { margin: 1 0 0 0; color: $text-muted; }
-    .settings-input { margin: 0 0 1 0; }
+    .settings-label { margin: 0; color: $text-muted; }
+    .settings-input { margin: 0; }
     #settings-buttons { margin-top: 1; }
     #settings-buttons Button { margin-right: 1; }
     #settings-status { margin-top: 1; min-height: 1; }
@@ -452,14 +453,49 @@ class SettingsScreen(Screen):
             yield Label("Codex configuration folder", classes="settings-label")
             yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="settings-input")
             yield Static("[dim]Unchecking stops config updates; existing integrations stay installed.[/dim]")
+            yield Checkbox("Start daemon and mount at login", id="autostart-check")
+            yield Button("Apply login startup", id="autostart-apply")
+            yield Static("Checking login startup...", id="autostart-status")
             with Horizontal(id="settings-buttons"):
                 yield Button("Save & Install", classes="btn-primary",id="save-btn")
                 yield Button("Back", id="back-btn")
             yield Static("", id="settings-status")
 
+    def on_mount(self) -> None:
+        self._refresh_autostart()
+
+    def _refresh_autostart(self) -> None:
+        label = self.query_one("#autostart-status", Static)
+        try:
+            state = autostart("status")
+            self.query_one("#autostart-check", Checkbox).value = state["enabled"]
+            label.update("[green]Enabled at login[/green]" if state["enabled"] else "Disabled at login")
+        except InstallFailure as exc:
+            label.update(f"[red]{escape(str(exc))}[/red]")
+        except Exception:
+            label.update("[red]Could not check login startup. Retry by reopening Settings.[/red]")
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "back-btn":
             self.app.pop_screen()
+        elif event.button.id == "autostart-apply":
+            desired = self.query_one("#autostart-check", Checkbox).value
+            try:
+                autostart("enable" if desired else "disable")
+            except InstallFailure as exc:
+                self.query_one("#autostart-status", Static).update(f"[red]{escape(str(exc))}[/red]")
+                try:
+                    self.query_one("#autostart-check", Checkbox).value = autostart("status")["enabled"]
+                except Exception:
+                    pass
+            except Exception:
+                self.query_one("#autostart-status", Static).update("[red]Could not change login startup. Retry.[/red]")
+                try:
+                    self.query_one("#autostart-check", Checkbox).value = autostart("status")["enabled"]
+                except Exception:
+                    pass
+            else:
+                self._refresh_autostart()
         elif event.button.id == "save-btn":
             url = self.query_one("#url-input", Input).value.strip()
             token = self.query_one("#token-input", Input).value.strip()

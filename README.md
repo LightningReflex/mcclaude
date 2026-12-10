@@ -2,6 +2,31 @@
 
 Let Claude Code or Codex develop on a live Minecraft server.
 
+## Install for one Windows user
+
+From a portable release (`dist/mcclaude.py` with `dist/requirements.txt`) or
+the source checkout, run `python dist/mcclaude.py install` or
+`python user-client/cli.py install`. The source command builds the portable bundle first. Installation
+places an independent Python environment, release bundle, and `mcclaude.cmd`
+under `%LOCALAPPDATA%\McClaude`. The current user's PATH gains only that bin
+directory, so new shells can run `mcclaude`. Restart the shell after installing.
+
+Interactive installation asks **Start daemon and mount at Windows login?** and
+defaults to yes. For scripts, use `install --autostart` or
+`install --no-autostart`; the default without a terminal is yes.
+`mcclaude autostart enable|disable|status` manages the same per-user task, and Settings has a
+matching toggle. The task runs the stable `pythonw.exe` launcher with `_login`
+and only reads credentials from the protected saved settings. It makes one
+bounded mount attempt per login; if the relay is unavailable, the next login
+or a manual `mcclaude mount` retries. `mcclaude` and `mcclaude tui` open the
+dashboard on demand. Closing it leaves the daemon and drive running;
+**Quit & Unmount** stops both.
+
+`mcclaude uninstall` removes the owned task, shim, runtime, and installed
+bundle while preserving saved settings. Add `--stop` to unmount and stop the
+daemon first, or `--purge-config` to delete saved settings as well. A foreign
+task using McClaude's task name is never replaced or removed.
+
 McClaude bridges Claude Code or Codex and a running Minecraft server so your agent can read the console, run commands, and edit plugin files like Skript scripts in real time, without ever leaving the IDE. Install the integration in either agent or both, then use whichever you prefer.
 
 ## What your agent can do
