@@ -58,6 +58,22 @@ from wsgidav.dav_provider import DAVProvider, DAVCollection, DAVNonCollection
 
 _INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 
+_WORLDEDIT_EXAMPLE = (
+    'Scale-15 simplex example for a replace step: '
+    '`{"type":"replace","bounds":{"min":[0,110,0],"max":[31,110,15]},'
+    '"mask":{"type":"material","materials":["minecraft:orange_concrete","minecraft:orange_concrete_powder","minecraft:orange_wool"]},'
+    '"pattern":{"type":"simplex","scale":15,"seed":7,"entries":['
+    '{"block":{"id":"minecraft:white_concrete"},"weight":1},{"block":{"id":"minecraft:white_wool"},"weight":1}]}}`'
+)
+_WORLDEDIT_NODES = (
+    "Patterns: `block` takes `{block:{id,properties?}}`; palette nodes take `entries:[{block,weight}]`. "
+    "`weighted` and `simplex` need an integer `seed`, and `simplex` needs `scale`. "
+    "`linear_2d` and `linear_3d` use the palette as a coordinate cycle. `existing` has no other fields. "
+    "`offset` takes `offset:[dx,dy,dz]` and `pattern`; `spread` and `surface_spread` take `radius`, `seed`, and `pattern`. "
+    "`conditional` takes `mask`, `then`, and `else`. Masks: `material` takes `materials`; `all` and `any` take `masks`; "
+    "`not` takes `mask`; `air`, `solid`, and `surface` have no other fields."
+)
+
 
 class McclaudeRoot(DAVCollection):
     """Root collection — lists servers as folders."""
@@ -129,7 +145,9 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "",
         "## World building capability",
         "",
-        "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true. This release reports detection and exposes authenticated operation status and cancellation. Operation start, region edits, selections, schematics, patterns, masks, shapes and BlueMap capture remain unavailable. Plan an explicit world, bounded region and block pattern for later phases. Do not dispatch raw WorldEdit or FAWE commands as a fallback.",
+        "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true. Preview explicit cuboid `set` or `replace` steps with `worldedit_preview_plan` using a loaded world UUID. Preview validates the plan without sampling block contents. Submit the returned plan ID through `worldedit_execute_plan` with an idempotency key and check `worldedit_operation_status`. Undo and redo require retained history. Do not dispatch raw WorldEdit or FAWE commands as a fallback.",
+        _WORLDEDIT_EXAMPLE,
+        _WORLDEDIT_NODES,
         "BlueMap is optional for future private rendering. Do not install it or expose a public renderer automatically.",
         "",
         "## Player safety",
@@ -259,7 +277,9 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
         note_lines.append("- **Vault** is installed — economy/permissions/chat API bridge. Used by other plugins for economy access (balance, pay, etc.).")
 
     # General notes (always included)
-    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` before planning FAWE/WorldEdit work. `worldedit.enabled` defaults to true. This release exposes authenticated operation status and cancellation. Operation start, selection, region edits, schematics, masks, patterns, shapes and private BlueMap capture are unavailable. Plan an explicit world and bounded coordinates for future operations. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` toggle defaults to true. Use `worldedit_preview_plan` with a loaded world UUID and inclusive cuboid coordinates. Preview validates the plan without sampling block contents. Submit `worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. On a lost reply reuse that key with the same arguments. Follow `worldedit_operation_status`; a stop request does not undo changes. Undo uses an edit or redo operation ID; redo uses the undo operation ID. Selection, schematics, geometry, terrain, and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append(_WORLDEDIT_EXAMPLE)
+    note_lines.append(_WORLDEDIT_NODES)
     note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
     if "BlueMap" not in plugin_names:
         rec_lines.append("- **BlueMap** is optional for private future render capture; mention it only when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")

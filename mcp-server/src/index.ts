@@ -27,7 +27,7 @@ import {
   skriptRuntime,
   worldEditOperation,
 } from "./api.js";
-import type { OperationRpc } from "./operation-identity.js";
+import type { OperationRpc, PlanRpc } from "./operation-identity.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -72,10 +72,11 @@ function responseFrameError(data: unknown) {
   }
 }
 
-async function handleWorldEditOperation(server: string, type: OperationRpc, operationId: string,
+async function handleWorldEditOperation(server: string, type: OperationRpc | PlanRpc,
+                                        input: string | Record<string, unknown>,
                                         signal: AbortSignal) {
   try {
-    const res = await worldEditOperation(server, type, operationId, signal);
+    const res = await worldEditOperation(server, type, input, signal);
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
       return structuredResult(res.data as Record<string, unknown>);
     }
@@ -87,7 +88,7 @@ async function handleWorldEditOperation(server: string, type: OperationRpc, oper
     // Transport loss does not tell us whether the server handled a cancellation request.
   }
   return featureError("worldedit_operation_request_unconfirmed",
-    "The operation response could not be verified. Look up its status with the same operation ID.");
+    "The response could not be verified. Retry a start with identical parameters and the same idempotency key.");
 }
 
 async function handleFeature(tool: "gui_diff" | "gui_acknowledge" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
@@ -461,9 +462,57 @@ server.tool(
     handleWorldEditOperation(server.toLowerCase(), "worldedit_cancel_operation", operation_id, signal),
 );
 
+const editServer = z.uuid().describe("Server ID from list_servers");
+const coordinate = z.tuple([z.int(), z.int(), z.int()]).describe("Absolute [x, y, z] block coordinates");
+const editBounds = z.strictObject({ min: coordinate, max: coordinate });
+const node = z.record(z.string(), z.unknown()).describe(
+  "Structured node with a type. Use block, weighted, simplex, linear_2d, linear_3d, existing, conditional, offset, spread or surface_spread for patterns. Use material, air, solid, surface, all, any or not for masks. See mounted guidance for fields.",
+);
+const editSteps = z.array(z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("set"), bounds: editBounds, pattern: node }),
+  z.strictObject({ type: z.literal("replace"), bounds: editBounds, mask: node, pattern: node }),
+])).min(1).max(8);
+const editStart = {
+  server: editServer,
+  idempotency_key: z.uuid().describe("Fresh UUID for this action. Reuse it with identical parameters if the reply is lost"),
+  timeout_ms: z.int().min(250).max(120_000).optional().describe("Deadline from admission. Defaults to 30000 ms"),
+};
+
+server.tool(
+  "worldedit_preview_plan",
+  "Validate explicit cuboid set/replace steps in loaded chunks and get an expiring plan ID and upper bound. Preview does not sample or modify blocks.",
+  { server: editServer, world_id: z.uuid().describe("Loaded World UUID from get_server_capabilities"), steps: editSteps },
+  async ({ server, world_id, steps }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps }, signal),
+);
+
+server.tool(
+  "worldedit_execute_plan",
+  "Start a validated plan from this installation. Poll the returned operation ID for completion or retained history.",
+  { ...editStart, plan_id: operationIdInput },
+  async ({ server, plan_id, idempotency_key, timeout_ms = 30_000 }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_execute_plan", { plan_id, idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),
+);
+
+server.tool(
+  "worldedit_undo_operation",
+  "Start an undo of a retained edit or redo operation. Conflicting block states stop the undo.",
+  { ...editStart, operation_id: operationIdInput },
+  async ({ server, operation_id, idempotency_key, timeout_ms = 30_000 }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_undo_operation", { operation_id, idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),
+);
+
+server.tool(
+  "worldedit_redo_operation",
+  "Reverse a retained undo. Supply the undo operation ID returned by worldedit_undo_operation.",
+  { ...editStart, operation_id: operationIdInput },
+  async ({ server, operation_id, idempotency_key, timeout_ms = 30_000 }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_redo_operation", { operation_id, idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),
+);
+
 server.tool(
   "get_server_capabilities",
-  "Check Skript, WorldEdit/FAWE, operation tracking and optional BlueMap capability. WorldEdit operation start and private rendering are unavailable.",
+  "Check Skript, WorldEdit/FAWE plan editing and optional BlueMap detection.",
   { server: serverInput },
   async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities"), true),
 );

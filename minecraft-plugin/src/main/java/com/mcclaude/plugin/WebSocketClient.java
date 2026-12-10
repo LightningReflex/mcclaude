@@ -238,8 +238,8 @@ public class WebSocketClient extends WebSocketListener {
 
                 plugin.getLogger().fine("Handling RPC message type: " + type + " (id: " + rpcId + ")");
                 if (WorldEditOperations.handles(type.getAsString())) {
-                    sendResultFor(webSocket, rpcId, plugin.getWorldEditOperations()
-                            .handle(operationServerId, type.getAsString(), request, decrypted.length));
+                    plugin.getWorldEditOperations().dispatch(operationServerId, type.getAsString(), request,
+                            decrypted.length, result -> sendResultFor(webSocket, rpcId, result));
                     return;
                 }
                 dispatchRequest(webSocket, rpcId, type.getAsString(), request.get("data"));
@@ -356,7 +356,8 @@ public class WebSocketClient extends WebSocketListener {
      */
     private void dispatchRequest(WebSocket connection, String id, String type, JsonElement payload) {
         switch (type) {
-            case WorldEditOperations.STATUS, WorldEditOperations.CANCEL -> {
+            case WorldEditOperations.STATUS, WorldEditOperations.CANCEL, WorldEditOperations.PREVIEW,
+                 WorldEditOperations.EXECUTE, WorldEditOperations.UNDO, WorldEditOperations.REDO -> {
                 JsonObject result = new JsonObject();
                 JsonObject error = new JsonObject();
                 error.addProperty("code", "worldedit_identity_required");

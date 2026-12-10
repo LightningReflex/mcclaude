@@ -13,7 +13,7 @@ try {
 import { createHash, randomUUID } from "crypto";
 import { encryptRaw, decryptRaw } from "./crypto.js";
 import type { GuiDiffQuery, MetricsQuery } from "./feature-schemas.js";
-import { signOperation, type OperationRpc } from "./operation-identity.js";
+import { signOperation, type OperationRpc, type PlanRpc } from "./operation-identity.js";
 
 const API_URL = (process.env.MCCLAUDE_URL || process.env.MCCLAUDE_API_URL || "http://localhost:3000").replace(
   /\/$/,
@@ -108,18 +108,27 @@ export async function listServers(): Promise<ApiResponse> {
   return request("GET", "/api/servers");
 }
 
-export async function worldEditOperation(server: string, type: OperationRpc, operationId: string,
+export async function worldEditOperation(server: string, type: OperationRpc | PlanRpc, input: string | Record<string, unknown>,
                                          signal?: AbortSignal): Promise<ApiResponse> {
+  const payload = typeof input === "string" ? null : JSON.stringify(input);
+  if (payload !== null && Buffer.byteLength(payload, "utf8") > 16_384) {
+    return { ok: true, status: 200, data: { success: false, error: {
+      code: "worldedit_plan_invalid", message: "The plan payload exceeds 16 KiB.",
+    } } };
+  }
   let operation_auth;
   try {
-    operation_auth = signOperation(server, type, operationId);
+    operation_auth = payload === null ? signOperation(server, type, input as string)
+      : signOperation(server, type, createHash("sha256").update(payload).digest("hex"), 2);
   } catch {
     return { ok: true, status: 200, data: { success: false, error: {
       code: "worldedit_identity_unavailable",
       message: "The private MCP installation identity could not be loaded. Repair the McClaude registration.",
     } } };
   }
-  const res = await rpc(server, { type, data: { operation_id: operationId }, operation_auth }, signal);
+  const envelope = payload === null ? { type, data: { operation_id: input }, operation_auth }
+    : { type, payload, operation_auth };
+  const res = await rpc(server, envelope, signal);
   if (!res.ok) return res;
   if (typeof res.data !== "object" || res.data === null
       || !("request_nonce" in res.data) || res.data.request_nonce !== operation_auth.nonce) {

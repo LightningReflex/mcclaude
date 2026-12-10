@@ -26,7 +26,7 @@ public class McClaudePlugin extends JavaPlugin {
     private boolean startedOnce;
     private String restartRequired;
     private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
-    private final WorldEditOperations worldEditOperations = new WorldEditOperations();
+    private final WorldEditOperations worldEditOperations = new WorldEditOperations(this);
     private final String connectionOwnerId = UUID.randomUUID().toString();
     private final ReentrantLock fileLock = new ReentrantLock();
     private volatile Path externalSkriptRoot;
@@ -42,6 +42,7 @@ public class McClaudePlugin extends JavaPlugin {
     private String worldEditVersionPolicy;
     private int worldEditMaxOperationVolume;
     private int worldEditMaxConcurrentOperations;
+    private long worldEditPolicyRevision;
     public record WorldEditInventorySnapshot(boolean conflict, boolean unavailable, Instant refreshedAt) {}
 
     private static final WorldEditInventorySnapshot INVENTORY_PENDING = new WorldEditInventorySnapshot(false, true, null);
@@ -83,6 +84,7 @@ public class McClaudePlugin extends JavaPlugin {
         }
         consoleHandler.start();
         getServer().getScheduler().runTaskTimerAsynchronously(this, worldEditOperations::tick, 20L, 20L);
+        getServer().getScheduler().runTaskTimer(this, worldEditOperations::runBatches, 1L, 1L);
         webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
         webSocketClient.connect();
 
@@ -171,7 +173,7 @@ public class McClaudePlugin extends JavaPlugin {
         cfg.setComments("skript.external-root", List.of(
                 "Exact absolute, canonical target of plugins/Skript/scripts. Leave empty to disable external access."));
 
-        cfg.setComments("worldedit.enabled", List.of("WorldEdit/FAWE feature availability. Defaults to true; no edit tools exist in this release."));
+        cfg.setComments("worldedit.enabled", List.of("Enable bounded WorldEdit/FAWE plan editing. Defaults to true."));
         cfg.set("worldedit.enabled", true);
         cfg.setComments("worldedit.version-policy", List.of("tested-only or compatible-api. Compatible API still requires successful linkage checks."));
         cfg.set("worldedit.version-policy", "tested-only");
@@ -219,6 +221,7 @@ public class McClaudePlugin extends JavaPlugin {
         worldEditVersionPolicy = worldEdit.versionPolicy();
         worldEditMaxOperationVolume = worldEdit.maxVolume();
         worldEditMaxConcurrentOperations = worldEdit.maxConcurrent();
+        worldEditPolicyRevision++;
         if (worldEdit.invalid()) getLogger().warning("Invalid WorldEdit configuration; safe defaults were used.");
         externalSkriptRoot = loadExternalSkriptRoot();
 
@@ -360,6 +363,8 @@ public class McClaudePlugin extends JavaPlugin {
     public int getWorldEditMaxOperationVolume() { return worldEditMaxOperationVolume; }
 
     public int getWorldEditMaxConcurrentOperations() { return worldEditMaxConcurrentOperations; }
+
+    public long getWorldEditPolicyRevision() { return worldEditPolicyRevision; }
 
     public WorldEditInventorySnapshot getWorldEditInventory() { return worldEditInventory; }
 

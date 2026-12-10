@@ -3,6 +3,8 @@ import { constants, lstatSync, openSync, fstatSync, readSync, closeSync } from "
 import { fileURLToPath } from "node:url";
 
 export type OperationRpc = "worldedit_operation_status" | "worldedit_cancel_operation";
+export type PlanRpc = "worldedit_preview_plan" | "worldedit_execute_plan"
+  | "worldedit_undo_operation" | "worldedit_redo_operation";
 
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const MAX_IDENTITY_BYTES = 512;
@@ -37,16 +39,16 @@ function readIdentity(path: string) {
   }
 }
 
-export function signOperation(server: string, type: OperationRpc, operationId: string) {
+export function signOperation(server: string, type: OperationRpc | PlanRpc, subject: string, version = 1) {
   const path = process.env.MCCLAUDE_OPERATION_IDENTITY_FILE
     ?? fileURLToPath(new URL("./mcp-operation-identity.json", import.meta.url));
   const key = readIdentity(path);
   const publicKey = createPublicKey(key).export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
   const nonce = randomUUID();
   const issuedAt = String(Date.now());
-  const message = ["mcclaude/worldedit-operation/v1", server, type, operationId, issuedAt, nonce].join("\n");
+  const message = [`mcclaude/worldedit-operation/v${version}`, server, type, subject, issuedAt, nonce].join("\n");
   return {
-    version: 1, public_key: publicKey, nonce, issued_at: issuedAt,
+    version, public_key: publicKey, nonce, issued_at: issuedAt,
     signature: sign(null, Buffer.from(message, "utf8"), key).toString("hex"),
   };
 }

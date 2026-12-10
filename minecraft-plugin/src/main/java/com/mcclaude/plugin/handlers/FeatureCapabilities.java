@@ -16,24 +16,8 @@ public final class FeatureCapabilities {
 
     public void addTo(JsonObject result) {
         JsonObject features = new JsonObject();
-        Plugin fawe = Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit");
-        Plugin we = Bukkit.getPluginManager().getPlugin("WorldEdit");
-        // FAWE's plugin.yml declares `provides: [WorldEdit]`; Bukkit resolves that
-        // alias to the same plugin instance. Only distinct jars conflict.
-        if (fawe != null && fawe == we) we = null;
-        WorldEditSupport.PluginState f = state(fawe);
-        WorldEditSupport.PluginState w = state(we);
         var inventory = plugin.getWorldEditInventory();
-        boolean linked = false;
-        if (!inventory.conflict() && !inventory.unavailable()
-                && (f == null) != (w == null) && (f != null ? f.enabled() : w.enabled())) {
-            try {
-                WorldEditAdapter adapter = f != null ? new FaweAdapter() : new StandaloneWorldEditAdapter();
-                linked = adapter.probe();
-            } catch (LinkageError | RuntimeException e) {
-                linked = false;
-            }
-        }
+        var access = WorldEditAccess.inspect(plugin, inventory);
         JsonArray worlds = new JsonArray();
         var loaded = Bukkit.getWorlds();
         for (int i = 0; i < Math.min(loaded.size(), 16); i++) {
@@ -45,13 +29,12 @@ public final class FeatureCapabilities {
             item.addProperty("max_y_exclusive", world.getMaxHeight());
             worlds.add(item);
         }
-        var detection = WorldEditSupport.detect(plugin.isWorldEditEnabled(), plugin.getWorldEditVersionPolicy(),
-                f, w, linked, inventory.conflict(), inventory.unavailable());
+        var detection = access.detection();
         var worldEdit = detection.json(plugin.getWorldEditVersionPolicy(), worlds, loaded.size() > 16,
                 plugin.getWorldEditMaxOperationVolume(), plugin.getWorldEditMaxConcurrentOperations());
         worldEdit.addProperty("inventory_refreshed_at",
                 inventory.refreshedAt() == null ? null : inventory.refreshedAt().toString());
-        plugin.getWorldEditOperations().describe(worldEdit);
+        plugin.getWorldEditOperations().describe(worldEdit, access.canEdit(), access.editUnavailableReason());
         features.add("worldedit", worldEdit);
 
         Plugin blueMap = Bukkit.getPluginManager().getPlugin("BlueMap");
@@ -76,8 +59,4 @@ public final class FeatureCapabilities {
         result.add("features", features);
     }
 
-    private static WorldEditSupport.PluginState state(Plugin plugin) {
-        return plugin == null ? null : new WorldEditSupport.PluginState(plugin.getDescription().getVersion(),
-                plugin.isEnabled());
-    }
 }

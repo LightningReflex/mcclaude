@@ -2,30 +2,103 @@ package com.mcclaude.plugin.handlers;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.mcclaude.plugin.McClaudePlugin;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
-/** RPCs can observe or request a stop. Production does not expose operation admission. */
 public final class WorldEditOperations {
     public static final String STATUS = "worldedit_operation_status";
     public static final String CANCEL = "worldedit_cancel_operation";
+    public static final String PREVIEW = "worldedit_preview_plan";
+    public static final String EXECUTE = "worldedit_execute_plan";
+    public static final String UNDO = "worldedit_undo_operation";
+    public static final String REDO = "worldedit_redo_operation";
+    private static final String[] PLAN_TOOLS = {PREVIEW, EXECUTE, UNDO, REDO};
 
     private final WorldEditOperationRegistry operations;
     private final WorldEditOperationAuth auth;
+    private final McClaudePlugin plugin;
+    private final WorldEditPlanService plans;
+    private final AtomicInteger pendingPlans = new AtomicInteger();
 
     public WorldEditOperations() {
         this(new WorldEditOperationRegistry(), new WorldEditOperationAuth());
     }
 
-    WorldEditOperations(WorldEditOperationRegistry operations, WorldEditOperationAuth auth) {
-        this.operations = operations;
-        this.auth = auth;
+    public WorldEditOperations(McClaudePlugin plugin) {
+        this(plugin, new WorldEditOperationRegistry(), new WorldEditOperationAuth());
     }
 
-    public static boolean handles(String type) { return STATUS.equals(type) || CANCEL.equals(type); }
+    WorldEditOperations(WorldEditOperationRegistry operations, WorldEditOperationAuth auth) {
+        this(null, operations, auth);
+    }
+
+    private WorldEditOperations(McClaudePlugin plugin, WorldEditOperationRegistry operations, WorldEditOperationAuth auth) {
+        this.operations = operations;
+        this.auth = auth;
+        this.plugin = plugin;
+        this.plans = plugin == null ? null : new WorldEditPlanService(plugin, operations);
+    }
+
+    public static boolean handles(String type) {
+        return switch (type) {
+            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO -> true;
+            default -> false;
+        };
+    }
 
     public static String serverId(String tokenHash, String displayName) {
         return WorldEditOperationAuth.serverId(tokenHash, displayName);
+    }
+
+    public void dispatch(String server, String type, JsonObject request, int requestBytes, Consumer<JsonObject> reply) {
+        if (STATUS.equals(type) || CANCEL.equals(type)) {
+            reply.accept(handle(server, type, request, requestBytes));
+            return;
+        }
+        JsonElement envelope = request.get("operation_auth");
+        String nonce = WorldEditOperationAuth.nonce(envelope);
+        String payload = WorldEditOperationAuth.string(request, "payload");
+        if (request.size() != 3 || payload == null || requestBytes > 36_000) {
+            reply.accept(withNonce(ToolResponse.error("worldedit_plan_invalid", "Invalid signed plan envelope."), nonce));
+            return;
+        }
+        var proof = auth.verify(server, type, WorldEditOperationAuth.digest(payload), envelope, 2);
+        if (proof.error() != null) {
+            reply.accept(withNonce(ToolResponse.error(proof.error(), "The plan request identity could not be verified."), nonce));
+            return;
+        }
+        JsonObject validated;
+        try {
+            validated = WorldEditPlan.parsePayload(payload);
+        } catch (IllegalArgumentException e) {
+            reply.accept(withNonce(ToolResponse.error("worldedit_plan_invalid", e.getMessage()), nonce));
+            return;
+        }
+        if (pendingPlans.incrementAndGet() > 16) {
+            pendingPlans.decrementAndGet();
+            reply.accept(withNonce(ToolResponse.error("worldedit_operation_busy", "Too many pending WorldEdit requests."), nonce));
+            return;
+        }
+        try {
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                try {
+                    reply.accept(withNonce(plans.handle(proof.owner(), type, validated), nonce));
+                } finally {
+                    pendingPlans.decrementAndGet();
+                }
+            });
+        } catch (RuntimeException e) {
+            pendingPlans.decrementAndGet();
+            reply.accept(withNonce(ToolResponse.error("worldedit_backend_unavailable", "WorldEdit scheduling is unavailable."), nonce));
+        }
+    }
+
+    private static JsonObject withNonce(JsonObject result, String nonce) {
+        result.addProperty("request_nonce", nonce);
+        return result;
     }
 
     public JsonObject handle(String server, String type, JsonObject request, int requestBytes) {
@@ -44,15 +117,14 @@ public final class WorldEditOperations {
             } else {
                 var proof = auth.verify(server, type, id, envelope);
                 result = proof.error() == null
-                        ? result(operations.lookup(proof.owner(), id, CANCEL.equals(type)))
+                        ? result(operations.lookup(proof.owner(), id, CANCEL.equals(type)), plans != null && plans.historyAvailable(id))
                         : ToolResponse.error(proof.error(), "The operation request identity could not be verified.");
             }
         }
-        result.addProperty("request_nonce", WorldEditOperationAuth.nonce(envelope));
-        return result;
+        return withNonce(result, WorldEditOperationAuth.nonce(envelope));
     }
 
-    private static JsonObject result(WorldEditOperationRegistry.Lookup lookup) {
+    static JsonObject result(WorldEditOperationRegistry.Lookup lookup, boolean historyAvailable) {
         if (lookup.error() != null) {
             String message = lookup.error().equals("worldedit_operation_epoch_unavailable")
                     ? "The operation is from another server lifetime. Its outcome is unavailable."
@@ -68,10 +140,14 @@ public final class WorldEditOperations {
         response.addProperty("stop_requested", operation.stopRequested());
         response.addProperty("timed_out", operation.timedOut());
         response.addProperty("quiesced", operation.quiesced());
+        if (!operation.quiesced() || operation.changed() < 0) response.add("changed_blocks", null);
+        else response.addProperty("changed_blocks", operation.changed());
+        response.addProperty("detail", operation.detail());
+        response.addProperty("history_available", historyAvailable);
         return response;
     }
 
-    void describe(JsonObject worldEdit) {
+    void describe(JsonObject worldEdit, boolean canEdit, String unavailableReason) {
         worldEdit.addProperty("active_operations", operations.activeCount());
         var tools = worldEdit.getAsJsonObject("per_tool");
         for (String type : new String[]{STATUS, CANCEL}) {
@@ -83,13 +159,54 @@ public final class WorldEditOperations {
         var registry = new JsonObject();
         registry.addProperty("epoch", operations.epoch());
         registry.addProperty("identity_protocol", 1);
+        registry.addProperty("plan_identity_protocol", 2);
         registry.addProperty("retention_seconds", WorldEditOperationRegistry.RETENTION.toSeconds());
         registry.addProperty("record_limit", WorldEditOperationRegistry.CAPACITY);
-        registry.addProperty("start_available", false);
+        registry.addProperty("start_available", canEdit);
         worldEdit.add("operation_registry", registry);
+        var limits = worldEdit.getAsJsonObject("resource_limits");
+        limits.addProperty("max_operation_volume", plans.maxVolume());
+        limits.addProperty("max_axis", WorldEditPlan.MAX_AXIS);
+        limits.addProperty("max_chunks", WorldEditPlan.MAX_CHUNKS);
+        limits.addProperty("max_plan_steps", WorldEditPlan.MAX_STEPS);
+        limits.addProperty("max_timeout_ms", WorldEditPlanService.MAX_TIMEOUT);
+        limits.addProperty("preview_seconds", WorldEditPlanService.PREVIEW_SECONDS);
+        for (String type : PLAN_TOOLS) {
+            var status = tools.getAsJsonObject(type);
+            if (status == null) {
+                status = new JsonObject();
+                tools.add(type, status);
+            }
+            status.addProperty("available", canEdit);
+            status.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
+            status.addProperty("requires_installation_identity", true);
+        }
+        describeGroup(worldEdit, "patterns", canEdit, unavailableReason, "block", "weighted", "existing", "simplex",
+                "linear_2d", "linear_3d", "conditional", "offset", "spread", "surface_spread");
+        describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "solid", "surface", "not", "all", "any");
+        var history = worldEdit.getAsJsonObject("history");
+        history.addProperty("available", canEdit);
+        history.addProperty("reason", canEdit ? null : unavailableReason);
+        history.addProperty("max_records", WorldEditPlanService.HISTORY_LIMIT);
+        history.addProperty("max_blocks", WorldEditPlanService.HISTORY_BLOCKS);
+    }
+
+    private static void describeGroup(JsonObject worldEdit, String group, boolean canEdit, String unavailableReason,
+                                      String... names) {
+        var result = worldEdit.getAsJsonObject(group);
+        result.addProperty("available", canEdit);
+        result.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
+        var nodes = new com.google.gson.JsonArray();
+        if (canEdit) for (String name : names) nodes.add(name);
+        result.add("nodes", nodes);
     }
 
     public void tick() { operations.activeCount(); }
 
-    public void shutdown() { operations.close(); }
+    public void runBatches() { plans.tick(); }
+
+    public void shutdown() {
+        operations.close();
+        if (plans != null) plans.shutdown();
+    }
 }

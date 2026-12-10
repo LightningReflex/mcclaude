@@ -17,6 +17,184 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_plans(mcp, world_id, identity):
+    preview_tool = "worldedit_preview_plan"
+    status_tool = "worldedit_operation_status"
+    start_tool = "worldedit_execute_plan"
+
+    def command(text):
+        response = mcp.call("tools/call", {"name": "send_command",
+                            "arguments": {"server": mcp.server, "command": text}})
+        return response["content"][0]["text"]
+
+    def check_block(x, y, z, block, expected=True):
+        result = command(f"execute if block {x} {y} {z} {block}")
+        assert ("Test passed" in result) == expected, result
+
+    def finished(start):
+        operation_id = start["operation_id"]
+
+        def terminal():
+            observed = mcp.tool(status_tool, operation_id=operation_id)
+            return observed if observed["quiesced"] else None
+
+        return wait_for(terminal, f"operation {operation_id}", timeout=20)
+
+    def block(material, **properties):
+        spec = {"id": "minecraft:" + material}
+        if properties:
+            spec["properties"] = properties
+        return {"type": "block", "block": spec}
+
+    def bounds(a, b):
+        return {"min": a, "max": b}
+
+    def preview(steps):
+        return mcp.tool(preview_tool, world_id=world_id, steps=steps)
+
+    def execute(plan, **kwargs):
+        return mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=str(uuid4()), **kwargs)
+
+    def inverse(tool, operation):
+        return finished(mcp.tool(tool, operation_id=operation["operation_id"], idempotency_key=str(uuid4())))
+
+    def as_other_installation(tool, error, **kwargs):
+        original = identity.read_bytes()
+        try:
+            identity.write_text(json.dumps({"seed": os.urandom(32).hex()}), encoding="utf-8")
+            return mcp.tool(tool, error=error, **kwargs)
+        finally:
+            identity.write_bytes(original)
+
+    command("forceload add 0 0 31 15")
+    command("fill 0 109 0 31 109 15 stone")
+    command("fill 0 110 0 31 110 15 orange_concrete")
+    command("setblock 0 110 0 orange_concrete_powder")
+    command("setblock 1 110 0 orange_wool")
+    command("setblock 2 110 0 blue_wool")
+    command("setblock 0 110 16 orange_concrete")
+    palette = [{"block": block(material)["block"], "weight": 1}
+               for material in ("white_concrete", "white_wool")]
+    mixed = [{"type": "replace", "bounds": bounds([0, 110, 0], [31, 110, 15]),
+              "mask": {"type": "material", "materials": ["minecraft:orange_concrete",
+                        "minecraft:orange_concrete_powder", "minecraft:orange_wool"]},
+              "pattern": {"type": "simplex", "scale": 15, "seed": 7, "entries": palette}}]
+    plan = preview(mixed)
+    assert plan["max_block_visits"] == 512 and not plan["world_snapshot"], plan
+    check_block(0, 110, 0, "orange_concrete_powder")
+    check_block(10, 110, 1, "orange_concrete")
+    as_other_installation(start_tool, "worldedit_plan_not_found", plan_id=plan["plan_id"], idempotency_key=str(uuid4()))
+    key = str(uuid4())
+    starting = mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=key)
+    # Treat the initial response as lost and recover its operation ID by reusing the key.
+    retry = mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=key)
+    assert starting["operation_id"] == retry["operation_id"], (starting, retry)
+    mcp.tool(start_tool, error="worldedit_idempotency_mismatch", plan_id=plan["plan_id"],
+             idempotency_key=key, timeout_ms=1000)
+    applied = finished(retry)
+    assert applied["state"] == "completed" and applied["changed_blocks"] == 511 and applied["history_available"], applied
+    check_block(0, 110, 0, "orange_concrete_powder", False)
+    check_block(1, 110, 0, "orange_wool", False)
+    # Both palette entries must appear. Any test position from the initial region remains in bounds.
+    seen = set()
+    for x, z in ((3, 0), (8, 0), (14, 0), (22, 0), (30, 0), (6, 8), (14, 13), (28, 12)):
+        seen.add("wool" if "Test passed" in command(f"execute if block {x} 110 {z} white_wool") else "concrete")
+    assert seen == {"wool", "concrete"}, seen
+    check_block(2, 110, 0, "blue_wool")
+    check_block(0, 110, 16, "orange_concrete")
+
+    as_other_installation("worldedit_undo_operation", "worldedit_history_unavailable",
+                          operation_id=applied["operation_id"], idempotency_key=str(uuid4()))
+    undo = inverse("worldedit_undo_operation", applied)
+    assert undo["state"] == "completed" and undo["changed_blocks"] == 511, undo
+    check_block(0, 110, 0, "orange_concrete_powder")
+    check_block(1, 110, 0, "orange_wool")
+    redone = inverse("worldedit_redo_operation", undo)
+    assert redone["state"] == "completed" and redone["changed_blocks"] == 511, redone
+    command("setblock 31 110 15 gold_block")
+    rejected = inverse("worldedit_undo_operation", redone)
+    assert rejected["state"] == "failed" and rejected["detail"] == "history_conflict" and rejected["changed_blocks"] == 0, rejected
+    check_block(31, 110, 15, "gold_block")
+
+    axial = [{"type": "set", "bounds": bounds([0, 111, 0], [1, 111, 1]),
+              "pattern": block("oak_log", axis="x")}]
+    applied = finished(execute(preview(axial)))
+    assert applied["state"] == "completed" and applied["changed_blocks"] == 4, applied
+    check_block(1, 111, 1, "oak_log[axis=x]")
+    check_block(1, 111, 2, "air")
+    axial[0]["pattern"] = block("oak_log", axis="wrong")
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
+    axial[0]["pattern"] = block("command_block")
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
+    axial[0]["pattern"] = block("stone")
+    axial[0]["bounds"] = bounds([0, 112, 0], [128, 112, 0])
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
+    axial[0]["bounds"] = bounds([0, 320, 0], [0, 320, 0])
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
+    command("worldborder center 0 0")
+    command("worldborder set 20")
+    axial[0]["bounds"] = bounds([15, 112, 0], [15, 112, 0])
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
+    command("worldborder set 59999968")
+    command("setblock 3 111 2 chest")
+    axial[0]["bounds"] = bounds([3, 111, 2], [3, 111, 2])
+    skipped_tile = finished(execute(preview(axial)))
+    assert skipped_tile["state"] == "completed" and skipped_tile["changed_blocks"] == 0, skipped_tile
+    check_block(3, 111, 2, "chest")
+
+    lengthy = preview([{"type": "set", "bounds": bounds([0, 112, 0], [31, 127, 15]), "pattern": block("stone")}])
+    queued = execute(lengthy)
+    mcp.tool("worldedit_cancel_operation", operation_id=queued["operation_id"])
+    stopped = finished(queued)
+    assert stopped["state"] == "cancelled" and stopped["stop_requested"], stopped
+    timed_out = finished(execute(lengthy, timeout_ms=250))
+    assert timed_out["timed_out"] and timed_out["quiesced"] and timed_out["changed_blocks"] < 8192, timed_out
+    if timed_out["changed_blocks"] > 0:
+        assert timed_out["history_available"], timed_out
+        recovered = inverse("worldedit_undo_operation", timed_out)
+        assert recovered["state"] == "completed" and recovered["changed_blocks"] == timed_out["changed_blocks"], recovered
+
+    def set_step(a, b, pattern):
+        return {"type": "set", "bounds": bounds(a, b), "pattern": pattern}
+
+    command("fill 0 133 0 2 133 0 stone")
+    transforms = [
+        set_step([0, 130, 0], [2, 130, 0], {"type": "linear_2d", "entries": palette}),
+        set_step([0, 131, 0], [2, 131, 0], {"type": "linear_3d", "entries": palette}),
+        set_step([0, 130, 0], [2, 130, 0], {"type": "offset", "offset": [1, 0, 0], "pattern": {"type": "existing"}}),
+        set_step([0, 132, 0], [1, 132, 0], {"type": "conditional",
+                 "mask": {"type": "all", "masks": [{"type": "air"}, {"type": "not", "mask": {"type": "solid"}},
+                         {"type": "any", "masks": [{"type": "air"}, {"type": "material", "materials": ["minecraft:stone"]}]}]},
+                 "then": block("yellow_wool"), "else": block("orange_wool")}),
+        {"type": "replace", "bounds": bounds([0, 133, 0], [3, 133, 0]), "mask": {"type": "surface"},
+         "pattern": {"type": "surface_spread", "radius": 1, "seed": 1,
+                     "pattern": {"type": "weighted", "seed": 2, "entries": [{"block": block("purple_wool")["block"], "weight": 1}]}}},
+        set_step([0, 135, 0], [3, 137, 3], {"type": "spread", "radius": 1, "seed": 3, "pattern": block("black_wool")}),
+    ]
+    transformed = finished(execute(preview(transforms)))
+    assert transformed["state"] == "completed" and 8 < transformed["changed_blocks"] < 72, transformed
+    check_block(0, 130, 0, "white_wool")
+    check_block(1, 130, 0, "white_concrete")
+    check_block(2, 130, 0, "white_concrete")
+    check_block(0, 131, 0, "white_wool")
+    check_block(0, 132, 0, "yellow_wool")
+    check_block(1, 133, 0, "stone")
+    check_block(2, 133, 0, "purple_wool")
+    check_block(3, 133, 0, "air")
+
+    first = None
+    for x in range(17):
+        point = [x, 140, 0]
+        result = finished(execute(preview([set_step(point, point, block("stone"))])))
+        assert result["history_available"], result
+        if first is None:
+            first = result["operation_id"]
+    retired = mcp.tool(status_tool, operation_id=first)
+    assert retired["state"] == "completed" and not retired["history_available"], retired
+    print("disposable plan preview, exact placement, simplex, undo/redo and conflicts passed")
+    return preview([set_step([0, 150, 0], [0, 150, 0], block("stone"))])["plan_id"]
+
+
 def run_case(name, server_jar, extra_jars, legacy_plugin=None):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
@@ -67,6 +245,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
                 assert "skript" in mcp.tool("get_server_capabilities")
                 for operation in ("worldedit_operation_status", "worldedit_cancel_operation"):
                     mcp.tool(operation, error="worldedit_capability_unavailable", operation_id=f"{uuid4()}.{uuid4()}")
+                mcp.tool("worldedit_execute_plan", error="worldedit_capability_unavailable",
+                         plan_id=f"{uuid4()}.{uuid4()}", idempotency_key=str(uuid4()))
                 print("legacy plugin: existing capabilities work and operation tools report unavailable")
                 return
 
@@ -87,7 +267,7 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
             assert (we["unavailable_reason"], we["implementation"]) == expected, we
             assert capabilities["schema_version"] == 2, capabilities
             assert we["operation_registry"]["identity_protocol"] == 1
-            assert not we["operation_registry"]["start_available"]
+            assert we["operation_registry"]["start_available"] == (name in {"fawe", "worldedit"})
             epoch = we["operation_registry"]["epoch"]
             unregistered = f"{epoch}.{uuid4()}"
             mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
@@ -110,6 +290,9 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
                 print(f"BlueMap {rendering['version']}, API {rendering['api_version']} ready with webserver disabled")
             else:
                 assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
+            if name in {"fawe", "worldedit"}:
+                world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
+                previous_plan = check_plans(mcp, world_id, identity)
             if name == "fawe":
                 def reload_inventory(previous):
                     minecraft.stdin.write("mcclaude reload\n")
@@ -126,6 +309,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
                 assert restored["implementation"] == "fawe" and restored["available"], restored
                 assert restored["operation_registry"]["epoch"] == epoch
                 mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
+                mcp.tool("worldedit_execute_plan", error="worldedit_preview_stale",
+                         plan_id=previous_plan, idempotency_key=str(uuid4()))
             print(f"{name}: {we['implementation']} {we['version']} {we['unavailable_reason']}")
         except Exception:
             print(f"Disposable logs: {work}")
@@ -150,14 +335,16 @@ def main():
     parser.add_argument("--worldedit", type=Path, required=True)
     parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
     parser.add_argument("--legacy-plugin", type=Path, help="Also test a phase 1 McClaude jar")
+    parser.add_argument("--case", choices=("none", "fawe", "worldedit", "both", "bluemap", "legacy"))
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     for name, jars in (("none", []), ("fawe", [args.fawe]),
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
-        run_case(name, args.server, jars)
-    if args.bluemap:
+        if args.case is None or name == args.case:
+            run_case(name, args.server, jars)
+    if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
-    if args.legacy_plugin:
+    if args.legacy_plugin and args.case in (None, "legacy"):
         run_case("legacy", args.server, [], args.legacy_plugin)
 
 

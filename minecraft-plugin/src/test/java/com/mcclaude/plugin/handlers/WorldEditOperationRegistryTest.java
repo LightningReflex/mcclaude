@@ -147,6 +147,17 @@ class WorldEditOperationRegistryTest {
         }
     }
 
+    @Test void unverifiedSessionCloseKeepsReservationAndUncertainOutcome() {
+        var operation = admit();
+        assertTrue(operation.lease().claim());
+        operation.lease().markUncertain("session_close_unconfirmed");
+        time.addAndGet(TIMEOUT.toNanos());
+        var result = registry.lookup("owner-a", operation.operation().operationId(), true).operation();
+        assertEquals(OUTCOME_UNCERTAIN, result.state());
+        assertFalse(result.quiesced());
+        assertEquals("worldedit_operation_busy", admit().error());
+    }
+
     private WorldEditOperationRegistry.Admission admit() {
         return registry.admit("owner-a", uuid(), DIGEST, TIMEOUT, 1);
     }

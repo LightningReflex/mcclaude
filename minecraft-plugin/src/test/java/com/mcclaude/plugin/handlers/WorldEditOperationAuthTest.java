@@ -68,6 +68,18 @@ class WorldEditOperationAuthTest {
         assertEquals("worldedit_operation_epoch_unavailable", error(call(restarted, ownerKey, STATUS, id)));
     }
 
+    @Test void versionTwoSignsExactActionAndPayloadDigest() throws Exception {
+        var client = key();
+        String payload = "{\"idempotency_key\":\"" + uuid() + "\",\"timeout_ms\":1000}";
+        String hash = WorldEditOperationAuth.digest(payload);
+        var signed = sign(client, SERVER, WorldEditOperations.EXECUTE, hash, 2);
+        assertEquals("worldedit_identity_invalid", auth.verify(SERVER, WorldEditOperations.EXECUTE,
+                WorldEditOperationAuth.digest(payload.replace("1000", "1001")), signed, 2).error());
+        assertEquals("worldedit_identity_invalid", auth.verify(SERVER, WorldEditOperations.UNDO, hash, signed, 2).error());
+        assertEquals("worldedit_identity_invalid", auth.verify(SERVER, WorldEditOperations.EXECUTE, hash, signed).error());
+        assertNotNull(auth.verify(SERVER, WorldEditOperations.EXECUTE, hash, signed, 2).owner());
+    }
+
     @Test void rpcRejectsMissingProofUnrecognizedFieldsAndOversizedRequests() throws Exception {
         var rpc = new WorldEditOperations();
         String id = operationId();
@@ -86,15 +98,19 @@ class WorldEditOperationAuthTest {
     }
 
     private JsonObject sign(KeyPair key, String server, String type, String id) throws Exception {
+        return sign(key, server, type, id, 1);
+    }
+
+    private JsonObject sign(KeyPair key, String server, String type, String id, int version) throws Exception {
         String nonce = uuid();
         String timestamp = Long.toString(time.get());
-        String message = String.join("\n", "mcclaude/worldedit-operation/v1", server, type, id, timestamp, nonce);
+        String message = String.join("\n", "mcclaude/worldedit-operation/v" + version, server, type, id, timestamp, nonce);
         var signer = Signature.getInstance("Ed25519");
         signer.initSign(key.getPrivate());
         signer.update(message.getBytes(StandardCharsets.UTF_8));
         byte[] publicDer = key.getPublic().getEncoded();
         var envelope = new JsonObject();
-        envelope.addProperty("version", 1);
+        envelope.addProperty("version", version);
         envelope.addProperty("public_key", HexFormat.of().formatHex(Arrays.copyOfRange(publicDer, publicDer.length - 32, publicDer.length)));
         envelope.addProperty("nonce", nonce);
         envelope.addProperty("issued_at", timestamp);

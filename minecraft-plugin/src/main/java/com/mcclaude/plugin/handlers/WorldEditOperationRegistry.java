@@ -17,11 +17,11 @@ final class WorldEditOperationRegistry {
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile(UUID_TEXT);
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
 
-    enum State { QUEUED, RUNNING, CANCEL_REQUESTED, TIMED_OUT, COMPLETED, FAILED, CANCELLED }
+    enum State { QUEUED, RUNNING, CANCEL_REQUESTED, TIMED_OUT, COMPLETED, FAILED, CANCELLED, OUTCOME_UNCERTAIN }
     enum Evidence { COMPLETED, FAILED, STOPPED }
 
     record Snapshot(String operationId, State state, boolean started, boolean stopRequested,
-                    boolean timedOut, boolean quiesced) {}
+                    boolean timedOut, boolean quiesced, int changed, String detail) {}
     record Lookup(Snapshot operation, String error) {}
     record Admission(Snapshot operation, Lease lease, String error) {}
     private record RequestKey(String owner, String idempotencyKey) {}
@@ -30,6 +30,7 @@ final class WorldEditOperationRegistry {
         final RequestKey key;
         final String id;
         final String digest;
+        final String reference;
         final long timeoutNanos;
         final long deadline;
         State state = State.QUEUED;
@@ -38,17 +39,20 @@ final class WorldEditOperationRegistry {
         boolean timedOut;
         boolean quiesced;
         long finishedAt;
+        int changed;
+        String detail;
 
-        Entry(RequestKey key, String id, String digest, long timeoutNanos, long now) {
+        Entry(RequestKey key, String id, String digest, String reference, long timeoutNanos, long now) {
             this.key = key;
             this.id = id;
             this.digest = digest;
+            this.reference = reference;
             this.timeoutNanos = timeoutNanos;
             this.deadline = now + timeoutNanos;
         }
 
         Snapshot snapshot() {
-            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced);
+            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail);
         }
     }
 
@@ -77,16 +81,31 @@ final class WorldEditOperationRegistry {
 
         /** Call only after the executor and its downstream work have quiesced. */
         boolean settle(Evidence evidence) {
+            return settle(evidence, 0, null);
+        }
+
+        boolean settle(Evidence evidence, int changed, String detail) {
             synchronized (WorldEditOperationRegistry.this) {
                 if (!entry.started || entry.quiesced) return false;
                 long now = clock.getAsLong();
                 sweep(now);
+                entry.changed = changed;
+                entry.detail = detail;
                 finish(entry, switch (evidence) {
                     case COMPLETED -> State.COMPLETED;
                     case FAILED -> State.FAILED;
                     case STOPPED -> State.CANCELLED;
                 }, now);
                 return true;
+            }
+        }
+
+        void markUncertain(String detail) {
+            synchronized (WorldEditOperationRegistry.this) {
+                if (!entry.started || entry.quiesced) return;
+                entry.state = State.OUTCOME_UNCERTAIN;
+                entry.changed = -1;
+                entry.detail = detail;
             }
         }
     }
@@ -114,6 +133,21 @@ final class WorldEditOperationRegistry {
 
     /** The caller must pass the verified principal and the digest of the validated request. */
     synchronized Admission admit(String owner, String idempotencyKey, String digest, Duration timeout, int maxActive) {
+        return admit(owner, idempotencyKey, digest, digest, timeout, maxActive);
+    }
+
+    synchronized Admission retry(String owner, String key, String reference, Duration timeout) {
+        sweep(clock.getAsLong());
+        var prior = requests.get(new RequestKey(owner, key));
+        if (prior == null) return null;
+        if (!prior.reference.equals(reference) || prior.timeoutNanos != timeout.toNanos()) {
+            return new Admission(null, null, "worldedit_idempotency_mismatch");
+        }
+        return new Admission(prior.snapshot(), null, null);
+    }
+
+    synchronized Admission admit(String owner, String idempotencyKey, String digest, String reference,
+                                 Duration timeout, int maxActive) {
         Objects.requireNonNull(owner);
         if (idempotencyKey == null || !IDEMPOTENCY_KEY.matcher(idempotencyKey).matches()
                 || digest == null || !DIGEST.matcher(digest).matches() || timeout == null
@@ -127,7 +161,7 @@ final class WorldEditOperationRegistry {
         var prior = requests.get(key);
         long timeoutNanos = timeout.toNanos();
         if (prior != null) {
-            if (!prior.digest.equals(digest) || prior.timeoutNanos != timeoutNanos) {
+            if (!prior.digest.equals(digest) || !prior.reference.equals(reference) || prior.timeoutNanos != timeoutNanos) {
                 return new Admission(null, null, "worldedit_idempotency_mismatch");
             }
             return new Admission(prior.snapshot(), null, null);
@@ -135,7 +169,7 @@ final class WorldEditOperationRegistry {
         if (active >= maxActive || operations.size() >= capacity) {
             return new Admission(null, null, "worldedit_operation_busy");
         }
-        var entry = new Entry(key, epoch + "." + UUID.randomUUID(), digest, timeoutNanos, now);
+        var entry = new Entry(key, epoch + "." + UUID.randomUUID(), digest, reference, timeoutNanos, now);
         operations.put(entry.id, entry);
         requests.put(key, entry);
         active++;
@@ -184,6 +218,7 @@ final class WorldEditOperationRegistry {
     private void requestStop(Entry entry, boolean timeout, long now) {
         entry.stopRequested = true;
         entry.timedOut |= timeout;
+        if (entry.state == State.OUTCOME_UNCERTAIN) return;
         if (!entry.started) {
             finish(entry, entry.timedOut ? State.TIMED_OUT : State.CANCELLED, now);
         } else {

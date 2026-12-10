@@ -1,6 +1,9 @@
 package com.mcclaude.plugin.handlers;
 
-/** Read-only public API linkage boundary. Future edits must use a separate operation adapter. */
+import com.sk89q.worldedit.EditSession;
+import org.bukkit.World;
+
 interface WorldEditAdapter {
     boolean probe();
+    EditSession begin(World world, int maxBlocks);
 }

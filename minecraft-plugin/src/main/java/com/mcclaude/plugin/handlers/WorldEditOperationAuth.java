@@ -41,6 +41,10 @@ final class WorldEditOperationAuth {
     WorldEditOperationAuth(LongSupplier wallTime) { this.wallTime = wallTime; }
 
     Proof verify(String server, String type, String operationId, JsonElement auth) {
+        return verify(server, type, operationId, auth, 1);
+    }
+
+    Proof verify(String server, String type, String subject, JsonElement auth, int protocol) {
         String nonce = nonce(auth);
         if (auth == null || !auth.isJsonObject()) return new Proof(null, null, "worldedit_identity_required");
         JsonObject envelope = auth.getAsJsonObject();
@@ -49,7 +53,7 @@ final class WorldEditOperationAuth {
         String signature = string(envelope, "signature");
         if (envelope.size() != 5 || envelope.get("version") == null
                 || !envelope.get("version").isJsonPrimitive() || !envelope.getAsJsonPrimitive("version").isNumber()
-                || !"1".equals(envelope.get("version").getAsString())
+                || !Integer.toString(protocol).equals(envelope.get("version").getAsString())
                 || !matches(PUBLIC_KEY, key) || !matches(TIMESTAMP, time)
                 || !matches(SIGNATURE, signature) || nonce == null) {
             return new Proof(null, nonce, "worldedit_identity_invalid");
@@ -63,13 +67,25 @@ final class WorldEditOperationAuth {
             byte[] encodedKey = ByteBuffer.allocate(SPKI_PREFIX.length + raw.length).put(SPKI_PREFIX).put(raw).array();
             var verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(encodedKey)));
-            String message = String.join("\n", "mcclaude/worldedit-operation/v1", server, type, operationId, time, nonce);
+            String message = String.join("\n", "mcclaude/worldedit-operation/v" + protocol, server, type, subject, time, nonce);
             verifier.update(message.getBytes(StandardCharsets.UTF_8));
             if (!verifier.verify(HEX.parseHex(signature))) return new Proof(null, nonce, "worldedit_identity_invalid");
             String owner = HEX.formatHex(MessageDigest.getInstance("SHA-256").digest(raw));
             return accept(owner, nonce, issuedAt);
         } catch (GeneralSecurityException | IllegalArgumentException e) {
             return new Proof(null, nonce, "worldedit_identity_invalid");
+        }
+    }
+
+    static String digest(String text) {
+        return HEX.formatHex(newDigest().digest(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    static MessageDigest newDigest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
         }
     }
 
