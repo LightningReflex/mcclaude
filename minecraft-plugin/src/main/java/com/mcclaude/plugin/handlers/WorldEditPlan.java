@@ -41,6 +41,10 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     }
 
     boolean copyOnly() { return steps.size() == 1 && steps.getFirst().copy(); }
+    int terrainSnapshotCells() {
+        return steps.stream().filter(step -> step.terrain() != null)
+                .mapToInt(step -> (int) step.terrain().bounds().volume()).max().orElse(0);
+    }
     static final int MAX_AXIS = 64;
     static final int MAX_VOLUME = 32_768;
     static final int MAX_CHUNKS = 64;
@@ -119,7 +123,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     }
 
     record Step(Bounds bounds, Mask mask, Brush pattern, boolean copy, Bounds readBounds, String type,
-                BitSet cells, List<Point> door) {
+                BitSet cells, List<Point> door, WorldEditTerrain.Stage terrain) {
         Step {
             cells = cells == null ? null : (BitSet) cells.clone();
             door = List.copyOf(door);
@@ -127,6 +131,10 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
         Step(Bounds bounds, Mask mask, Brush pattern) { this(bounds, mask, pattern, false); }
         Step(Bounds bounds, Mask mask, Brush pattern, boolean copy) {
             this(bounds, mask, pattern, copy, bounds, copy ? "copy" : "set", null, List.of());
+        }
+        Step(Bounds bounds, Mask mask, Brush pattern, boolean copy, Bounds readBounds, String type,
+             BitSet cells, List<Point> door) {
+            this(bounds, mask, pattern, copy, readBounds, type, cells, door, null);
         }
         boolean selected(int index) { return cells == null || cells.get(index); }
         @Override public BitSet cells() { return cells == null ? null : (BitSet) cells.clone(); }
@@ -148,11 +156,17 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
         @Override public boolean loaded() { return Bukkit.getWorld(id()) == world; }
         @Override public void check(Bounds bounds, Set<Long> chunks) { bounds.check(world, chunks); }
         @Override public BlockData read(Point point) {
-            if (!loaded() || !world.isChunkLoaded(point.x >> 4, point.z >> 4)
-                    || point.y < world.getMinHeight() || point.y >= world.getMaxHeight()
-                    || !insideBorder(world, point)) return null;
+            if (!readable(point)) return null;
             var block = world.getBlockAt(point.x, point.y, point.z);
             return block.getState(false) instanceof TileState ? null : block.getBlockData();
+        }
+        Material observedMaterial(Point point) {
+            if (!readable(point)) throw invalid("Analysis location became unavailable.");
+            return world.getBlockAt(point.x, point.y, point.z).getType();
+        }
+        private boolean readable(Point point) {
+            return loaded() && world.isChunkLoaded(point.x >> 4, point.z >> 4)
+                    && point.y >= world.getMinHeight() && point.y < world.getMaxHeight() && insideBorder(world, point);
         }
     }
 
@@ -175,9 +189,11 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     }
     private static final class Budget {
         final int seed;
+        final boolean terrain;
         int nodes;
         int cost;
-        Budget(int seed) { this.seed = seed; }
+        Budget(int seed) { this(seed, false); }
+        Budget(int seed, boolean terrain) { this.seed = seed; this.terrain = terrain; }
         void add(int depth, int units) {
             if (++nodes > MAX_NODES || depth > 8) throw invalid("Pattern or mask is too complex.");
             cost += units;
@@ -198,6 +214,9 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
         long visits = 0;
         long work = 0;
         long rasterWork = 0;
+        long terrainVisits = 0;
+        long terrainWork = 0;
+        int terrainColumns = 0;
         boolean advanced = false;
         boolean connected = false;
         var requested = array(input.get("steps"), MAX_STEPS);
@@ -205,6 +224,55 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             var item = object(entry);
             String type = string(item, "type");
             if (connected) throw invalid("The connectivity pass must be the final step.");
+            if ("terrain".equals(type)) {
+                if (item.has("mask")) fields(item, "type", "bounds", "noise", "mode", "foundation", "layers", "mask");
+                else fields(item, "type", "bounds", "noise", "mode", "foundation", "layers");
+                var area = rawBounds(item.get("bounds"));
+                var settings = WorldEditTerrain.settings(object(item.get("noise")), area, seed);
+                terrainColumns += settings.columns();
+                terrainVisits += area.volume();
+                if (terrainColumns > WorldEditTerrain.MAX_PLAN_COLUMNS
+                        || terrainVisits + visits > WorldEditTerrain.visitLimit(maxVolume)) {
+                    throw invalid("Terrain exceeds the aggregate column or visit limit.");
+                }
+                String mode = string(item, "mode");
+                if (!WorldEditTerrain.MODES.contains(mode)) throw invalid("Unsupported terrain mode.");
+                var tiles = WorldEditTerrain.tiles(area);
+                if (steps.size() + tiles.size() > MAX_TILES) throw invalid("Plan has too many expanded steps.");
+                var maskBudget = new Budget(seed, true);
+                Mask filter = item.has("mask") ? mask(object(item.get("mask")), maskBudget, 0) : (s, p) -> true;
+                var foundationBudget = new Budget(seed, true);
+                Brush foundation = pattern(object(item.get("foundation")), foundationBudget, 0);
+                int patternCost = foundationBudget.cost;
+                var layers = new ArrayList<WorldEditTerrain.Layer>();
+                var requestedLayers = item.get("layers");
+                if (!requestedLayers.isJsonArray() || requestedLayers.getAsJsonArray().size() > WorldEditTerrain.MAX_LAYERS) {
+                    throw invalid("Terrain layers require at most eight ordered rules.");
+                }
+                var layerBudget = new Budget(seed, true);
+                for (var layerValue : requestedLayers.getAsJsonArray()) {
+                    var layer = object(layerValue);
+                    fields(layer, "depth", "height", "slope", "pattern");
+                    int priorCost = layerBudget.cost;
+                    var brush = pattern(object(layer.get("pattern")), layerBudget, 0);
+                    patternCost = Math.max(patternCost, layerBudget.cost - priorCost);
+                    layers.add(new WorldEditTerrain.Layer(range(layer.get("depth"), 0, WorldEditTerrain.MAX_HEIGHT - 1),
+                            range(layer.get("height"), -COORDINATE_LIMIT, COORDINATE_LIMIT),
+                            range(layer.get("slope"), 0, WorldEditTerrain.MAX_HEIGHT - 1), brush));
+                }
+                // Pay for snapshot reads, candidate scan, and the worst-case mask/layer chain before generating.
+                terrainWork += settings.fieldWork() + area.volume() * (2L + maskBudget.cost + layers.size() + patternCost);
+                if (terrainWork + work + 3L * terrainVisits > WorldEditTerrain.MAX_WORK) {
+                    throw invalid("Terrain exceeds the aggregate work limit.");
+                }
+                target.check(area, new HashSet<>());
+                var air = mode.equals("raise") ? null : Material.AIR.createBlockData();
+                Brush paint = WorldEditTerrain.paint(WorldEditTerrain.generate(settings), mode, layers, foundation, air);
+                var stage = new WorldEditTerrain.Stage(area);
+                for (var tile : tiles) steps.add(new Step(tile, filter, paint, false, area, type, null, List.of(), stage));
+                advanced = true;
+                continue;
+            }
             if ("paste".equals(type) || "repeat".equals(type)) {
                 boolean repeat = type.equals("repeat");
                 if (repeat) fields(item, "type", "clipboard_id", "destination", "rotation", "mirror", "ignore_air",
@@ -309,7 +377,10 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             steps.add(new Step(box, mask, pattern, false, box, type, geometry == null ? null : geometry.selected(), List.of()));
         }
         if (visits > maxVolume || work > MAX_WORK) throw invalid("Plan exceeds the aggregate visit or work limit.");
-        return verifyPlan(target, steps, (int) visits, work, input, clips, advanced);
+        if (terrainVisits > 0 && visits + terrainVisits > WorldEditTerrain.visitLimit(maxVolume)) {
+            throw invalid("Plan exceeds the aggregate terrain visit limit.");
+        }
+        return verifyPlan(target, steps, Math.toIntExact(visits + terrainVisits), work + terrainWork, input, clips, advanced);
     }
 
     private static WorldEditPlan verifyPlan(Target world, List<Step> steps, int visits, long work, JsonObject input,
@@ -326,7 +397,8 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             if (read.volume() > MAX_TILED_ENVELOPE) throw invalid("Plan exceeds the aggregate bounding envelope.");
             // Charge the candidate read and both placement verification reads for new mixed plans.
             work += 3L * steps.stream().mapToInt(Step::maxWrites).sum();
-            if (work > MAX_WORK) throw invalid("Plan exceeds the aggregate work limit.");
+            int limit = steps.stream().anyMatch(step -> step.terrain != null) ? WorldEditTerrain.MAX_WORK : MAX_WORK;
+            if (work > limit) throw invalid("Plan exceeds the aggregate work limit.");
         }
         for (var step : steps) world.check(step.readBounds, chunks);
         return new WorldEditPlan(world, List.copyOf(steps), affected, visits, hash(input), List.copyOf(clips), read,
@@ -344,13 +416,24 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     }
 
     static Bounds bounds(JsonElement value) {
+        var bounds = rawBounds(value);
+        validateBounds(bounds, MAX_AXIS);
+        return bounds;
+    }
+
+    static Bounds rawBounds(JsonElement value) {
         var region = object(value);
         fields(region, "min", "max");
         var min = point(region.get("min"), 30_000_000);
         var max = point(region.get("max"), 30_000_000);
-        var bounds = new Bounds(min, max);
-        validateBounds(bounds, MAX_AXIS);
-        return bounds;
+        return new Bounds(min, max);
+    }
+
+    private static WorldEditTerrain.Range range(JsonElement value, int min, int max) {
+        var values = array(value, 2);
+        if (values.size() != 2) throw invalid("Range requires two ordered limits.");
+        int low = integer(values.get(0), min, max);
+        return new WorldEditTerrain.Range(low, integer(values.get(1), low, max));
     }
 
     static void validateBounds(Bounds b, int limit) {
@@ -387,7 +470,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             case "air", "existing", "solid", "surface" -> {
                 fields(node, "type");
                 String type = string(node, "type");
-                if (type.equals("surface")) budget.cost += 6;
+                if (type.equals("surface")) budget.cost += budget.terrain ? 7 : 6;
                 yield (sample, point) -> {
                     var state = sample.read(point);
                     if (state == null) return false;
@@ -485,6 +568,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             sum += weight;
         }
         budget.cost += simplex ? 10 : 2;
+        if (budget.terrain) budget.cost += entries.size();
         var palette = new Palette(List.copyOf(blocks), weights, sum);
         return switch (type) {
             case "simplex" -> (sample, p) -> palette.fraction(

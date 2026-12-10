@@ -64,6 +64,18 @@ const pasteFields = {
   mirror,
   ignore_air: z.boolean(),
 };
+const terrainNoise = z.strictObject({
+  seed, scale: z.int().min(1).max(512), base_height: coordinateLimit, amplitude: z.int().min(0).max(64),
+  octaves: z.int().min(1).max(6), persistence_milli: z.int().min(0).max(1000),
+  lacunarity_milli: z.int().min(1000).max(3000), falloff: z.int().min(0).max(32),
+  smooth: z.int().min(0).max(3), profile: z.enum(["plain", "ridge", "valley"]),
+});
+const layerCoordinate = z.int().min(0).max(63);
+const terrainLayer = z.strictObject({
+  depth: z.tuple([layerCoordinate, layerCoordinate]), height: z.tuple([coordinateLimit, coordinateLimit]),
+  slope: z.tuple([layerCoordinate, layerCoordinate]), pattern,
+});
+export const worldEditAnalysis = { bounds, spacing: z.int().min(1).max(32) };
 
 export const worldEditSeed = seed.optional();
 export const worldEditSteps = z.array(z.discriminatedUnion("type", [
@@ -84,4 +96,7 @@ export const worldEditSteps = z.array(z.discriminatedUnion("type", [
       open: z.enum(["true", "false"]).optional(),
     }).optional(),
   }) }),
+  z.strictObject({ type: z.literal("terrain"), bounds, noise: terrainNoise,
+    mode: z.enum(["raise", "carve", "cut_and_fill"]), foundation: pattern,
+    layers: z.array(terrainLayer).max(8), mask: mask.optional() }),
 ])).min(1).max(8);

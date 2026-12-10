@@ -65,8 +65,26 @@ _WORLDEDIT_WORKFLOW = (
     "`worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. Each preview admits one "
     "operation. Reuse the same arguments and key to reconcile a lost reply. Follow `worldedit_operation_status` and "
     "keep the operation ID for `worldedit_undo_operation` when verified history is available. Redo takes the undo "
-    "operation ID. Stops and failures can leave partial work. Player selection, native player clipboard, terrain "
-    "generation and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands as a fallback."
+    "operation ID. Stops and failures can leave partial work. Player selection, native player clipboard and BlueMap "
+    "capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands as a fallback."
+)
+_WORLDEDIT_TERRAIN = (
+    "For terrain, call `worldedit_analyze_region` with the loaded world UUID, the same bounds and `spacing:2` "
+    "before and after the edit. The heights are top non-air Y values within the window, and null marks an air-only "
+    "sample. The signed analysis combines non-atomic observations from loaded chunks. Preview this small ridge "
+    "as a single step and review its read/write bounds and work estimates before executing. `raise` fills air "
+    "without replacing existing blocks. `carve` and `cut_and_fill` explicitly allow removal.\n\n"
+    '```json\n'
+    '{"type":"terrain","bounds":{"min":[8,60,8],"max":[23,91,23]},"mode":"raise",\n'
+    ' "noise":{"seed":73,"scale":13,"base_height":68,"amplitude":23,"octaves":4,'
+    '"persistence_milli":500,"lacunarity_milli":2000,"falloff":4,"smooth":2,"profile":"ridge"},\n'
+    ' "foundation":{"type":"block","block":{"id":"minecraft:stone"}},\n'
+    ' "layers":[{"depth":[0,0],"height":[60,91],"slope":[0,3],'
+    '"pattern":{"type":"block","block":{"id":"minecraft:grass_block"}}},'
+    '{"depth":[1,3],"height":[60,91],"slope":[0,3],"pattern":{"type":"block","block":{"id":"minecraft:dirt"}}}]}\n'
+    '```\n\n'
+    "Poll the operation, analyze the same grid again, and use a new preview to refine it or undo by operation ID "
+    "while verified history is available."
 )
 _WORLDEDIT_BUILD = (
     "For a small build, preview these two steps in the same `steps` array after checking the world and coordinates. "
@@ -182,6 +200,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "",
         _WORLDEDIT_WORKFLOW,
         _WORLDEDIT_BUILD,
+        _WORLDEDIT_TERRAIN,
         _WORLDEDIT_EXAMPLE,
         _WORLDEDIT_NODES,
         _WORLDEDIT_SCHEMATICS,
@@ -316,6 +335,7 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
     # General notes (always included)
     note_lines.append("**World building:** " + _WORLDEDIT_WORKFLOW)
     note_lines.append(_WORLDEDIT_BUILD)
+    note_lines.append(_WORLDEDIT_TERRAIN)
     note_lines.append(_WORLDEDIT_EXAMPLE)
     note_lines.append(_WORLDEDIT_NODES)
     note_lines.append(_WORLDEDIT_SCHEMATICS)

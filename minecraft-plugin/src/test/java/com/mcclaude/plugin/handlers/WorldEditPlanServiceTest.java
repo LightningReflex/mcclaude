@@ -26,6 +26,73 @@ class WorldEditPlanServiceTest {
     private static final Point FIRST = new Point(0, 100, 0);
     private static final Point LAST = new Point(64, 100, 0);
 
+    @Test void cancellingOrInvalidatingDuringTerrainCaptureLeavesNoWrites() {
+        for (boolean invalidated : new boolean[]{true, false}) {
+            var fixture = new Fixture();
+            fixture.terrain = true;
+            String id = fixture.start().get("operation_id").getAsString();
+            fixture.service.tick();
+            assertEquals(0, fixture.world.writes);
+            if (invalidated) fixture.world.chunksReady = false;
+            else fixture.registry.lookup(OWNER, id, true);
+            fixture.service.tick();
+            var status = fixture.status(id);
+            assertEquals(invalidated ? "failed" : "cancelled", status.get("state").getAsString());
+            assertEquals(0, status.get("changed_blocks").getAsInt());
+            assertFalse(status.get("history_available").getAsBoolean());
+            assertEquals(0, fixture.registry.activeCount());
+        }
+    }
+
+    @Test void terrainTimeoutRetainsVerifiedPartialTileAfterCapture() {
+        var fixture = new Fixture();
+        fixture.terrain = true;
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick(); // First half of capture.
+        fixture.service.tick(); // Capture completes and one bounded batch writes.
+        assertEquals(64, fixture.world.writes);
+        fixture.clock.set(Duration.ofSeconds(30).toNanos());
+        fixture.service.tick();
+        var timedOut = fixture.status(id);
+        assertTrue(timedOut.get("timed_out").getAsBoolean());
+        assertTrue(timedOut.get("quiesced").getAsBoolean());
+        assertTrue(timedOut.get("history_available").getAsBoolean());
+        assertEquals(0, timedOut.get("steps_completed").getAsInt());
+        assertEquals(64, timedOut.get("changed_blocks").getAsInt());
+        String undo = fixture.undo(id).get("operation_id").getAsString();
+        fixture.complete();
+        assertEquals(64, fixture.status(undo).get("changed_blocks").getAsInt());
+        assertSame(AIR, fixture.world.read(FIRST));
+    }
+
+    @Test void laterTerrainTilesReadTheSameCaptureAndRejectInterveningWrites() {
+        var fixture = new Fixture();
+        fixture.terrain = true;
+        fixture.terrainBrush = (sample, point) -> point.x() < 32 ? STONE : sample.read(FIRST);
+        String id = fixture.start().get("operation_id").getAsString();
+        for (int i = 0; i < 8; i++) fixture.service.tick();
+        assertSame(STONE, fixture.world.read(FIRST));
+        assertSame(AIR, fixture.world.read(FIRST.offset(32, 0, 0)));
+        assertEquals(128, fixture.status(id).get("changed_blocks").getAsInt());
+
+        var conflict = new Fixture();
+        conflict.terrain = true;
+        String conflicting = conflict.start().get("operation_id").getAsString();
+        conflict.service.tick();
+        conflict.service.tick();
+        conflict.service.tick();
+        Point later = FIRST.offset(32, 0, 0);
+        var external = block("minecraft:granite");
+        conflict.world.blocks.put(later, external);
+        conflict.service.tick();
+        var outcome = conflict.status(conflicting);
+        assertEquals("failed", outcome.get("state").getAsString());
+        assertEquals("placement_failed", outcome.get("detail").getAsString());
+        assertEquals(128, outcome.get("changed_blocks").getAsInt());
+        assertTrue(outcome.get("history_available").getAsBoolean());
+        assertSame(external, conflict.world.read(later));
+    }
+
     @Test void uncertainCloseBlocksNewServicesAndPluginClassloaders() throws Exception {
         var fixture = new Fixture();
         var replacement = new Fixture(fixture.world, fixture.clock);
@@ -291,6 +358,8 @@ class WorldEditPlanServiceTest {
         long policy;
         String rejectClipboard;
         String pasteClipboard;
+        boolean terrain;
+        Brush terrainBrush = (sample, point) -> STONE;
         Object backendIdentity = this;
 
         Fixture() { this(new FakeTarget(), new AtomicLong()); }
@@ -317,6 +386,13 @@ class WorldEditPlanServiceTest {
         @Override public int maxConcurrent() { return 1; }
         @Override public WorldEditPlan prepare(JsonObject input, int maxVolume,
                 java.util.function.Function<String, WorldEditClipboards.Clip> clips) {
+            if (terrain) {
+                var area = new Bounds(FIRST, FIRST.offset(63, 0, 3));
+                var stage = new WorldEditTerrain.Stage(area);
+                var tiles = WorldEditTerrain.tiles(area).stream().map(tile ->
+                        new Step(tile, (s, p) -> true, terrainBrush, false, area, "terrain", null, List.of(), stage)).toList();
+                return new WorldEditPlan(world, tiles, area, (int) area.volume(), "a".repeat(64));
+            }
             if (rejectClipboard != null) {
                 assertNotNull(clips.apply(rejectClipboard));
                 throw invalid("Deliberately reject a preview after pinning its source.");
@@ -355,6 +431,7 @@ class WorldEditPlanServiceTest {
         return (BlockData) Proxy.newProxyInstance(BlockData.class.getClassLoader(), new Class<?>[]{BlockData.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getAsString", "toString" -> name;
+                    case "clone" -> proxy;
                     case "equals" -> proxy == args[0];
                     case "hashCode" -> System.identityHashCode(proxy);
                     default -> throw new UnsupportedOperationException(method.getName());

@@ -52,7 +52,7 @@ final class WorldEditPlanService {
     private record Change(Point point, String before, String after) {}
     private record Candidate(Point point, String before, BlockData target) {}
     private record History(String owner, Target world, String action, String digest,
-                           List<Change> changes, long captured) {}
+                           List<Change> changes, long captured, boolean terrain) {}
 
     interface Session extends AutoCloseable {
         boolean set(Point point, BlockData target) throws Exception;
@@ -168,6 +168,9 @@ final class WorldEditPlanService {
             result.addProperty("chunk_count", plan.chunkCount());
             result.addProperty("max_work_units", plan.work());
             result.addProperty("max_write_attempts", plan.steps().stream().mapToInt(Step::maxWrites).sum());
+            result.addProperty("max_snapshot_reads", plan.steps().stream().map(Step::terrain)
+                    .filter(java.util.Objects::nonNull).distinct().mapToLong(stage -> stage.bounds().volume()).sum());
+            result.addProperty("undo_if_verified", !plan.copyOnly());
             var stages = new com.google.gson.JsonArray();
             for (var step : plan.steps()) {
                 var stage = new JsonObject();
@@ -243,17 +246,23 @@ final class WorldEditPlanService {
                 return ToolResponse.error("worldedit_history_unavailable", "No eligible retained history exists for this installation.");
             }
             world = prior.world;
-            if (prior.changes.size() > maxVolume()) throw invalid("History exceeds the current block visit limit.");
+            int limit = prior.terrain ? WorldEditTerrain.visitLimit(maxVolume()) : maxVolume();
+            if (prior.changes.size() > limit) throw invalid("History exceeds the current block visit limit.");
             if (!world.loaded()) throw invalid("History world was unloaded or replaced.");
             digest = prior.digest;
         }
         int historyCapacity = plan == null ? prior.changes.size() : plan.steps().stream().mapToInt(Step::maxWrites).sum();
         boolean advanced = plan != null && plan.steps().stream().anyMatch(step -> switch (step.type()) {
-            case "shape", "repeat", "connect", "door" -> true;
+            case "shape", "repeat", "connect", "door", "terrain" -> true;
             default -> false;
         });
         if (advanced && historyCapacity + jobs.values().stream().mapToInt(job -> job.historyCapacity).sum() > HISTORY_BLOCKS) {
             return ToolResponse.error("worldedit_history_capacity", "Active plans have reserved the change evidence budget.");
+        }
+        int snapshotCells = plan == null ? 0 : plan.terrainSnapshotCells();
+        if (snapshotCells > 0 && snapshotCells + jobs.values().stream().mapToInt(job -> job.snapshotCells).sum()
+                > WorldEditTerrain.MAX_VISITS) {
+            return ToolResponse.error("worldedit_terrain_snapshot_capacity", "Active terrain jobs have reserved the snapshot budget.");
         }
         UUID worldId = world.id();
         if (jobs.containsKey(worldId)) return busy();
@@ -278,7 +287,7 @@ final class WorldEditPlanService {
                 if (resources != null) resources.retain();
                 try {
                     jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity,
-                            policy, plan, prior, resources, historyCapacity));
+                            policy, plan, prior, resources, historyCapacity, snapshotCells));
                     transferred = true;
                 } finally {
                     if (!transferred) {
@@ -409,7 +418,8 @@ final class WorldEditPlanService {
 
     private String staleReason(Preview preview, Backend access, long policy, long now) {
         if (access == null || access.editor == null || preview.backend != access.identity || preview.policy != policy
-                || preview.plan.visits() > maxVolume()) return "worldedit_preview_stale";
+                || preview.plan.visits() > (preview.plan.terrainSnapshotCells() == 0 ? maxVolume()
+                    : WorldEditTerrain.visitLimit(maxVolume()))) return "worldedit_preview_stale";
         try {
             if (!preview.plan.world().loaded()) return "worldedit_preview_stale";
         } catch (RuntimeException | LinkageError ex) {
@@ -496,6 +506,7 @@ final class WorldEditPlanService {
         final History inverse;
         final PlanResources resources;
         final int historyCapacity;
+        final int snapshotCells;
         final MessageDigest historyDigest = WorldEditOperationAuth.newDigest();
         final Map<Point, Change> changes = new LinkedHashMap<>();
         int step;
@@ -507,10 +518,12 @@ final class WorldEditPlanService {
         WorldEditClipboards.Builder copy;
         WorldEditClipboards.Budget copyBudget;
         String copiedId;
+        WorldEditTerrain.Stage activeTerrain;
+        WorldEditTerrain.Snapshot snapshot;
 
         Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission,
             WorldEditProcessInterlock.Reservation reservation, Target world, Object backend,
-            long policy, WorldEditPlan plan, History inverse, PlanResources resources, int historyCapacity) {
+            long policy, WorldEditPlan plan, History inverse, PlanResources resources, int historyCapacity, int snapshotCells) {
             this.owner = owner;
             this.action = action;
             this.referenceId = referenceId;
@@ -524,6 +537,7 @@ final class WorldEditPlanService {
             this.inverse = inverse;
             this.resources = resources;
             this.historyCapacity = historyCapacity;
+            this.snapshotCells = snapshotCells;
         }
 
         void releaseResources() {
@@ -554,6 +568,15 @@ final class WorldEditPlanService {
                     return false;
                 }
                 if (plan != null && plan.copyOnly()) return copyBatch();
+                if (plan != null) {
+                    plan.checkLoaded();
+                    var terrain = plan.steps().get(step).terrain();
+                    if (terrain != activeTerrain) {
+                        activeTerrain = terrain;
+                        snapshot = terrain == null ? null : new WorldEditTerrain.Snapshot(world, terrain.bounds());
+                    }
+                    if (snapshot != null && !snapshot.capture(2 * BATCH)) return false;
+                }
                 var candidates = new ArrayList<Candidate>(BATCH);
                 boolean done = plan != null ? collectPlan(candidates) : collectInverse(candidates);
                 if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
@@ -597,10 +620,9 @@ final class WorldEditPlanService {
         }
 
         private boolean collectPlan(List<Candidate> candidates) {
-            plan.checkLoaded();
             var current = plan.steps().get(step);
             var bounds = current.bounds();
-            var sample = new Sample(world, current.readBounds());
+            var sample = new Sample(snapshot == null ? world : snapshot, current.readBounds());
             if (!current.door().isEmpty()) {
                 var base = current.door().getFirst();
                 if (!WorldEditConnectivity.full(sample.read(base.offset(0, -1, 0)))) throw new DoorConflict();
@@ -737,7 +759,8 @@ final class WorldEditPlanService {
             }
             if (historyVerified && !changes.isEmpty()) {
                 String digest = HexFormat.of().formatHex(historyDigest.digest());
-                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong()));
+                boolean terrain = plan == null ? inverse.terrain : snapshotCells > 0;
+                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong(), terrain));
             }
             if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail, copiedId, null)) reservation.release();
             return true;

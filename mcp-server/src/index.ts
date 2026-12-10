@@ -28,7 +28,7 @@ import {
   worldEditOperation,
 } from "./api.js";
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
-import { worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
+import { worldEditAnalysis, worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -472,11 +472,19 @@ const editStart = {
 
 server.tool(
   "worldedit_preview_plan",
-  "Preview bounded ordered edits, shapes, clipboard placements, paired doors, or an optional final connectivity pass. Preview does not sample the world. Copy must be the only step.",
+  "Preview bounded ordered edits, terrain, geometry, clipboard placements, paired doors or a final connectivity pass. Preview does not sample the world. Copy must be the only step.",
   { server: editServer, world_id: z.uuid().describe("Loaded world UUID from get_server_capabilities"),
     steps: worldEditSteps, seed: worldEditSeed },
   async ({ server, world_id, steps, seed }, { signal }) => handleWorldEditOperation(
     server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps, ...(seed === undefined ? {} : { seed }) }, signal),
+);
+
+server.tool(
+  "worldedit_analyze_region",
+  "Sample top non-air block heights and surface material counts in a bounded loaded region. Read-only and non-atomic. Air-only samples are null.",
+  { server: editServer, world_id: z.uuid().describe("Loaded world UUID from get_server_capabilities"), ...worldEditAnalysis },
+  async ({ server, world_id, bounds, spacing }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_analyze_region", { world_id: world_id.toLowerCase(), bounds, spacing }, signal),
 );
 
 server.tool(

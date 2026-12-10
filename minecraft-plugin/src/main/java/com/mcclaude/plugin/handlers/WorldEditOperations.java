@@ -19,6 +19,7 @@ public final class WorldEditOperations {
     public static final String LIST = "worldedit_list_schematics";
     public static final String LOAD = "worldedit_load_schematic";
     public static final String SAVE = "worldedit_save_schematic";
+    public static final String ANALYZE = "worldedit_analyze_region";
     private static final String[] PLAN_TOOLS = {PREVIEW, EXECUTE, UNDO, REDO};
 
     private final WorldEditOperationRegistry operations;
@@ -26,6 +27,7 @@ public final class WorldEditOperations {
     private final McClaudePlugin plugin;
     private final WorldEditPlanService plans;
     private final WorldEditSchematicService schematics;
+    private final WorldEditRegionAnalysis analysis;
     private final AtomicInteger pendingPlans = new AtomicInteger();
 
     public WorldEditOperations() {
@@ -46,11 +48,12 @@ public final class WorldEditOperations {
         this.plugin = plugin;
         this.plans = plugin == null ? null : new WorldEditPlanService(plugin, operations);
         this.schematics = plans == null ? null : new WorldEditSchematicService(plugin, operations, plans);
+        this.analysis = plans == null ? null : new WorldEditRegionAnalysis(plugin);
     }
 
     public static boolean handles(String type) {
         return switch (type) {
-            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO, CONTEXT, LIST, LOAD, SAVE -> true;
+            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO, CONTEXT, LIST, LOAD, SAVE, ANALYZE -> true;
             default -> false;
         };
     }
@@ -92,6 +95,7 @@ public final class WorldEditOperations {
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 try {
                     if (LIST.equals(type)) schematics.list(validated, result -> reply.accept(withNonce(result, nonce)));
+                    else if (ANALYZE.equals(type)) analysis.start(validated, result -> reply.accept(withNonce(result, nonce)));
                     else {
                         JsonObject result = switch (type) {
                             case CONTEXT -> context(proof.owner(), validated);
@@ -203,7 +207,7 @@ public final class WorldEditOperations {
         registry.addProperty("record_limit", WorldEditOperationRegistry.CAPACITY);
         registry.addProperty("start_available", canEdit);
         var stepTypes = new com.google.gson.JsonArray();
-        if (canEdit) for (String step : new String[]{"set", "replace", "copy", "paste", "shape", "repeat", "connect", "door"}) stepTypes.add(step);
+        if (canEdit) for (String step : new String[]{"set", "replace", "copy", "paste", "shape", "repeat", "connect", "door", "terrain"}) stepTypes.add(step);
         registry.add("step_types", stepTypes);
         worldEdit.add("operation_registry", registry);
         var limits = worldEdit.getAsJsonObject("resource_limits");
@@ -218,6 +222,9 @@ public final class WorldEditOperations {
         limits.addProperty("max_tiled_envelope_volume", WorldEditPlan.MAX_TILED_ENVELOPE);
         limits.addProperty("max_plan_work_units", WorldEditPlan.MAX_WORK);
         limits.addProperty("max_geometry_raster_units", WorldEditGeometry.MAX_RASTER_WORK);
+        limits.addProperty("max_terrain_plan_volume", WorldEditTerrain.visitLimit(plans.maxVolume()));
+        limits.addProperty("max_terrain_work_units", WorldEditTerrain.MAX_WORK);
+        limits.addProperty("max_terrain_snapshot_cells", WorldEditTerrain.MAX_VISITS);
         limits.addProperty("max_timeout_ms", WorldEditPlanService.MAX_TIMEOUT);
         limits.addProperty("preview_seconds", WorldEditPlanService.PREVIEW_SECONDS);
         for (String type : PLAN_TOOLS) {
@@ -252,6 +259,38 @@ public final class WorldEditOperations {
         describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "existing", "solid", "surface",
                 "y_range", "simplex_threshold", "not", "all", "any");
         describeGroup(worldEdit, "shapes", canEdit, unavailableReason, WorldEditGeometry.TYPES.toArray(String[]::new));
+        var terrain = new JsonObject();
+        worldEdit.add("terrain", terrain);
+        describeGroup(worldEdit, "terrain", canEdit, unavailableReason, "fractal_simplex_heightfield");
+        var profiles = new com.google.gson.JsonArray();
+        var modes = new com.google.gson.JsonArray();
+        if (canEdit) {
+            WorldEditTerrain.PROFILES.forEach(profiles::add);
+            WorldEditTerrain.MODES.forEach(modes::add);
+        }
+        terrain.add("profiles", profiles);
+        terrain.add("modes", modes);
+        terrain.addProperty("max_columns_per_stage", WorldEditTerrain.MAX_COLUMNS);
+        terrain.addProperty("max_columns_per_plan", WorldEditTerrain.MAX_PLAN_COLUMNS);
+        terrain.addProperty("max_height", WorldEditTerrain.MAX_HEIGHT);
+        terrain.addProperty("max_smoothing_passes", WorldEditTerrain.MAX_SMOOTH);
+        terrain.addProperty("max_layers", WorldEditTerrain.MAX_LAYERS);
+        terrain.addProperty("tile_width_blocks", WorldEditTerrain.TILE);
+        var analysisStatus = new JsonObject();
+        analysisStatus.addProperty("available", canEdit);
+        analysisStatus.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
+        analysisStatus.addProperty("requires_installation_identity", true);
+        tools.add(ANALYZE, analysisStatus);
+        var sampleLimits = new JsonObject();
+        sampleLimits.addProperty("max_samples", WorldEditRegionAnalysis.MAX_SAMPLES);
+        sampleLimits.addProperty("max_reads", WorldEditRegionAnalysis.MAX_READS);
+        sampleLimits.addProperty("max_axis", WorldEditPlan.MAX_TILED_AXIS);
+        sampleLimits.addProperty("max_height", WorldEditRegionAnalysis.MAX_HEIGHT);
+        sampleLimits.addProperty("max_spacing", WorldEditRegionAnalysis.MAX_SPACING);
+        sampleLimits.addProperty("max_histogram_entries", WorldEditRegionAnalysis.HISTOGRAM_LIMIT);
+        sampleLimits.addProperty("concurrent_limit", 1);
+        sampleLimits.addProperty("deadline_seconds", WorldEditRegionAnalysis.DEADLINE_SECONDS);
+        worldEdit.add("analysis", sampleLimits);
         var connectivity = new JsonObject();
         worldEdit.add("connectivity", connectivity);
         describeGroup(worldEdit, "connectivity", canEdit, unavailableReason, WorldEditConnectivity.FAMILIES.toArray(String[]::new));
@@ -287,11 +326,13 @@ public final class WorldEditOperations {
     public void runBatches() {
         plans.tick();
         schematics.tick();
+        analysis.tick();
     }
 
     public void shutdown() {
         operations.close(); // Atomically order shutdown against any pending publication admission.
         if (schematics != null) schematics.shutdown();
         if (plans != null) plans.shutdown();
+        if (analysis != null) analysis.shutdown();
     }
 }

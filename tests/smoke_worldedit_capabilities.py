@@ -20,7 +20,7 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics=False, geometry=False):
+def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics=False, geometry=False, terrain=False):
     preview_tool = "worldedit_preview_plan"
     status_tool = "worldedit_operation_status"
     start_tool = "worldedit_execute_plan"
@@ -460,10 +460,111 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematic
         mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[
             tile, tile, shape({"type": "cuboid", "bounds": bounds([0, 228, 0], [0, 228, 0])}, "stone")])
         print("bounded geometry, mirrored overlap, connectivity halo, paired doors and scoped history passed")
+    if terrain:
+        command("forceload add 0 0 47 31")
+        command("setblock 0 245 3 gold_block")
+        command("setblock 2 239 4 chest")
+        command("setblock 3 244 4 chest")
+        command("setblock 37 241 4 gold_block")
+        area = bounds([0, 238, 3], [36, 246, 7])
+        analyze_tool = "worldedit_analyze_region"
+
+        def analyze(spacing=1, region=area):
+            return mcp.tool(analyze_tool, world_id=world_id, bounds=region, spacing=spacing)
+
+        def layer(depth, low_slope, material):
+            return {"depth": depth, "height": [238, 246], "slope": [low_slope, 63], "pattern": block(material)}
+
+        step = {
+            "type": "terrain", "bounds": area, "mode": "raise",
+            "noise": {"seed": 77, "scale": 8, "base_height": 241, "amplitude": 5, "octaves": 3,
+                      "persistence_milli": 500, "lacunarity_milli": 2000, "falloff": 2, "smooth": 1,
+                      "profile": "ridge"},
+            "foundation": block("stone"),
+            "layers": [layer([0, 0], 1, "orange_wool"), layer([0, 0], 0, "grass_block"),
+                       layer([0, 0], 0, "red_wool"), layer([1, 1], 0, "dirt")],
+        }
+        before = analyze()
+        assert before["dimensions_xz"] == [37, 5] and before["sampled_columns"] == 185, before
+        assert before["heightmap"][0] == 245 and before["heightmap"].count(None) == 182, before
+        assert before["surface_material_histogram"] == {"minecraft:chest": 2, "minecraft:gold_block": 1}, before
+        assert before["surface"]["outside_building_materials_columns"] == 3, before
+        sparse = analyze(3)
+        assert sparse["dimensions_xz"] == [13, 2] and sparse["sparse_sampling"] and not sparse["world_snapshot"], sparse
+        assert sparse["block_reads"] <= sparse["max_block_reads"], sparse
+        mcp.tool(analyze_tool, error="worldedit_analysis_invalid", world_id=world_id,
+                 bounds=bounds([0, 238, 0], [32, 246, 31]), spacing=1)
+        mcp.tool(analyze_tool, error="worldedit_analysis_invalid", world_id=world_id,
+                 bounds=bounds([400000, 238, 400000], [400001, 246, 400001]), spacing=1)
+
+        plan = preview([step])
+        assert plan["bounds"] == plan["read_bounds"] == area and plan["chunk_count"] == 3, plan
+        assert len(plan["steps"]) == 2 and plan["max_snapshot_reads"] == 1665 and plan["undo_if_verified"], plan
+        assert analyze()["heightmap"] == before["heightmap"]
+        key = str(uuid4())
+        started = mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=key)
+        retry = mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=key)
+        assert started["operation_id"] == retry["operation_id"]
+        generated = finished(retry)
+        assert generated["state"] == "completed" and generated["steps_completed"] == 2 and generated["history_available"], generated
+        after = analyze()
+        assert after["surface"]["air_only_columns"] == 0 and after["surface"]["min_y"] == 241, after
+        assert after["surface_material_histogram"].get("minecraft:orange_wool", 0) > 0, after
+        assert after["surface_material_histogram"].get("minecraft:grass_block", 0) > 0, after
+        assert "minecraft:red_wool" not in after["surface_material_histogram"], after
+        for x, y, z, state in ((36, 238, 7, "stone"), (36, 240, 7, "dirt"), (36, 241, 7, "grass_block"),
+                                (36, 242, 7, "air"), (0, 245, 3, "gold_block"), (37, 241, 4, "gold_block"),
+                                (2, 239, 4, "chest"), (3, 244, 4, "chest")):
+            check_block(x, y, z, state)
+        undone = inverse("worldedit_undo_operation", generated)
+        assert undone["state"] == "completed" and undone["changed_blocks"] == generated["changed_blocks"], undone
+        assert analyze()["heightmap"] == before["heightmap"]
+        redone = inverse("worldedit_redo_operation", undone)
+        assert redone["state"] == "completed" and analyze()["heightmap"] == after["heightmap"], redone
+        command("setblock 36 238 7 red_wool")
+        disputed = inverse("worldedit_undo_operation", redone)
+        assert disputed["detail"] == "history_conflict" and disputed["changed_blocks"] == 0, disputed
+
+        carve = {**step, "mode": "carve", "noise": {**step["noise"], "amplitude": 0},
+                 "mask": {"type": "material", "materials": ["minecraft:gold_block", "minecraft:chest"]}}
+        cut = finished(execute(preview([carve])))
+        assert cut["state"] == "completed" and cut["changed_blocks"] == 1, cut
+        check_block(0, 245, 3, "air")
+        check_block(3, 244, 4, "chest")
+        check_block(36, 240, 7, "dirt")
+
+        mixed_area = bounds([34, 239, 5], [36, 243, 6])
+        command("setblock 36 243 6 gold_block")
+        command("setblock 34 240 6 chest")
+        mixed_before = analyze(region=mixed_area)
+        cut_and_fill = {**step, "bounds": mixed_area, "mode": "cut_and_fill",
+                        "noise": {**step["noise"], "amplitude": 0}, "foundation": block("deepslate"), "layers": []}
+        reshaped = finished(execute(preview([cut_and_fill])))
+        assert reshaped["state"] == "completed" and reshaped["history_available"], reshaped
+        check_block(36, 243, 6, "air")
+        check_block(36, 241, 6, "deepslate")
+        check_block(34, 240, 6, "chest")
+        restored = inverse("worldedit_undo_operation", reshaped)
+        assert restored["changed_blocks"] == reshaped["changed_blocks"], restored
+        assert analyze(region=mixed_area)["heightmap"] == mixed_before["heightmap"]
+        check_block(36, 243, 6, "gold_block")
+
+        large = {**step, "bounds": bounds([0, 220, 0], [31, 252, 31])}
+        draft = preview([large])
+        assert draft["max_block_visits"] == 33792 and draft["max_snapshot_reads"] == 33792, draft
+        cancelled = execute(draft)
+        mcp.tool("worldedit_cancel_operation", operation_id=cancelled["operation_id"])
+        stopped = finished(cancelled)
+        assert stopped["state"] == "cancelled" and stopped["changed_blocks"] == 0, stopped
+        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id,
+                 steps=[{**large, "bounds": bounds([0, 210, 0], [47, 252, 31])}])
+        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[large, large])
+        print("signed analysis, tiled terrain, protected tiles, layer priority, grouped undo/redo and explicit carve passed")
     return preview(too_big_copy)["plan_id"]
 
 
-def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False, geometry=False):
+def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False,
+             geometry=False, terrain=False):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -526,6 +627,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                     mcp.tool(operation, error="worldedit_capability_unavailable", operation_id=f"{uuid4()}.{uuid4()}")
                 for operation in ("worldedit_get_context", "worldedit_list_schematics"):
                     mcp.tool(operation, error="worldedit_capability_unavailable")
+                mcp.tool("worldedit_analyze_region", error="worldedit_capability_unavailable", world_id=str(uuid4()),
+                         bounds={"min": [0, 100, 0], "max": [1, 100, 1]}, spacing=1)
                 mcp.tool("worldedit_execute_plan", error="worldedit_capability_unavailable",
                          plan_id=f"{uuid4()}.{uuid4()}", idempotency_key=str(uuid4()))
                 print("legacy plugin: existing capabilities work and operation tools report unavailable")
@@ -584,7 +687,7 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                     print(f"{name}: production Darwin schematic quarantine verified")
                     return
                 world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
-                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics, geometry)
+                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics, geometry, terrain)
                 if name == "worldedit" or darwin_schematics:
                     names = ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic")
 
@@ -685,6 +788,7 @@ def main():
     darwin.add_argument("--darwin-quarantine", action="store_true", help="Check production schematic denial on an unsupported Mac JVM")
     darwin.add_argument("--darwin-schematics", action="store_true", help="Require native Apple Silicon schematic I/O and editor interchange")
     parser.add_argument("--geometry", action="store_true", help="Also test phase-5 geometry and multipart builds")
+    parser.add_argument("--terrain", action="store_true", help="Also test phase-6 terrain and sampled region analysis")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     if args.darwin_quarantine and (sys.platform != "darwin" or args.case not in {"fawe", "worldedit"}):
@@ -696,7 +800,7 @@ def main():
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         if args.case is None or name == args.case:
             run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine,
-                     darwin_schematics=args.darwin_schematics, geometry=args.geometry)
+                     darwin_schematics=args.darwin_schematics, geometry=args.geometry, terrain=args.terrain)
     if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
     if args.legacy_plugin and args.case in (None, "legacy"):

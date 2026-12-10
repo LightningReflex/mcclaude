@@ -102,6 +102,7 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 | `worldedit_operation_status` | Read a retained operation owned by this McClaude installation |
 | `worldedit_cancel_operation` | Request stop for an operation owned by this McClaude installation |
 | `worldedit_preview_plan` | Validate bounded build steps and get an expiring plan ID |
+| `worldedit_analyze_region` | Sample loaded region surface heights and materials |
 | `worldedit_execute_plan` | Admit a preview for execution and get an operation ID |
 | `worldedit_undo_operation` | Undo a retained edit or redo, with block state conflict checks |
 | `worldedit_redo_operation` | Reverse a retained undo by its operation ID |
@@ -236,6 +237,38 @@ This example replaces orange concrete, orange concrete powder, or orange wool wi
 The executor uses 64-block main-thread batches. FAWE uses public native-access sessions for this bounded path. Standalone WorldEdit uses its normal edit sessions. Each session closes before block states are reread, and history stores only verified net block-state changes. History is memory-only, capped at 20 entries and 65,536 changed blocks, and expires after 30 minutes or earlier under history pressure. You can use an operation ID for undo or redo after its separate 15-minute status record has expired, while its history is still retained.
 
 An unconfirmed session close leaves the operation uncertain, retains its slot, and keeps a per-world reservation in the JVM platform management registry. A configuration reload, plugin replacement, or new plugin classloader in that JVM cannot clear the reservation. If the editor cannot establish quiescence, a full server process restart is required to edit that world again. Other plugins or players can edit between batches, and comparing block states cannot detect an intervening change that restored the same state. Cancellation does not roll back changes, and stored history does not survive restart.
+
+#### Terrain and sampled region analysis
+
+Use `worldedit_analyze_region` with the loaded `world_id`, inclusive `bounds` and an integer `spacing` in blocks. It samples a grid starting at the minimum corner and scans each selected column from max Y down to its first non-air block inside the vertical window. The heightmap is a flat X-fastest, then Z array of absolute top block Y values. Air-only columns use `null`. The output gives grid dimensions, spacing, the last sampled X/Z, the read bounds, actual and maximum block reads, and min/max/mean surface heights and relief. Surface material counts cover one block per non-air sample, including protected materials and fluids, with the largest 32 counts and an overflow count. There are no block dumps or chunk loads.
+
+Analysis requires a verified editor and the same signed installation access as preview. The server preflights the declared region, including its loaded chunks. Each axis is at most 128 blocks, spacing is 1–32 blocks, and there are at most 256 samples and 32,768 reads. Oversized requests are rejected. The server captures at most 256 reads per tick, allows one analysis at a time, and drops incomplete observations on invalidation or a 12-second read deadline. A completed result combines bounded, non-atomic column observations. It can reflect other changes during capture.
+
+A terrain step generates a heightfield within its declared `bounds`. With `mode:"raise"`, it fills air cells at or below the generated height and leaves existing blocks and all cells above the height alone. `carve` clears eligible cells above the height without filling. `cut_and_fill` explicitly allows both clearing above and replacing or filling below. An optional structured `mask` applies to every candidate. Protected tiles and multipart cells remain outside placement in all modes.
+
+- Noise samples absolute X and Z on a fixed Y=0 simplex plane. Octave frequency starts at `1/scale` and is multiplied by `lacunarity_milli/1000`. Weight starts at one and is multiplied by `persistence_milli/1000`. Each clamped octave contributes to a weighted average. The seed includes the plan seed as in existing patterns and is mixed with the octave index.
+- `plain` uses that signed average. `ridge` uses one minus its absolute value, and `valley` uses its absolute value minus one. Up to three synchronous smoothing passes average each signal with its four cardinal neighbors. Exterior neighbors repeat the nearest in-bounds value. Falloff then multiplies the signal by distance to the horizontal footprint edge divided by `falloff`, capped at one. Use zero falloff to omit it. The generator adds the result times amplitude to base height, rounds toward the higher block on ties, and clamps to the declared Y window.
+- A layer rule has inclusive `depth`, `height` and `slope` ranges plus a structured `pattern`. Depth is blocks below the generated surface and height is that surface's absolute Y. Slope is the maximum absolute height difference to a cardinal neighbor across one horizontal block, repeating the edge height outside the footprint. The first matching rule wins. Use `foundation` where no layer matches. Pattern sampling can skip a write as usual. Carve always clears to air above the cutoff and ignores the layer palette for those cells.
+- One frozen field covers all internal 32×32 horizontal tiles in a terrain step. Smoothing and slope cross tile boundaries. Separate terrain steps have their own edges. Execution captures one bounded block-data view per stage before its first write. Mask and pattern reads come from that capture, which includes changes made by preceding steps. Snapshot cells may come from different ticks. Candidate placement rechecks its expected state. External edits can invalidate placement or affect the capture, and a stopped or failed plan can leave verified partial changes.
+- There are at most 4,096 columns per terrain stage, 8,192 columns per plan, 64 vertical cells, eight layer rules, six octaves, and 16 expanded steps. Scale is 1–512, amplitude is 0–64, persistence is 0–1,000 per mille, lacunarity is 1,000–3,000 per mille, and falloff is 0–32. Configured extent and lattice limits are checked before generation. The combined terrain plan allows at most 65,536 candidate visits or twice the configured ordinary limit, whichever is smaller, and 2,097,152 total work units. Noise, smoothing, layer selection, snapshot reads and placement checks all consume the work budget. The ordinary steps in a mixed plan keep their existing limits. Total active terrain snapshots and the active change-evidence budget each cap at 65,536 cells. The phase-5 128-axis envelope, 262,144 envelope cells and 64 unique loaded chunks also apply. For larger terrain jobs, set `timeout_ms` explicitly after reviewing bounded work.
+
+For a small ridge build, choose a loaded world and adjust this example to the intended terrain window. Analyze its bounds before preview at `spacing:2`. Send this object as one element in the preview's `steps` array.
+
+```json
+{
+  "type":"terrain",
+  "bounds":{"min":[8,60,8],"max":[23,91,23]},
+  "mode":"raise",
+  "noise":{"seed":73,"scale":13,"base_height":68,"amplitude":23,"octaves":4,"persistence_milli":500,"lacunarity_milli":2000,"falloff":4,"smooth":2,"profile":"ridge"},
+  "foundation":{"type":"block","block":{"id":"minecraft:stone"}},
+  "layers":[
+    {"depth":[0,0],"height":[60,91],"slope":[0,3],"pattern":{"type":"block","block":{"id":"minecraft:grass_block"}}},
+    {"depth":[1,3],"height":[60,91],"slope":[0,3],"pattern":{"type":"block","block":{"id":"minecraft:dirt"}}}
+  ]
+}
+```
+
+Review the read and write bounds, maximum candidate visits, snapshot reads and write attempts before executing. The preview does not sample the world. `undo_if_verified` indicates that the plan can retain history if it records verified changes and history is still retained. Poll the operation, then repeat the same analysis to inspect the surface. To refine the build, preview a new plan. To reverse verified changes, use the operation ID with `worldedit_undo_operation`.
 
 #### WorldEdit clipboards and schematics
 
