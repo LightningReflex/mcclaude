@@ -225,8 +225,7 @@ public class WebSocketClient extends WebSocketListener {
                 plugin.getLogger().warning("Could not authenticate encrypted RPC request");
                 return;
             }
-            // Once authenticated, every outcome uses the encrypted response path.
-            activeRpcIds.add(rpcId);
+            boolean generalRpc = false;
             try {
                 String jsonStr = new String(decrypted, StandardCharsets.UTF_8);
                 JsonObject request = JsonParser.parseString(jsonStr).getAsJsonObject();
@@ -236,30 +235,43 @@ public class WebSocketClient extends WebSocketListener {
                     throw new IllegalArgumentException("RPC request requires a string type");
                 }
 
+                String action = type.getAsString();
                 plugin.getLogger().fine("Handling RPC message type: " + type + " (id: " + rpcId + ")");
-                if (WorldEditOperations.handles(type.getAsString())) {
-                    plugin.getWorldEditOperations().dispatch(operationServerId, type.getAsString(), request,
-                            decrypted.length, result -> sendResultFor(webSocket, rpcId, result));
+                if (WorldEditOperations.ANALYZE.equals(action)) {
+                    dispatchAnalysis(webSocket, rpcId, request, decrypted.length);
                     return;
                 }
-                dispatchRequest(webSocket, rpcId, type.getAsString(), request.get("data"));
+                generalRpc = true;
+                activeRpcIds.add(rpcId);
+                if (WorldEditOperations.handles(action)) {
+                    plugin.getWorldEditOperations().dispatch(operationServerId, action, request, decrypted.length,
+                            webSocket, rpcId, result -> sendResultFor(webSocket, rpcId, result));
+                    return;
+                }
+                dispatchRequest(webSocket, rpcId, action, request.get("data"));
             } catch (Exception e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to process RPC request: " + e.getMessage(), e);
-                if (!activeRpcIds.contains(rpcId)) {
-                    return;
-                }
+                if (generalRpc && !activeRpcIds.contains(rpcId)) return;
                 JsonObject error = new JsonObject();
                 error.addProperty("code", "rpc_invalid_request");
                 error.addProperty("message", "The authenticated request could not be processed");
                 JsonObject result = new JsonObject();
                 result.addProperty("success", false);
                 result.add("error", error);
-                sendResultFor(webSocket, rpcId, result);
+                if (generalRpc) sendResultFor(webSocket, rpcId, result);
+                else sendEncryptedResultFor(webSocket, rpcId, result);
             }
             return;
         }
 
         plugin.getLogger().warning("Received unexpected binary frame (no pending operation)");
+    }
+
+    private synchronized void dispatchAnalysis(WebSocket connection, String id, JsonObject request, int bytes) {
+        // Register under the same lock as connection teardown so a retired socket cannot admit new reads.
+        if (!isCurrentConnection(connection)) return;
+        plugin.getWorldEditOperations().dispatch(operationServerId, WorldEditOperations.ANALYZE, request, bytes,
+                connection, id, result -> sendEncryptedResultFor(connection, id, result));
     }
 
     /** Set up to receive the next binary frame as a file write */
@@ -279,6 +291,7 @@ public class WebSocketClient extends WebSocketListener {
             intentionalDisconnect = true;
         }
         consoleHandler.closeConnection(webSocket);
+        plugin.getWorldEditOperations().retireAnalysisConnection(webSocket);
         plugin.getLogger().info("WebSocket closing: " + code + " - " + reason);
         webSocket.close(code, reason);
     }
@@ -311,6 +324,7 @@ public class WebSocketClient extends WebSocketListener {
         activeRpcIds.removeAll(activeGuiReads);
         activeGuiReads.clear();
         serverMetricsHandler.retire(connection, this::discardResponse);
+        plugin.getWorldEditOperations().retireAnalysisConnection(connection);
         consoleHandler.closeConnection(connection);
         guiDesigner.disconnectConnection(connection);
     }
@@ -344,6 +358,7 @@ public class WebSocketClient extends WebSocketListener {
             consoleHandler.cancelWait(connection, id);
             cancelGuiRead(connection, id);
             if (serverMetricsHandler.cancel(connection, id)) discardResponse(id);
+            plugin.getWorldEditOperations().cancelAnalysis(connection, id);
             return;
         }
         plugin.getLogger().fine("Handling message type: " + type + " (id: " + id + ")");
@@ -358,7 +373,8 @@ public class WebSocketClient extends WebSocketListener {
         switch (type) {
             case WorldEditOperations.STATUS, WorldEditOperations.CANCEL, WorldEditOperations.PREVIEW,
                  WorldEditOperations.EXECUTE, WorldEditOperations.UNDO, WorldEditOperations.REDO,
-                 WorldEditOperations.CONTEXT, WorldEditOperations.LIST, WorldEditOperations.LOAD, WorldEditOperations.SAVE -> {
+                 WorldEditOperations.CONTEXT, WorldEditOperations.LIST, WorldEditOperations.LOAD, WorldEditOperations.SAVE,
+                 WorldEditOperations.ANALYZE -> {
                 JsonObject result = new JsonObject();
                 JsonObject error = new JsonObject();
                 error.addProperty("code", "worldedit_identity_required");
@@ -462,6 +478,10 @@ public class WebSocketClient extends WebSocketListener {
         return sendResponseFor(connection, id, resultEnvelope(result));
     }
 
+    private synchronized void sendEncryptedResultFor(WebSocket connection, String id, JsonObject result) {
+        if (isCurrentConnection(connection)) sendResponse(id, resultEnvelope(result), crypto);
+    }
+
     private synchronized boolean registerGuiRead(WebSocket connection, String id) {
         if (isCurrentConnection(connection)) return activeGuiReads.add(id);
         discardResponse(id);
@@ -518,10 +538,14 @@ public class WebSocketClient extends WebSocketListener {
     private synchronized boolean sendResponse(String id, JsonObject response) {
         activeGuiReads.remove(id);
         boolean encrypted = activeRpcIds.remove(id);
+        return sendResponse(id, response, encrypted ? crypto : null);
+    }
+
+    private boolean sendResponse(String id, JsonObject response, CryptoUtil encryption) {
         if (webSocket == null || !connected) {
             return false;
         }
-        RpcFrames.Outcome outcome = RpcFrames.send(webSocket, id, response, encrypted ? crypto : null);
+        RpcFrames.Outcome outcome = RpcFrames.send(webSocket, id, response, encryption);
         if (outcome != RpcFrames.Outcome.SENT) {
             plugin.getLogger().warning("Response for " + id + " was " + outcome.name().toLowerCase(java.util.Locale.ROOT)
                     + " by the connection. The operation may have run.");

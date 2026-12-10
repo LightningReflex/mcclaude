@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -563,8 +564,38 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematic
     return preview(too_big_copy)["plan_id"]
 
 
+def check_analysis_abort(mcp, world_id, relay_log):
+    tool = "worldedit_analyze_region"
+    mcp.call("tools/call", {"name": "send_command",
+                           "arguments": {"server": mcp.server, "command": "forceload add 64 0 79 15"}})
+    small = {"world_id": world_id, "bounds": {"min": [64, 120, 0], "max": [64, 120, 0]}, "spacing": 1}
+    assert mcp.tool(tool, **small)["heightmap"] == [None]
+
+    def forwarded():
+        return relay_log.read_text(encoding="utf-8").count("RPC request:")
+
+    previous = forwarded()
+    request = mcp.send_tool(tool, world_id=world_id, bounds={"min": [64, 120, 0], "max": [79, 247, 15]}, spacing=1)
+    wait_for(lambda: forwarded() > previous, "long signed analysis forwarded", timeout=2)
+    mcp.tool(tool, error="worldedit_analysis_busy", **small)
+    began = time.monotonic()
+    mcp.send("notifications/cancelled", {"requestId": request, "reason": "disposable analysis abort"}, notification=True)
+
+    def replacement():
+        result = mcp.call("tools/call", {"name": tool, "arguments": {"server": mcp.server, **small}})
+        data = result["structuredContent"]
+        if result.get("isError"):
+            assert data["error"]["code"] == "worldedit_analysis_busy", data
+            return None
+        return data
+
+    resumed = wait_for(replacement, "fresh signed analysis after abort", timeout=2)
+    assert resumed["heightmap"] == [None] and resumed["block_reads"] == 1, resumed
+    print(f"signed MCP analysis abort released the disposable read slot in {time.monotonic() - began:.3f}s")
+
+
 def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False,
-             geometry=False, terrain=False):
+             geometry=False, terrain=False, analysis_abort=False):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -599,6 +630,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
         json.dump({"seed": os.urandom(32).hex()}, stream)
     env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}",
            "MCCLAUDE_TOKEN": token, "MCCLAUDE_OPERATION_IDENTITY_FILE": str(identity)}
+    if analysis_abort:
+        env["LOG_LEVEL"] = "2"
     with ((work / "relay.log").open("w") as relay_log,
           (work / "server.log").open("w") as server_log,
           (work / "mcp.log").open("w") as mcp_log):
@@ -759,6 +792,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                 mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
                 mcp.tool("worldedit_execute_plan", error="worldedit_preview_stale",
                          plan_id=previous_plan, idempotency_key=str(uuid4()))
+            if analysis_abort and name in {"fawe", "worldedit"}:
+                check_analysis_abort(mcp, world_id, work / "relay.log")
             print(f"{name}: {we['implementation']} {we['version']} {we['unavailable_reason']}")
         except Exception:
             print(f"Disposable logs: {work}")
@@ -789,6 +824,7 @@ def main():
     darwin.add_argument("--darwin-schematics", action="store_true", help="Require native Apple Silicon schematic I/O and editor interchange")
     parser.add_argument("--geometry", action="store_true", help="Also test phase-5 geometry and multipart builds")
     parser.add_argument("--terrain", action="store_true", help="Also test phase-6 terrain and sampled region analysis")
+    parser.add_argument("--analysis-abort", action="store_true", help="Also test MCP abort releasing a signed analysis slot")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     if args.darwin_quarantine and (sys.platform != "darwin" or args.case not in {"fawe", "worldedit"}):
@@ -800,7 +836,8 @@ def main():
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         if args.case is None or name == args.case:
             run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine,
-                     darwin_schematics=args.darwin_schematics, geometry=args.geometry, terrain=args.terrain)
+                     darwin_schematics=args.darwin_schematics, geometry=args.geometry, terrain=args.terrain,
+                     analysis_abort=args.analysis_abort)
     if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
     if args.legacy_plugin and args.case in (None, "legacy"):

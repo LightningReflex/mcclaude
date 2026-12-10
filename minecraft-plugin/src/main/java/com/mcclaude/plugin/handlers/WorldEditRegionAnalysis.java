@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -67,8 +68,8 @@ final class WorldEditRegionAnalysis {
             y = grid.bounds.max().y();
         }
 
-        boolean advance(Function<Point, SurfaceMaterial> read, int batch) {
-            for (int i = 0; i < batch && index < columns.length; i++) {
+        boolean advance(Function<Point, SurfaceMaterial> read, int batch, BooleanSupplier stopped) {
+            for (int i = 0; i < batch && index < columns.length && !stopped.getAsBoolean(); i++) {
                 var type = read.apply(grid.at(index, y));
                 if (type == null) throw invalid("Analysis location became unavailable.");
                 reads++;
@@ -146,19 +147,88 @@ final class WorldEditRegionAnalysis {
         }
     }
 
-    private record Request(BukkitTarget target, Bounds bounds, Object backend, long policy, long deadline,
+    /** Cancellation and completion compete for the same ticket. The capture itself stays on Bukkit's thread. */
+    static final class Requests {
+        static final class Ticket {
+            private final Object connection;
+            private final String id;
+            private volatile boolean stopped;
+
+            private Ticket(Object connection, String id) {
+                this.connection = connection;
+                this.id = id;
+            }
+
+            boolean stopped() { return stopped; }
+        }
+
+        private Ticket active;
+        private boolean closed;
+
+        synchronized Ticket reserve(Object connection, String id) {
+            if (closed || active != null) return null;
+            active = new Ticket(connection, id);
+            return active;
+        }
+
+        synchronized void cancel(Object connection, String id) {
+            if (active != null && active.connection == connection && active.id.equals(id)) stop();
+        }
+
+        synchronized void retire(Object connection) {
+            if (active != null && active.connection == connection) stop();
+        }
+
+        synchronized boolean complete(Ticket ticket) {
+            if (active != ticket || ticket.stopped) return false;
+            active = null;
+            return true;
+        }
+
+        synchronized void discardStopped() {
+            if (active != null && active.stopped) active = null;
+        }
+
+        synchronized void close() {
+            closed = true;
+            stop();
+            active = null;
+        }
+
+        private void stop() {
+            if (active != null) active.stopped = true;
+        }
+    }
+
+    private record Request(Requests.Ticket ticket, BukkitTarget target, Bounds bounds, Object backend, long policy, long deadline,
                            Capture capture, Consumer<JsonObject> reply, int chunks) {}
 
     private final McClaudePlugin plugin;
+    private final Requests requests = new Requests();
     private Request pending;
 
     WorldEditRegionAnalysis(McClaudePlugin plugin) { this.plugin = plugin; }
 
-    void start(JsonObject input, Consumer<JsonObject> reply) {
-        if (pending != null) {
+    void submit(Object connection, String id, JsonObject input, Consumer<JsonObject> reply) {
+        var ticket = requests.reserve(connection, id);
+        if (ticket == null) {
             reply.accept(ToolResponse.error("worldedit_analysis_busy", "One region analysis is already running on this server."));
             return;
         }
+        try {
+            plugin.getServer().getScheduler().runTask(plugin, () -> start(ticket, input, reply));
+        } catch (RuntimeException ex) {
+            respond(ticket, reply, ToolResponse.error("worldedit_analysis_unavailable", "Could not schedule region analysis."));
+        }
+    }
+
+    void cancel(Object connection, String id) { requests.cancel(connection, id); }
+
+    void retire(Object connection) { requests.retire(connection); }
+
+    private void start(Requests.Ticket ticket, JsonObject input, Consumer<JsonObject> reply) {
+        discardStopped();
+        if (ticket.stopped()) return;
         try {
             fields(input, "world_id", "bounds", "spacing");
             String id = string(input, "world_id");
@@ -167,28 +237,30 @@ final class WorldEditRegionAnalysis {
             if (world == null) throw invalid("World is not loaded.");
             var backend = WorldEditAccess.inspect(plugin, plugin.getWorldEditInventory());
             if (!backend.canEdit()) {
-                reply.accept(ToolResponse.error(backend.editUnavailableReason(), "A verified WorldEdit backend is required."));
+                respond(ticket, reply, ToolResponse.error(backend.editUnavailableReason(), "A verified WorldEdit backend is required."));
                 return;
             }
             var grid = Grid.of(rawBounds(input.get("bounds")), integer(input.get("spacing"), 1, MAX_SPACING));
             var target = new BukkitTarget(world);
             var chunks = new HashSet<Long>();
             target.check(grid.bounds, chunks);
-            pending = new Request(target, grid.bounds, backend.backend(), plugin.getWorldEditPolicyRevision(),
+            if (ticket.stopped()) return;
+            pending = new Request(ticket, target, grid.bounds, backend.backend(), plugin.getWorldEditPolicyRevision(),
                     System.nanoTime() + Duration.ofSeconds(DEADLINE_SECONDS).toNanos(),
                     new Capture(grid), reply, chunks.size());
         } catch (IllegalArgumentException ex) {
-            reply.accept(ToolResponse.error("worldedit_analysis_invalid", ex.getMessage()));
+            respond(ticket, reply, ToolResponse.error("worldedit_analysis_invalid", ex.getMessage()));
         } catch (RuntimeException | LinkageError ex) {
-            reply.accept(ToolResponse.error("worldedit_analysis_unavailable", "Could not verify the analysis prerequisites."));
+            respond(ticket, reply, ToolResponse.error("worldedit_analysis_unavailable", "Could not verify the analysis prerequisites."));
         }
     }
 
     void tick() {
+        discardStopped();
         var job = pending;
         if (job == null) return;
         if (System.nanoTime() - job.deadline >= 0) {
-            finish(ToolResponse.error("worldedit_analysis_timeout", "Read deadline expired. No samples were returned."));
+            finish(job, ToolResponse.error("worldedit_analysis_timeout", "Read deadline expired. No samples were returned."));
             return;
         }
         JsonObject result;
@@ -200,23 +272,39 @@ final class WorldEditRegionAnalysis {
             if (!job.capture.advance(p -> {
                 var material = job.target.observedMaterial(p);
                 return material.isAir() ? SurfaceMaterial.AIR : new SurfaceMaterial(material.getKey().toString(), building(material));
-            }, BATCH)) return;
+            }, BATCH, job.ticket::stopped)) {
+                discardStopped();
+                return;
+            }
+            if (job.ticket.stopped()) {
+                discardStopped();
+                return;
+            }
             result = job.capture.result();
             result.addProperty("world_id", job.target.id().toString());
             result.addProperty("chunk_count", job.chunks);
         } catch (RuntimeException | LinkageError ex) {
             result = ToolResponse.error("worldedit_analysis_invalidated", "World, chunks or policy changed. No samples were returned.");
         }
-        finish(result);
+        finish(job, result);
     }
 
     void shutdown() {
-        if (pending != null) finish(ToolResponse.error("worldedit_analysis_invalidated", "The analysis service stopped."));
+        requests.close();
+        pending = null;
     }
 
-    private void finish(JsonObject result) {
-        var job = pending;
-        pending = null;
-        job.reply.accept(result);
+    private void discardStopped() {
+        if (pending != null && pending.ticket.stopped()) pending = null;
+        requests.discardStopped();
+    }
+
+    private void finish(Request job, JsonObject result) {
+        if (pending == job) pending = null;
+        respond(job.ticket, job.reply, result);
+    }
+
+    private void respond(Requests.Ticket ticket, Consumer<JsonObject> reply, JsonObject result) {
+        if (requests.complete(ticket)) reply.accept(result);
     }
 }

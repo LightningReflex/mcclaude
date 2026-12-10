@@ -62,7 +62,8 @@ public final class WorldEditOperations {
         return WorldEditOperationAuth.serverId(tokenHash, displayName);
     }
 
-    public void dispatch(String server, String type, JsonObject request, int requestBytes, Consumer<JsonObject> reply) {
+    public void dispatch(String server, String type, JsonObject request, int requestBytes,
+                         Object connection, String id, Consumer<JsonObject> reply) {
         if (STATUS.equals(type) || CANCEL.equals(type)) {
             reply.accept(handle(server, type, request, requestBytes));
             return;
@@ -86,6 +87,10 @@ public final class WorldEditOperations {
             reply.accept(withNonce(ToolResponse.error("worldedit_plan_invalid", e.getMessage()), nonce));
             return;
         }
+        if (ANALYZE.equals(type)) {
+            analysis.submit(connection, id, validated, result -> reply.accept(withNonce(result, nonce)));
+            return;
+        }
         if (pendingPlans.incrementAndGet() > 16) {
             pendingPlans.decrementAndGet();
             reply.accept(withNonce(ToolResponse.error("worldedit_operation_busy", "Too many pending WorldEdit requests."), nonce));
@@ -95,7 +100,6 @@ public final class WorldEditOperations {
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 try {
                     if (LIST.equals(type)) schematics.list(validated, result -> reply.accept(withNonce(result, nonce)));
-                    else if (ANALYZE.equals(type)) analysis.start(validated, result -> reply.accept(withNonce(result, nonce)));
                     else {
                         JsonObject result = switch (type) {
                             case CONTEXT -> context(proof.owner(), validated);
@@ -113,6 +117,10 @@ public final class WorldEditOperations {
             reply.accept(withNonce(ToolResponse.error("worldedit_backend_unavailable", "WorldEdit scheduling is unavailable."), nonce));
         }
     }
+
+    public void cancelAnalysis(Object connection, String id) { analysis.cancel(connection, id); }
+
+    public void retireAnalysisConnection(Object connection) { analysis.retire(connection); }
 
     private JsonObject context(String owner, JsonObject request) {
         if (request.size() != 0) return ToolResponse.error("worldedit_context_invalid", "Unexpected context parameters.");
