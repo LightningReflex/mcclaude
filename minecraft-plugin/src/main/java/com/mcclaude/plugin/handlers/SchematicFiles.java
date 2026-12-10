@@ -72,6 +72,8 @@ final class SchematicFiles {
                 }
                 return new Health(null, null);
             }
+        } catch (DarwinSchematicIo.MountPolicyException e) {
+            return new Health(e.reason(), e.reason());
         } catch (NoSuchFileException e) {
             return new Health("worldedit_schematic_root_missing", "worldedit_schematic_root_missing");
         } catch (IOException | RuntimeException | LinkageError e) {

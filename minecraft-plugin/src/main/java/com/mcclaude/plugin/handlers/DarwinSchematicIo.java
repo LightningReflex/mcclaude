@@ -26,15 +26,22 @@ final class DarwinSchematicIo implements AutoCloseable {
     private static final String PAYLOAD = "payload.tmp";
     private static final int PC_EXTENDED_SECURITY = 13; // _PC_EXTENDED_SECURITY_NP
     private static final int FILESEC_ACL = 5;
+    // Darwin's public 64-bit struct statfs layout (sys/mount.h).
+    private static final int STATFS_FSID = 48, STATFS_FLAGS = 64, STATFS_TYPE = 72;
+    private static final int MNT_LOCAL = 0x00001000, MNT_IGNORE_OWNERSHIP = 0x00200000;
 
     interface NativeApi extends Library {
-        int open(String path, int flags, int mode);
-        int openat(int dir, String path, int flags, int mode);
+        int open(String path, int flags);
+        int openat(int dir, String path, int flags);
+        // fcntl.h declares a variadic mode. Apple arm64 passes that argument
+        // differently from a fixed fourth parameter.
+        int openat(int dir, String path, int flags, Object... mode);
         int mkdirat(int dir, String path, int mode);
         int unlinkat(int dir, String path, int flags);
         int close(int fd);
         int geteuid();
         int fsync(int fd);
+        int fstatfs(int fd, Pointer stat);
         NativeLong fpathconf(int fd, int name);
         Pointer filesec_init();
         void filesec_free(Pointer security);
@@ -45,6 +52,22 @@ final class DarwinSchematicIo implements AutoCloseable {
         int fclonefileat(int source, int targetDir, String target, int flags);
         NativeLong read(int fd, byte[] bytes, NativeLong size);
         NativeLong write(int fd, byte[] bytes, NativeLong size);
+    }
+
+    record Mount(int fsid0, int fsid1, int flags, String type) {
+        boolean sameVolume(Mount other) { return fsid0 == other.fsid0 && fsid1 == other.fsid1; }
+        boolean enforcesOwnership() { return (flags & MNT_IGNORE_OWNERSHIP) == 0; }
+    }
+
+    static final class MountPolicyException extends IOException {
+        private final String reason;
+
+        MountPolicyException(String reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        String reason() { return reason; }
     }
 
     record Identity(int device, int kind, int uid, int mode, long inode, int links, long size) {
@@ -69,6 +92,7 @@ final class DarwinSchematicIo implements AutoCloseable {
     private final Path path;
     private final int dir;
     private final Identity root;
+    private final Mount rootMount;
 
     private DarwinSchematicIo(NativeApi api, Path path, int dir) throws IOException {
         this.api = api;
@@ -76,14 +100,18 @@ final class DarwinSchematicIo implements AutoCloseable {
         this.dir = dir;
         this.root = descriptor(dir, false);
         if (root.kind != DIR || root.inode == 0) throw new IOException("Invalid Darwin directory descriptor.");
+        this.rootMount = mount(dir);
         verify();
     }
 
     static DarwinSchematicIo openNative(Path path) throws IOException {
         if (!Platform.isMac() || !Platform.is64Bit()) throw new IOException("Darwin native fixture requires 64-bit macOS.");
         try {
-            com.sun.jna.FunctionMapper symbols = (library, method) ->
-                    Platform.isIntel() && method.getName().equals("fstatx_np") ? "fstatx_np$INODE64" : method.getName();
+            com.sun.jna.FunctionMapper symbols = (library, method) -> {
+                String name = method.getName();
+                return Platform.isIntel() && (name.equals("fstatx_np") || name.equals("fstatfs"))
+                        ? name + "$INODE64" : name;
+            };
             return open(path, Native.load(Platform.C_LIBRARY_NAME, NativeApi.class,
                     Map.of(Library.OPTION_FUNCTION_MAPPER, symbols)));
         } catch (LinkageError ex) {
@@ -94,11 +122,11 @@ final class DarwinSchematicIo implements AutoCloseable {
     static DarwinSchematicIo open(Path path, NativeApi api) throws IOException {
         Path absolute = path.toAbsolutePath();
         if (!absolute.normalize().equals(absolute)) throw new IOException("Invalid Darwin directory path.");
-        int fd = api.open(absolute.getRoot().toString(), DIR_FLAGS, 0);
+        int fd = api.open(absolute.getRoot().toString(), DIR_FLAGS);
         if (fd < 0) throw new IOException("Could not open Darwin directory root.");
         try {
             for (Path component : absolute) {
-                int next = api.openat(fd, component.toString(), DIR_FLAGS, 0);
+                int next = api.openat(fd, component.toString(), DIR_FLAGS);
                 if (next < 0) throw new IOException("Could not pin a Darwin directory component.");
                 api.close(fd);
                 fd = next;
@@ -112,6 +140,52 @@ final class DarwinSchematicIo implements AutoCloseable {
             if (fd >= 0) api.close(fd);
         }
     }
+
+    private Mount mount(int fd) throws MountPolicyException {
+        // Space for struct statfs (2168 bytes on Darwin LP64). No pathname query
+        // is used: the flags and FSID apply to the mount of the opened descriptor.
+        try (var stat = new Memory(4096)) {
+            stat.clear();
+            if (api.fstatfs(fd, stat) != 0) throw ownershipUnverified();
+            int fsid0 = stat.getInt(STATFS_FSID);
+            int fsid1 = stat.getInt(STATFS_FSID + 4);
+            int flags = stat.getInt(STATFS_FLAGS);
+            byte[] name = stat.getByteArray(STATFS_TYPE, 16);
+            int end = 0;
+            while (end < name.length && name[end] != 0) {
+                if (name[end] < 32 || name[end] > 126) throw ownershipUnverified();
+                end++;
+            }
+            if (stat.getInt(0) == 0 || fsid0 == 0 && fsid1 == 0 || end == 0 || end == name.length) {
+                throw ownershipUnverified();
+            }
+            var mount = new Mount(fsid0, fsid1, flags, new String(name, 0, end, java.nio.charset.StandardCharsets.US_ASCII));
+            if (!mount.enforcesOwnership()) {
+                throw new MountPolicyException("worldedit_schematic_darwin_ownership_ignored",
+                        "The Darwin volume is mounted with ownership checks disabled.");
+            }
+            if ((flags & MNT_LOCAL) == 0 || !mount.type.equals("apfs")) {
+                throw new MountPolicyException("worldedit_schematic_darwin_volume_unsupported",
+                        "Darwin schematic I/O requires a local APFS volume.");
+            }
+            return mount;
+        } catch (LinkageError | RuntimeException ex) {
+            throw ownershipUnverified();
+        }
+    }
+
+    private static MountPolicyException ownershipUnverified() {
+        return new MountPolicyException("worldedit_schematic_darwin_ownership_unverified",
+                "Could not verify ownership enforcement on the pinned Darwin volume.");
+    }
+
+    private Mount verifyVolume(int fd) throws MountPolicyException {
+        var actual = mount(fd);
+        if (!rootMount.sameVolume(actual)) throw ownershipUnverified();
+        return actual;
+    }
+
+    Mount verifiedVolume() throws MountPolicyException { return verifyVolume(dir); }
 
     private Identity descriptor(int fd, boolean file) throws IOException { return attributes(fd, null, file); }
     private Identity lookup(int fd, String name, boolean file) throws IOException { return attributes(fd, name, file); }
@@ -167,6 +241,7 @@ final class DarwinSchematicIo implements AutoCloseable {
     }
 
     private Identity verifyPrivateDescriptor(int fd, Identity expected, int mode, int kind) throws IOException {
+        verifyVolume(fd);
         boolean file = kind == REGULAR;
         var current = descriptor(fd, file);
         if (!expected.sameObject(current) || current.device != root.device) {
@@ -179,6 +254,7 @@ final class DarwinSchematicIo implements AutoCloseable {
     }
 
     void verify() throws IOException {
+        verifiedVolume();
         if (!path.equals(path.toRealPath()) || !root.sameObject(lookup(dir, path.toString(), false))) {
             throw new IOException("Configured Darwin directory was moved or replaced.");
         }
@@ -195,9 +271,10 @@ final class DarwinSchematicIo implements AutoCloseable {
         verify();
         var expected = lookup(dir, name, true);
         expected.requireFile();
-        int file = api.openat(dir, name, NOFOLLOW | NONBLOCK | CLOEXEC, 0);
+        int file = api.openat(dir, name, NOFOLLOW | NONBLOCK | CLOEXEC);
         if (file < 0) throw new IOException("Could not open Darwin schematic.");
         try {
+            verifyVolume(file);
             var opened = descriptor(file, true);
             opened.requireFile();
             if (!expected.equals(opened)) throw new IOException("Darwin schematic changed before open.");
@@ -234,7 +311,7 @@ final class DarwinSchematicIo implements AutoCloseable {
         try {
             Identity expected = lookup(dir, staging, false);
             expected.requirePrivate(api.geteuid(), 0700, DIR);
-            stage = api.openat(dir, staging, DIR_FLAGS, 0);
+            stage = api.openat(dir, staging, DIR_FLAGS);
             if (stage < 0) throw new IOException("Could not pin Darwin staging.");
             var opened = descriptor(stage, false);
             if (!expected.equals(opened)) throw new IOException("Darwin staging identity changed.");
@@ -247,6 +324,7 @@ final class DarwinSchematicIo implements AutoCloseable {
             stagedFile.requirePrivate(api.geteuid(), 0600, REGULAR);
             fileIdentity = stagedFile;
             verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
+            verifiedVolume();
             if (api.write(file, bytes, new NativeLong(bytes.length)).longValue() != bytes.length || api.fsync(file) != 0) {
                 throw new IOException("Could not finish staging Darwin schematic.");
             }
@@ -256,6 +334,11 @@ final class DarwinSchematicIo implements AutoCloseable {
             var complete = verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
             if (complete.size != bytes.length) throw new IOException("Darwin staged payload changed.");
             if (!commit.getAsBoolean()) return SchematicFiles.Publication.stopped();
+            // The commit callback may have waited for the server thread.
+            verify();
+            verifyPrivateDescriptor(stage, stageIdentity, 0700, DIR);
+            var ready = verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
+            if (ready.size != bytes.length) throw new IOException("Darwin staged payload changed at commit.");
             // Apple specifies an exclusive destination. The source is the opened descriptor itself.
             if (api.fclonefileat(file, dir, name, 0) != 0) {
                 if (Native.getLastError() == 17) throw new FileAlreadyExistsException(name);

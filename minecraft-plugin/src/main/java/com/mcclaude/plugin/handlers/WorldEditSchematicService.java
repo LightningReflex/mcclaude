@@ -140,6 +140,8 @@ final class WorldEditSchematicService {
                     var result = SchematicFiles.list(setting.root());
                     result.addProperty("success", true);
                     reply.accept(result);
+                } catch (DarwinSchematicIo.MountPolicyException e) {
+                    reply.accept(error(e.reason()));
                 } catch (IOException | RuntimeException | LinkageError e) {
                     reply.accept(error("worldedit_schematic_unavailable"));
                 } finally {
@@ -224,6 +226,9 @@ final class WorldEditSchematicService {
             case "worldedit_clipboard_unavailable" -> "Clipboard expired or is unavailable to this installation.";
             case "worldedit_schematic_invalid" -> "Invalid schematic action or file name.";
             case "worldedit_schematic_darwin_unverified" -> "Schematic I/O on macOS is quarantined pending native verification.";
+            case "worldedit_schematic_darwin_ownership_ignored" -> "The Darwin volume is mounted with ownership checks disabled.";
+            case "worldedit_schematic_darwin_ownership_unverified" -> "Could not verify ownership enforcement on the pinned Darwin volume.";
+            case "worldedit_schematic_darwin_volume_unsupported" -> "Darwin schematic I/O requires a local APFS volume.";
             case "worldedit_schematic_root_missing" -> "The editor's configured schematic directory does not exist.";
             case "worldedit_schematic_root_inaccessible" -> "The editor's configured schematic directory could not be verified and read.";
             case "worldedit_schematic_root_not_writable" -> "The editor's configured schematic directory is not writable.";
@@ -362,6 +367,8 @@ final class WorldEditSchematicService {
                     }
                 } catch (FileAlreadyExistsException e) {
                     outcome = new Outcome(FAILED, "schematic_already_exists", null, false);
+                } catch (DarwinSchematicIo.MountPolicyException ex) {
+                    outcome = new Outcome(FAILED, ex.reason(), null, false);
                 } catch (IOException | RuntimeException | LinkageError ex) {
                     outcome = new Outcome(FAILED, "schematic_io_or_format_unsupported", null, false);
                 }

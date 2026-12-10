@@ -118,12 +118,82 @@ class DarwinSchematicTest {
         }
     }
 
+    @Test void contractRefusesAnIgnoredUnsupportedOrUnverifiableRootMount() throws IOException {
+        Path path = temp.toRealPath();
+        var fixture = new Fixture();
+        fixture.ignoreOwnershipFd = 2;
+        var failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_ownership_ignored", failure.reason());
+
+        fixture.ignoreOwnershipFd = 0;
+        fixture.filesystemType = "hfs";
+        failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_volume_unsupported", failure.reason());
+        fixture.filesystemType = "apfs";
+        fixture.localMount = false;
+        failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_volume_unsupported", failure.reason());
+
+        fixture.localMount = true;
+        fixture.mountCallFails = true;
+        failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_ownership_unverified", failure.reason());
+        fixture.mountCallFails = false;
+        fixture.blankMountReply = true;
+        failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_ownership_unverified", failure.reason());
+        fixture.blankMountReply = false;
+        fixture.mountSymbolUnavailable = true;
+        failure = assertThrows(DarwinSchematicIo.MountPolicyException.class, () -> DarwinSchematicIo.open(path, fixture.api()));
+        assertEquals("worldedit_schematic_darwin_ownership_unverified", failure.reason());
+        assertEquals(0, fixture.writes);
+        assertEquals(0, fixture.clones);
+    }
+
+    @Test void contractChecksMountOnStageAndPayloadBeforeWritingAndAtCommit() throws IOException {
+        for (int fd : new int[]{3, 4}) {
+            var fixture = new Fixture();
+            try (var root = DarwinSchematicIo.open(temp.toRealPath(), fixture.api())) {
+                fixture.changedMountFd = fd;
+                var failure = assertThrows(DarwinSchematicIo.MountPolicyException.class,
+                        () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+                assertEquals("worldedit_schematic_darwin_ownership_unverified", failure.reason());
+                assertEquals(0, fixture.writes);
+                assertEquals(0, fixture.clones);
+
+                fixture.changedMountFd = 0;
+                failure = assertThrows(DarwinSchematicIo.MountPolicyException.class,
+                        () -> root.save("sample.schem", PAYLOAD, () -> {
+                            fixture.ignoreOwnershipFd = fd;
+                            return true;
+                        }, () -> fail("Do not admit publication on a mount with ownership disabled")));
+                assertEquals("worldedit_schematic_darwin_ownership_ignored", failure.reason());
+                assertEquals(1, fixture.writes);
+                assertEquals(0, fixture.clones);
+            }
+        }
+
+        var fixture = new Fixture();
+        try (var root = DarwinSchematicIo.open(temp.toRealPath(), fixture.api())) {
+            var failure = assertThrows(DarwinSchematicIo.MountPolicyException.class,
+                    () -> root.save("sample.schem", PAYLOAD, () -> true, () -> {
+                        fixture.ignoreOwnershipFd = 2;
+                        return true;
+                    }));
+            assertEquals("worldedit_schematic_darwin_ownership_ignored", failure.reason());
+            assertEquals(0, fixture.clones);
+        }
+    }
+
     @Test void nativeApfsDescriptorSmoke() throws IOException {
         assumeTrue(Platform.isMac(), "Native APFS smoke requires a Mac");
         Path rootPath = Files.createDirectory(temp.resolve("native-root")).toRealPath();
         assertEquals("worldedit_schematic_darwin_unverified", SchematicFiles.probe(rootPath).readReason());
         assertThrows(IOException.class, () -> SchematicFiles.save(rootPath, "production.schem", PAYLOAD, () -> true));
         try (var root = DarwinSchematicIo.openNative(rootPath)) {
+            var volume = root.verifiedVolume();
+            assertEquals("apfs", volume.type());
+            assertTrue(volume.enforcesOwnership(), "The real disposable APFS volume must enforce ownership.");
             assertFalse(root.save("cancelled.schem", PAYLOAD, () -> true, () -> false).committed());
             assertFalse(Files.exists(rootPath.resolve("cancelled.schem")));
             assertTrue(root.save("sample.schem", PAYLOAD, () -> true, () -> true).committed());
@@ -251,16 +321,31 @@ class DarwinSchematicTest {
         int aclAtFd;
         boolean noAclSupport, filesecUnavailable, statFailure, aclQueryFailure, unresolvedAclPresence;
         boolean substitute, collision, cloneUnavailable, moved, moveOnClone;
+        boolean localMount = true, mountCallFails, blankMountReply, mountSymbolUnavailable;
+        String filesystemType = "apfs";
+        int ignoreOwnershipFd, changedMountFd;
         final List<String> removed = new ArrayList<>();
 
         DarwinSchematicIo.NativeApi api() {
             return (DarwinSchematicIo.NativeApi) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[]{DarwinSchematicIo.NativeApi.class}, (proxy, method, args) -> switch (method.getName()) {
-                        case "open" -> 1;
+                        case "open" -> {
+                            assertEquals(2, args.length);
+                            yield 1;
+                        }
                         case "openat" -> switch ((String) args[1]) {
-                            case "payload.tmp" -> { size = 0; filesOpened++; yield 4; }
-                            case "sample.schem" -> { reads = 0; yield 5; }
-                            default -> ((String) args[1]).startsWith(".mcclaude-stage-") ? 3 : 2;
+                            case "payload.tmp" -> {
+                                assertTrue(method.isVarArgs());
+                                assertArrayEquals(new Object[]{0600}, (Object[]) args[3]);
+                                size = 0;
+                                filesOpened++;
+                                yield 4;
+                            }
+                            case "sample.schem" -> { assertEquals(3, args.length); reads = 0; yield 5; }
+                            default -> {
+                                assertEquals(3, args.length);
+                                yield ((String) args[1]).startsWith(".mcclaude-stage-") ? 3 : 2;
+                            }
                         };
                         case "close", "mkdirat", "fsync" -> 0;
                         case "geteuid" -> 501;
@@ -268,6 +353,20 @@ class DarwinSchematicTest {
                         case "fpathconf" -> {
                             assertEquals(13, args[1]);
                             yield new NativeLong(noAclSupport ? 0 : 1);
+                        }
+                        case "fstatfs" -> {
+                            if (mountSymbolUnavailable) throw new UnsatisfiedLinkError("fixture");
+                            if (mountCallFails) yield -1;
+                            if (!blankMountReply) {
+                                int fd = (int) args[0];
+                                Pointer stat = (Pointer) args[1];
+                                stat.setInt(0, 4096);
+                                stat.setInt(48, fd == changedMountFd ? 19 : 17);
+                                stat.setInt(52, 23);
+                                stat.setInt(64, (localMount ? 0x1000 : 0) | (fd == ignoreOwnershipFd ? 0x00200000 : 0));
+                                stat.setString(72, filesystemType);
+                            }
+                            yield 0;
                         }
                         case "filesec_init" -> {
                             if (filesecUnavailable) throw new UnsatisfiedLinkError("fixture");
