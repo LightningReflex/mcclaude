@@ -13,6 +13,7 @@ try {
 import { createHash, randomUUID } from "crypto";
 import { encryptRaw, decryptRaw } from "./crypto.js";
 import type { GuiDiffQuery, MetricsQuery } from "./feature-schemas.js";
+import { signOperation, type OperationRpc } from "./operation-identity.js";
 
 const API_URL = (process.env.MCCLAUDE_URL || process.env.MCCLAUDE_API_URL || "http://localhost:3000").replace(
   /\/$/,
@@ -105,6 +106,27 @@ async function rpc(server: string, rpcRequest: Record<string, unknown>, signal?:
 
 export async function listServers(): Promise<ApiResponse> {
   return request("GET", "/api/servers");
+}
+
+export async function worldEditOperation(server: string, type: OperationRpc, operationId: string,
+                                         signal?: AbortSignal): Promise<ApiResponse> {
+  let operation_auth;
+  try {
+    operation_auth = signOperation(server, type, operationId);
+  } catch {
+    return { ok: true, status: 200, data: { success: false, error: {
+      code: "worldedit_identity_unavailable",
+      message: "The private MCP installation identity could not be loaded. Repair the McClaude registration.",
+    } } };
+  }
+  const res = await rpc(server, { type, data: { operation_id: operationId }, operation_auth }, signal);
+  if (!res.ok) return res;
+  if (typeof res.data !== "object" || res.data === null
+      || !("request_nonce" in res.data) || res.data.request_nonce !== operation_auth.nonce) {
+    return { ok: false, status: 502, data: null, deliveryUncertain: true };
+  }
+  const { request_nonce: _nonce, ...operation } = res.data;
+  return { ...res, data: operation };
 }
 
 export async function readConsole(

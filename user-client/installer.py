@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
-from config import CONFIG_DIR, private_directory, write_private_json
+from config import CONFIG_DIR, private_directory, write_private_json, _private_json_temp, _protect_windows_path
 
 
 AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
@@ -29,6 +32,36 @@ def selected_agents(config: dict) -> list[str]:
 
 def _get_mcp_js_path() -> Path:
     return CONFIG_DIR / "mcp-server.mjs"
+
+
+def _ensure_operation_identity() -> None:
+    """Keep the signing seed across upgrades and registration repairs."""
+    private_directory(CONFIG_DIR)
+    path = CONFIG_DIR / "mcp-operation-identity.json"
+    if not os.path.lexists(path):
+        descriptor, temporary = _private_json_temp(CONFIG_DIR)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump({"seed": secrets.token_hex(32)}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                pass  # Another installer already provisioned this identity.
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 512:
+        raise InstallError("The private MCP operation identity needs repair.")
+    if os.name == "nt":
+        _protect_windows_path(path, directory=False)
+    elif metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        raise InstallError("The private MCP operation identity needs repair.")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    seed = record.get("seed") if isinstance(record, dict) else None
+    if not isinstance(seed, str) or not re.fullmatch(r"[a-f0-9]{64}", seed):
+        raise InstallError("The private MCP operation identity needs repair.")
 
 
 def _find_mcp_source() -> Path | None:
@@ -147,10 +180,11 @@ def install_mcp_server(token: str, api_url: str, agents: list[str] | None = None
         if expected is not _UNSET and current != expected:
             return {name: {"ok": False, "message": "An unowned or changed McClaude registration exists; inspect it before updating."} for name in agents}
     try:
+        _ensure_operation_identity()
         if js_content is not None:
             _atomic_write(js_path, js_content)
     except Exception:
-        return {agent: {"ok": False, "message": "Could not prepare the MCP bundle."} for agent in agents}
+        return {agent: {"ok": False, "message": "Could not prepare the MCP bundle or private operation identity."} for agent in agents}
     results = {}
     for agent in agents:
         try:

@@ -11,6 +11,7 @@ import com.mcclaude.plugin.handlers.ServerInfoHandler;
 import com.mcclaude.plugin.handlers.ServerMetricsHandler;
 import com.mcclaude.plugin.handlers.SkriptBridge;
 import com.mcclaude.plugin.handlers.SkriptTools;
+import com.mcclaude.plugin.handlers.WorldEditOperations;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -32,6 +33,7 @@ import java.util.logging.Level;
 public class WebSocketClient extends WebSocketListener {
 
     private final McClaudePlugin plugin;
+    private volatile String operationServerId;
     private static final Set<Integer> TERMINAL_RELAY_CLOSE_CODES = Set.of(4008, 4009);
     private static final long DISPATCHER_DRAIN_MS = 1500;
     private static final long DISPATCHER_INTERRUPT_DRAIN_MS = 250;
@@ -92,6 +94,10 @@ public class WebSocketClient extends WebSocketListener {
                 .header("X-McClaude-Rpc-Cancel", "1")
                 .header("X-McClaude-Owner", plugin.getConnectionOwnerId())
                 .build();
+        // Derive the target from the same decoded registration name the relay sees.
+        String registeredName = request.url().queryParameter("name");
+        operationServerId = WorldEditOperations.serverId(tokenHash,
+                registeredName == null || registeredName.isEmpty() ? "unnamed" : registeredName);
 
         plugin.getLogger().info("Connecting to WebSocket: " + plugin.getServerUrl());
         webSocket = httpClient.newWebSocket(request, this);
@@ -231,6 +237,11 @@ public class WebSocketClient extends WebSocketListener {
                 }
 
                 plugin.getLogger().fine("Handling RPC message type: " + type + " (id: " + rpcId + ")");
+                if (WorldEditOperations.handles(type.getAsString())) {
+                    sendResultFor(webSocket, rpcId, plugin.getWorldEditOperations()
+                            .handle(operationServerId, type.getAsString(), request, decrypted.length));
+                    return;
+                }
                 dispatchRequest(webSocket, rpcId, type.getAsString(), request.get("data"));
             } catch (Exception e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to process RPC request: " + e.getMessage(), e);
@@ -345,6 +356,16 @@ public class WebSocketClient extends WebSocketListener {
      */
     private void dispatchRequest(WebSocket connection, String id, String type, JsonElement payload) {
         switch (type) {
+            case WorldEditOperations.STATUS, WorldEditOperations.CANCEL -> {
+                JsonObject result = new JsonObject();
+                JsonObject error = new JsonObject();
+                error.addProperty("code", "worldedit_identity_required");
+                error.addProperty("message", "WorldEdit operations require an authenticated installation request.");
+                result.addProperty("success", false);
+                result.add("error", error);
+                sendResultFor(connection, id, result);
+                return;
+            }
             case "console_read" -> {
                 consoleHandler.handleConsoleRead(id, payload, this, connection);
                 return;

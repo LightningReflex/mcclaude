@@ -25,7 +25,9 @@ import {
   searchSkriptSyntax,
   skriptEval,
   skriptRuntime,
+  worldEditOperation,
 } from "./api.js";
+import type { OperationRpc } from "./operation-identity.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -68,6 +70,24 @@ function responseFrameError(data: unknown) {
       && typeof data.error === "string") {
     return featureError(data.error_code, data.error);
   }
+}
+
+async function handleWorldEditOperation(server: string, type: OperationRpc, operationId: string,
+                                        signal: AbortSignal) {
+  try {
+    const res = await worldEditOperation(server, type, operationId, signal);
+    if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
+      return structuredResult(res.data as Record<string, unknown>);
+    }
+    if (typeof res.data === "object" && res.data !== null && "error" in res.data
+        && res.data.error === `Unknown message type: ${type}`) {
+      return featureError("worldedit_capability_unavailable", "The server plugin does not support operation tracking.");
+    }
+  } catch {
+    // Transport loss does not tell us whether the server handled a cancellation request.
+  }
+  return featureError("worldedit_operation_request_unconfirmed",
+    "The operation response could not be verified. Look up its status with the same operation ID.");
 }
 
 async function handleFeature(tool: "gui_diff" | "gui_acknowledge" | "get_server_metrics", fn: () => ReturnType<typeof guiDiff>) {
@@ -420,9 +440,30 @@ server.tool(
 
 const serverInput = z.string().describe("Server ID (get this from list_servers)");
 
+const operationIdInput = z.string().length(73)
+  .regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+  .describe("Operation ID returned by this server");
+const worldEditOperationInput = { server: z.uuid().describe("Server ID from list_servers"), operation_id: operationIdInput };
+
+server.tool(
+  "worldedit_operation_status",
+  "Read the status of an operation owned by this McClaude installation.",
+  worldEditOperationInput,
+  async ({ server, operation_id }, { signal }) =>
+    handleWorldEditOperation(server.toLowerCase(), "worldedit_operation_status", operation_id, signal),
+);
+
+server.tool(
+  "worldedit_cancel_operation",
+  "Request that an operation owned by this McClaude installation stop. Check status for confirmation.",
+  worldEditOperationInput,
+  async ({ server, operation_id }, { signal }) =>
+    handleWorldEditOperation(server.toLowerCase(), "worldedit_cancel_operation", operation_id, signal),
+);
+
 server.tool(
   "get_server_capabilities",
-  "Check Skript, WorldEdit/FAWE and optional BlueMap capability. WorldEdit operation tools and private rendering are planned but unavailable in this release.",
+  "Check Skript, WorldEdit/FAWE, operation tracking and optional BlueMap capability. WorldEdit operation start and private rendering are unavailable.",
   { server: serverInput },
   async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities"), true),
 );

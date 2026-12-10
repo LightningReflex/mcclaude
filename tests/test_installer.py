@@ -82,6 +82,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(claude["env"], codex["env"])
         self.assertEqual(installer._get_mcp_js_path().read_bytes(), b"// embedded bundle\n")
 
+    def test_registration_repair_preserves_private_operation_identity(self):
+        self.assertTrue(self.install(["claude"])["claude"]["ok"])
+        path = installer.CONFIG_DIR / "mcp-operation-identity.json"
+        original = path.read_bytes()
+        seed = json.loads(original)["seed"]
+        self.assertRegex(seed, r"^[a-f0-9]{64}$")
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        self.assertTrue(self.install(["claude", "codex"], "updated-token")["codex"]["ok"])
+        self.assertEqual(path.read_bytes(), original)
+        for config in (self.claude, self.codex / "config.toml", installer.CONFIG_DIR / "mcp-ownership.json"):
+            self.assertNotIn(seed, config.read_text(encoding="utf-8"))
+        path.write_text('{"seed":"broken"}', encoding="utf-8")
+        result = self.install(["claude"])["claude"]
+        self.assertFalse(result["ok"])
+        self.assertEqual(path.read_text(encoding="utf-8"), '{"seed":"broken"}')
+
     def test_broken_codex_config_does_not_block_claude_or_destroy_config(self):
         self.codex.mkdir()
         path = self.codex / "config.toml"

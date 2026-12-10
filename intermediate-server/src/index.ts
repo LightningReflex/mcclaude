@@ -140,6 +140,8 @@ app.post("/api/servers/:id/rpc", requireToken, async (req, res) => {
 
       plugin.pendingRequests.set(requestId, { resolve, reject, timer });
 
+      // Forward encrypted application proofs unchanged. The relay request ID is only for routing
+      // responses and abandoned HTTP requests. It grants no operation ownership or cancellation.
       plugin.ws.send(JSON.stringify({ id: requestId, type: "rpc" }));
       plugin.ws.send(body);
     });

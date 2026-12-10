@@ -74,7 +74,7 @@ class InstructionTests(unittest.TestCase):
         self.assertEqual(claude.replace("CLAUDE.md", "AGENTS.md"), codex)
         self.assertIn("Skript", codex)
         self.assertIn("get_server_capabilities", codex)
-        self.assertIn("Phase 1 exposes detection only", codex)
+        self.assertIn("authenticated operation status and cancellation", codex)
         self.assertIn("worldedit.enabled", codex)
         self.assertIn("BlueMap", codex)
         self.assertIn("Do not dispatch raw WorldEdit/FAWE commands", codex)

@@ -129,7 +129,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "",
         "## World building capability",
         "",
-        "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true; when false, it disables WorldEdit availability but capability reporting still works. Phase 1 reports detection only: region edits, selections, schematics, patterns, masks, shapes and BlueMap capture tools are not yet available. Plan an explicit world, bounded region and block pattern for later phases; do not dispatch raw WorldEdit or FAWE commands as a fallback.",
+        "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true. This release reports detection and exposes authenticated operation status and cancellation. Operation start, region edits, selections, schematics, patterns, masks, shapes and BlueMap capture remain unavailable. Plan an explicit world, bounded region and block pattern for later phases. Do not dispatch raw WorldEdit or FAWE commands as a fallback.",
         "BlueMap is optional for future private rendering. Do not install it or expose a public renderer automatically.",
         "",
         "## Player safety",
@@ -259,7 +259,7 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
         note_lines.append("- **Vault** is installed — economy/permissions/chat API bridge. Used by other plugins for economy access (balance, pay, etc.).")
 
     # General notes (always included)
-    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` before planning FAWE/WorldEdit work. `worldedit.enabled` is a single global toggle, defaults to true, and never hides capability reporting. Phase 1 exposes detection only; selection, region edits, schematics, masks, patterns, shapes and private BlueMap capture are planned but unavailable. For future operations, plan an explicit world and bounded coordinates. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` before planning FAWE/WorldEdit work. `worldedit.enabled` defaults to true. This release exposes authenticated operation status and cancellation. Operation start, selection, region edits, schematics, masks, patterns, shapes and private BlueMap capture are unavailable. Plan an explicit world and bounded coordinates for future operations. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
     note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
     if "BlueMap" not in plugin_names:
         rec_lines.append("- **BlueMap** is optional for private future render capture; mention it only when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")

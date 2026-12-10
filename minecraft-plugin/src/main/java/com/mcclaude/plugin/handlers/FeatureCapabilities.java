@@ -51,6 +51,7 @@ public final class FeatureCapabilities {
                 plugin.getWorldEditMaxOperationVolume(), plugin.getWorldEditMaxConcurrentOperations());
         worldEdit.addProperty("inventory_refreshed_at",
                 inventory.refreshedAt() == null ? null : inventory.refreshedAt().toString());
+        plugin.getWorldEditOperations().describe(worldEdit);
         features.add("worldedit", worldEdit);
 
         Plugin blueMap = Bukkit.getPluginManager().getPlugin("BlueMap");

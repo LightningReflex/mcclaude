@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+from uuid import uuid4
 
 from smoke_skript_runtime import Mcp, free_port, wait_for, write
 from process_test_support import WINDOWLESS
@@ -16,7 +17,7 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_case(name, server_jar, extra_jars):
+def run_case(name, server_jar, extra_jars, legacy_plugin=None):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -32,11 +33,14 @@ def run_case(name, server_jar, extra_jars):
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-{name}\n"
           "allowed-paths: ['']\nblocked-files: []\nblocked-commands: []\n")
-    shutil.copyfile(ROOT / "minecraft-plugin/build/libs/McClaude.jar", server / "plugins/McClaude.jar")
+    shutil.copyfile(legacy_plugin or ROOT / "minecraft-plugin/build/libs/McClaude.jar", server / "plugins/McClaude.jar")
     for jar in extra_jars:
         shutil.copyfile(jar, server / "plugins" / jar.name)
+    identity = work / "identity.json"
+    with os.fdopen(os.open(identity, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+        json.dump({"seed": os.urandom(32).hex()}, stream)
     env = {**os.environ, "PORT": str(relay_port), "MCCLAUDE_URL": f"http://127.0.0.1:{relay_port}",
-           "MCCLAUDE_TOKEN": token}
+           "MCCLAUDE_TOKEN": token, "MCCLAUDE_OPERATION_IDENTITY_FILE": str(identity)}
     with ((work / "relay.log").open("w") as relay_log,
           (work / "server.log").open("w") as server_log,
           (work / "mcp.log").open("w") as mcp_log):
@@ -59,6 +63,13 @@ def run_case(name, server_jar, extra_jars):
                 except Exception:
                     return None
             mcp.server = wait_for(online, f"{name} server online", timeout=130)
+            if legacy_plugin:
+                assert "skript" in mcp.tool("get_server_capabilities")
+                for operation in ("worldedit_operation_status", "worldedit_cancel_operation"):
+                    mcp.tool(operation, error="worldedit_capability_unavailable", operation_id=f"{uuid4()}.{uuid4()}")
+                print("legacy plugin: existing capabilities work and operation tools report unavailable")
+                return
+
             def read_inventory(previous=None):
                 try:
                     result = mcp.tool("get_server_capabilities")
@@ -75,6 +86,15 @@ def run_case(name, server_jar, extra_jars):
                         "bluemap": ("worldedit_not_installed", None)}[name]
             assert (we["unavailable_reason"], we["implementation"]) == expected, we
             assert capabilities["schema_version"] == 2, capabilities
+            assert we["operation_registry"]["identity_protocol"] == 1
+            assert not we["operation_registry"]["start_available"]
+            epoch = we["operation_registry"]["epoch"]
+            unregistered = f"{epoch}.{uuid4()}"
+            mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
+            unavailable = f"{uuid4()}.{uuid4()}"
+            for operation in ("worldedit_operation_status", "worldedit_cancel_operation"):
+                result = mcp.tool(operation, error="worldedit_operation_epoch_unavailable", operation_id=unavailable)
+                assert "request_nonce" not in result, result
             if name == "bluemap":
                 assert capabilities["features"]["rendering"]["detected"], capabilities["features"]["rendering"]
 
@@ -104,6 +124,8 @@ def run_case(name, server_jar, extra_jars):
                 corrupt.unlink()
                 restored = reload_inventory(denied["inventory_refreshed_at"])
                 assert restored["implementation"] == "fawe" and restored["available"], restored
+                assert restored["operation_registry"]["epoch"] == epoch
+                mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
             print(f"{name}: {we['implementation']} {we['version']} {we['unavailable_reason']}")
         except Exception:
             print(f"Disposable logs: {work}")
@@ -127,6 +149,7 @@ def main():
     parser.add_argument("--fawe", type=Path, required=True)
     parser.add_argument("--worldedit", type=Path, required=True)
     parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
+    parser.add_argument("--legacy-plugin", type=Path, help="Also test a phase 1 McClaude jar")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     for name, jars in (("none", []), ("fawe", [args.fawe]),
@@ -134,6 +157,8 @@ def main():
         run_case(name, args.server, jars)
     if args.bluemap:
         run_case("bluemap", args.server, [args.bluemap])
+    if args.legacy_plugin:
+        run_case("legacy", args.server, [], args.legacy_plugin)
 
 
 if __name__ == "__main__":

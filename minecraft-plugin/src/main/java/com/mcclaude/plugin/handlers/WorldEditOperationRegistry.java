@@ -1,0 +1,200 @@
+package com.mcclaude.plugin.handlers;
+
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
+
+/** One server lifetime. The executor owns the lease until it can attest to quiescence. */
+final class WorldEditOperationRegistry {
+    static final int CAPACITY = 256;
+    static final Duration RETENTION = Duration.ofMinutes(15);
+    static final String UUID_TEXT = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+    private static final Pattern OPERATION_ID = Pattern.compile(UUID_TEXT + "\\." + UUID_TEXT);
+    private static final Pattern IDEMPOTENCY_KEY = Pattern.compile(UUID_TEXT);
+    private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
+
+    enum State { QUEUED, RUNNING, CANCEL_REQUESTED, TIMED_OUT, COMPLETED, FAILED, CANCELLED }
+    enum Evidence { COMPLETED, FAILED, STOPPED }
+
+    record Snapshot(String operationId, State state, boolean started, boolean stopRequested,
+                    boolean timedOut, boolean quiesced) {}
+    record Lookup(Snapshot operation, String error) {}
+    record Admission(Snapshot operation, Lease lease, String error) {}
+    private record RequestKey(String owner, String idempotencyKey) {}
+
+    private static final class Entry {
+        final RequestKey key;
+        final String id;
+        final String digest;
+        final long timeoutNanos;
+        final long deadline;
+        State state = State.QUEUED;
+        boolean started;
+        boolean stopRequested;
+        boolean timedOut;
+        boolean quiesced;
+        long finishedAt;
+
+        Entry(RequestKey key, String id, String digest, long timeoutNanos, long now) {
+            this.key = key;
+            this.id = id;
+            this.digest = digest;
+            this.timeoutNanos = timeoutNanos;
+            this.deadline = now + timeoutNanos;
+        }
+
+        Snapshot snapshot() {
+            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced);
+        }
+    }
+
+    final class Lease {
+        private final Entry entry;
+
+        private Lease(Entry entry) { this.entry = entry; }
+
+        /** The executor must claim before doing work. A false result means it must never start. */
+        boolean claim() {
+            synchronized (WorldEditOperationRegistry.this) {
+                sweep(clock.getAsLong());
+                if (entry.state != State.QUEUED) return false;
+                entry.started = true;
+                entry.state = State.RUNNING;
+                return true;
+            }
+        }
+
+        boolean stopRequested() {
+            synchronized (WorldEditOperationRegistry.this) {
+                sweep(clock.getAsLong());
+                return entry.stopRequested;
+            }
+        }
+
+        /** Call only after the executor and its downstream work have quiesced. */
+        boolean settle(Evidence evidence) {
+            synchronized (WorldEditOperationRegistry.this) {
+                if (!entry.started || entry.quiesced) return false;
+                long now = clock.getAsLong();
+                sweep(now);
+                finish(entry, switch (evidence) {
+                    case COMPLETED -> State.COMPLETED;
+                    case FAILED -> State.FAILED;
+                    case STOPPED -> State.CANCELLED;
+                }, now);
+                return true;
+            }
+        }
+    }
+
+    private final String epoch = UUID.randomUUID().toString();
+    private final Map<String, Entry> operations = new HashMap<>();
+    private final Map<RequestKey, Entry> requests = new HashMap<>();
+    private final LongSupplier clock;
+    private final int capacity;
+    private final long retention;
+    private int active;
+    private boolean closed;
+
+    WorldEditOperationRegistry() { this(System::nanoTime, CAPACITY, RETENTION); }
+
+    WorldEditOperationRegistry(LongSupplier clock, int capacity, Duration retention) {
+        this.clock = clock;
+        this.capacity = capacity;
+        this.retention = retention.toNanos();
+    }
+
+    static boolean validId(String id) { return id != null && OPERATION_ID.matcher(id).matches(); }
+
+    String epoch() { return epoch; }
+
+    /** The caller must pass the verified principal and the digest of the validated request. */
+    synchronized Admission admit(String owner, String idempotencyKey, String digest, Duration timeout, int maxActive) {
+        Objects.requireNonNull(owner);
+        if (idempotencyKey == null || !IDEMPOTENCY_KEY.matcher(idempotencyKey).matches()
+                || digest == null || !DIGEST.matcher(digest).matches() || timeout == null
+                || timeout.isZero() || timeout.isNegative() || timeout.compareTo(Duration.ofMinutes(10)) > 0) {
+            return new Admission(null, null, "worldedit_operation_invalid");
+        }
+        long now = clock.getAsLong();
+        sweep(now);
+        if (closed) return new Admission(null, null, "worldedit_operation_registry_closed");
+        var key = new RequestKey(owner, idempotencyKey);
+        var prior = requests.get(key);
+        long timeoutNanos = timeout.toNanos();
+        if (prior != null) {
+            if (!prior.digest.equals(digest) || prior.timeoutNanos != timeoutNanos) {
+                return new Admission(null, null, "worldedit_idempotency_mismatch");
+            }
+            return new Admission(prior.snapshot(), null, null);
+        }
+        if (active >= maxActive || operations.size() >= capacity) {
+            return new Admission(null, null, "worldedit_operation_busy");
+        }
+        var entry = new Entry(key, epoch + "." + UUID.randomUUID(), digest, timeoutNanos, now);
+        operations.put(entry.id, entry);
+        requests.put(key, entry);
+        active++;
+        return new Admission(entry.snapshot(), new Lease(entry), null);
+    }
+
+    synchronized Lookup lookup(String owner, String id, boolean cancel) {
+        if (!validId(id)) return new Lookup(null, "worldedit_operation_invalid");
+        if (!id.startsWith(epoch + ".")) return new Lookup(null, "worldedit_operation_epoch_unavailable");
+        long now = clock.getAsLong();
+        sweep(now);
+        var entry = operations.get(id);
+        if (entry == null || !entry.key.owner().equals(owner)) return new Lookup(null, "worldedit_operation_not_found");
+        if (cancel && !entry.quiesced) requestStop(entry, false, now);
+        return new Lookup(entry.snapshot(), null);
+    }
+
+    synchronized int activeCount() {
+        sweep(clock.getAsLong());
+        return active;
+    }
+
+    synchronized void close() {
+        closed = true;
+        long now = clock.getAsLong();
+        sweep(now);
+        for (var entry : operations.values()) {
+            if (!entry.quiesced) requestStop(entry, false, now);
+        }
+    }
+
+    private void sweep(long now) {
+        var iterator = operations.values().iterator();
+        while (iterator.hasNext()) {
+            var entry = iterator.next();
+            if (!entry.quiesced && !entry.timedOut && now - entry.deadline >= 0) {
+                requestStop(entry, true, now);
+            }
+            if (entry.quiesced && now - entry.finishedAt >= retention) {
+                iterator.remove();
+                requests.remove(entry.key);
+            }
+        }
+    }
+
+    private void requestStop(Entry entry, boolean timeout, long now) {
+        entry.stopRequested = true;
+        entry.timedOut |= timeout;
+        if (!entry.started) {
+            finish(entry, entry.timedOut ? State.TIMED_OUT : State.CANCELLED, now);
+        } else {
+            entry.state = entry.timedOut ? State.TIMED_OUT : State.CANCEL_REQUESTED;
+        }
+    }
+
+    private void finish(Entry entry, State state, long now) {
+        entry.state = state;
+        entry.quiesced = true;
+        entry.finishedAt = now;
+        active--;
+    }
+}

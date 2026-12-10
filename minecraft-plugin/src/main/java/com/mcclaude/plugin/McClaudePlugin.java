@@ -2,6 +2,7 @@ package com.mcclaude.plugin;
 
 import com.mcclaude.plugin.handlers.ConsoleHandler;
 import com.mcclaude.plugin.handlers.SkriptTools;
+import com.mcclaude.plugin.handlers.WorldEditOperations;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -25,6 +26,7 @@ public class McClaudePlugin extends JavaPlugin {
     private boolean startedOnce;
     private String restartRequired;
     private final ConsoleHandler consoleHandler = new ConsoleHandler(this);
+    private final WorldEditOperations worldEditOperations = new WorldEditOperations();
     private final String connectionOwnerId = UUID.randomUUID().toString();
     private final ReentrantLock fileLock = new ReentrantLock();
     private volatile Path externalSkriptRoot;
@@ -80,6 +82,7 @@ public class McClaudePlugin extends JavaPlugin {
             skriptTools = new SkriptTools(this);
         }
         consoleHandler.start();
+        getServer().getScheduler().runTaskTimerAsynchronously(this, worldEditOperations::tick, 20L, 20L);
         webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
         webSocketClient.connect();
 
@@ -93,6 +96,7 @@ public class McClaudePlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         stopWorldEditInventory();
+        worldEditOperations.shutdown();
         try {
             if (webSocketClient != null) {
                 var relay = webSocketClient;
@@ -358,4 +362,6 @@ public class McClaudePlugin extends JavaPlugin {
     public int getWorldEditMaxConcurrentOperations() { return worldEditMaxConcurrentOperations; }
 
     public WorldEditInventorySnapshot getWorldEditInventory() { return worldEditInventory; }
+
+    public WorldEditOperations getWorldEditOperations() { return worldEditOperations; }
 }
