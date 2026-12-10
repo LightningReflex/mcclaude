@@ -44,7 +44,22 @@ try {
   await assert.rejects(assets.load("/index.html"), { code: "bluemap_provider_unavailable" });
   assert.equal(requests, 1, "Redirect must never reach the provider");
   await assert.rejects(assets.load("/assets/index-C9G9M4iE.js"), { code: "bluemap_webapp_unverified" });
+
+  const beforeCapture = requests;
+  const capture = new Assets({ ...configured, port: http.address().port }, AbortSignal.timeout(10000));
+  const first = capture.load("/settings.json");
+  for (let i = 0; i < 500; i++) assert.equal(capture.load("/settings.json"), first);
+  const cached = await first;
+  assert.equal(requests - beforeCapture, 1);
+  for (let i = 0; i < 319; i++) {
+    await capture.load(`/maps/world/tiles/0/x${String(i).split("").join("/")}/z0.prbm`);
+  }
+  assert.equal(requests - beforeCapture, 320);
+  assert.equal(await capture.load("/settings.json"), cached);
+  assert.equal(requests - beforeCapture, 320);
+  assert.throws(() => capture.load("/maps/world/settings.json"), { code: "bluemap_resource_limit" });
+  assert.equal(requests - beforeCapture, 320, "The 321st distinct path must not reach the provider");
 } finally {
   http.close();
 }
-console.log("Private provider origin, path, redirect, asset pin and PNG bounds passed");
+console.log("Private provider origin, path, redirect, asset pin, PNG bounds and distinct asset budget passed");
