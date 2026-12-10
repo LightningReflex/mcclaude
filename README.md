@@ -44,10 +44,14 @@ task using McClaude's task name is never replaced or removed.
 Installer transactions are recorded in the protected roaming McClaude config
 directory. A crash during integration changes is rolled back on the next
 install or uninstall; a crash during final file cleanup is resumed from an
-owned tombstone. `autostart status` reports pending cleanup. MCP registrations
+owned tombstone. Journal paths and release names are validated before recovery;
+a transaction marker must match before a newly created candidate is deleted.
+Previously existing inactive releases remain available after rollback.
+`autostart status` reports pending cleanup. MCP registrations
 are checked against the exact prior owned entry, including command, arguments,
 and environment. A legacy registration is adopted only if it matches the
-saved credentials and a known McClaude bundle. PATH entries present before
+saved credentials, a known McClaude bundle, and the current canonical Node
+executable. PATH entries present before
 installation remain untouched; duplicate or reordered owned entries require
 manual review. Windows Task Scheduler has no compare-and-delete operation, so
 a same-user task replacement in the final instant after the ownership reread

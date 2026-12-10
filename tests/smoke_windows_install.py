@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import time
 import secrets
 from pathlib import Path
 from unittest.mock import patch
@@ -52,6 +53,27 @@ with tempfile.TemporaryDirectory(prefix="mcclaude-install-smoke-") as temporary:
         assert (install_root / "releases" / first["version"] / "mcclaude.py").is_file()
         assert wi._installed_release(install_root)
         assert wi._daemon_command(install_root, upgraded["version"], "status")["release_digest"] == upgraded["version"]
+        failing_bundle = scratch / "failing-cutover.py"
+        failing_bundle.write_bytes(upgrade_bundle.read_bytes() + b"\n# cutover failure fixture\n")
+        failing_digest = wi.hashlib.sha256(failing_bundle.read_bytes() + lock.read_bytes()).hexdigest()
+        real_start = wi._start_release_daemon
+        def fail_candidate(root_path, version, previous):
+            if version == failing_digest:
+                raise wi.InstallFailure("daemon_cutover_failed", "disposable candidate rejected")
+            return real_start(root_path, version, previous)
+        with patch.object(wi, "_source_bundle", return_value=(failing_bundle, lock)), \
+             patch.object(wi, "_start_release_daemon", side_effect=fail_candidate):
+            try:
+                wi.install(enable_autostart=False, root=install_root,
+                           scheduler=FakeScheduler(), manage_path=False)
+            except wi.InstallFailure as error:
+                assert error.code == "daemon_cutover_failed", error.code
+            else:
+                raise AssertionError("candidate cutover failure was ignored")
+        rolled_back = wi._daemon_command(install_root, upgraded["version"], "status")
+        assert rolled_back["release_digest"] == upgraded["version"]
+        assert rolled_back["pid"] != new_status["pid"]
+        assert not (install_root / "releases" / failing_digest).exists()
         bad_lock = scratch / "bad-requirements.lock"
         bad_lock.write_text(lock.read_text(encoding="utf-8").replace("--hash=sha256:", "--hash=sha256:" + "0" * 64 + " # ", 1), encoding="utf-8")
         with patch.object(wi, "_source_bundle", return_value=(upgrade_bundle, bad_lock)):
@@ -64,6 +86,14 @@ with tempfile.TemporaryDirectory(prefix="mcclaude-install-smoke-") as temporary:
                 raise AssertionError("corrupt wheel hash was accepted")
         assert wi._installed_release(install_root)
         assert (install_root / "releases" / first["version"] / "mcclaude.py").is_file()
-        removed = wi.uninstall(root=install_root, scheduler=FakeScheduler(), manage_path=False)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                removed = wi.uninstall(root=install_root, scheduler=FakeScheduler(), manage_path=False)
+                break
+            except wi.InstallFailure as error:
+                if error.code != "cleanup_pending" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
         assert removed["ok"] and not install_root.exists()
-        print("PASS disposable releases upgraded with hidden daemon PID/digest cutover, corrupt lock rollback and uninstall; no drive created")
+        print("PASS disposable hidden daemon PID/digest cutover, failed-start rollback, corrupt lock rollback and uninstall; no drive created")

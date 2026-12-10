@@ -201,8 +201,7 @@ class Scheduler:
         try:
             return self.folder.GetTask(self.task_name)
         except Exception as exc:
-            # 0x80070002: task does not exist. Other COM errors must surface.
-            if getattr(exc, "hresult", None) in {-2147024894, -2147024893}:
+            if _scheduler_task_missing(exc):
                 return None
             raise
 
@@ -229,6 +228,28 @@ class Scheduler:
 
     def delete(self):
         self.folder.DeleteTask(self.task_name, 0)
+
+
+def _scheduler_task_missing(exc: Exception) -> bool:
+    """Task Scheduler may wrap ERROR_FILE_NOT_FOUND in DISP_E_EXCEPTION."""
+    def code(value):
+        try:
+            return int(value) & 0xFFFFFFFF
+        except (TypeError, ValueError):
+            return None
+
+    outer = code(getattr(exc, "hresult", None))
+    if outer is None and exc.args:
+        outer = code(exc.args[0])
+    missing = {0x80070002, 0x80070003}
+    if outer in missing:
+        return True
+    if outer != 0x80020009:  # DISP_E_EXCEPTION
+        return False
+    info = getattr(exc, "excepinfo", None)
+    if info is None and len(exc.args) > 2:
+        info = exc.args[2]
+    return isinstance(info, (tuple, list)) and len(info) > 5 and code(info[5]) in missing
 
 
 def _owned(snapshot: dict, root: Path) -> bool:
@@ -424,7 +445,7 @@ def _sha(path: Path) -> str:
 
 def _dependency_files(release: Path) -> dict[str, str]:
     result = {}
-    ignored = {"mcclaude.py", "requirements.lock", "manifest.json", "dependency-manifest.json"}
+    ignored = {"mcclaude.py", "requirements.lock", "manifest.json", "dependency-manifest.json", "transaction-owner.json"}
     for folder, dirs, files in os.walk(release, followlinks=False):
         directory = Path(folder)
         for name in dirs:
@@ -711,7 +732,13 @@ def _legacy_registration_owned(agent: str, entry: dict, config: dict, root: Path
             or env != {"MCCLAUDE_URL": config.get("api_url"), "MCCLAUDE_TOKEN": config.get("token")}):
         return False
     command = entry.get("command")
-    if not isinstance(command, str) or Path(command).name.lower() not in {"node", "node.exe"}:
+    known_node = shutil.which("node")
+    if not isinstance(command, str) or not known_node or not Path(command).is_absolute():
+        return False
+    try:
+        if not Path(command).is_file() or Path(command).resolve(strict=True) != Path(known_node).resolve(strict=True):
+            return False
+    except OSError:
         return False
     if agent == "claude":
         return set(entry) == {"type", "command", "args", "env"} and entry.get("type") == "stdio"
@@ -745,6 +772,7 @@ def _journal_path() -> Path:
 
 
 def _save_journal(data: dict) -> None:
+    data = {"schema": 1, "transaction_id": secrets.token_hex(16), **data}
     private_directory(CONFIG_DIR)
     write_private_json(_journal_path(), data)
 
@@ -764,16 +792,97 @@ def _read_journal(root: Path) -> dict | None:
     if not path.is_file():
         return None
     try:
+        if path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("root") != str(root.resolve()) or data.get("operation") not in {"install", "uninstall"}:
             raise ValueError
+        _validate_journal(root, data)
         return data
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, InstallFailure):
         raise InstallFailure("recovery_required", "A private installer transaction needs inspection before continuing.") from None
+
+
+def _journal_child(parent: Path, value: str, pattern: str) -> Path:
+    if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+        raise ValueError("bad owned name")
+    if parent.is_symlink() or parent.is_junction():
+        raise ValueError("linked parent")
+    candidate = parent / value
+    if candidate.is_symlink() or candidate.is_junction():
+        raise ValueError("linked candidate")
+    if candidate.exists() and candidate.resolve().parent != parent.resolve():
+        raise ValueError("escaped parent")
+    return candidate
+
+
+def _validate_journal(root: Path, data: dict) -> None:
+    if root.is_symlink() or root.is_junction() or root.parent.is_symlink() or root.parent.is_junction():
+        raise ValueError("linked installation path")
+    if data.get("schema") != 1 or re.fullmatch(r"[0-9a-f]{32}", data.get("transaction_id", "")) is None:
+        raise ValueError("unsupported journal")
+    operation, phase = data["operation"], data.get("phase")
+    if phase not in ({"prepared", "quarantine_cleanup"} if operation == "install" else {"prepared", "cleanup"}):
+        raise ValueError("bad transaction phase")
+    releases = root / "releases"
+    if operation == "install":
+        candidate = data.get("candidate")
+        _journal_child(releases, candidate, r"[0-9a-f]{64}")
+        if data.get("old_version") is not None and re.fullmatch(r"[0-9a-f]{64}", data["old_version"]) is None:
+            raise ValueError("bad previous release")
+        if data.get("stage") is not None:
+            _journal_child(releases, data["stage"], r"\.stage-[A-Za-z0-9_-]{8,32}")
+        quarantine = data.get("quarantine")
+        if quarantine is not None:
+            name = Path(quarantine).name
+            expected = _journal_child(releases, name, r"\.quarantine-[0-9a-f]{64}-[A-Za-z0-9_-]{8,32}")
+            if Path(quarantine) != expected or not name.startswith(".quarantine-" + candidate + "-"):
+                raise ValueError("bad quarantine path")
+            if expected.exists() and not _transaction_marker(expected, "quarantine-owner.json", data["transaction_id"]):
+                raise ValueError("unowned quarantine")
+        if type(data.get("candidate_created_by_transaction", False)) is not bool:
+            raise ValueError("bad candidate ownership")
+    else:
+        tombstone = data.get("tombstone")
+        if tombstone is None:
+            raise ValueError("missing tombstone")
+        expected = _journal_child(root.parent, Path(tombstone).name, r"\.McClaude-removing-[0-9a-f]{32}")
+        if Path(tombstone) != expected or expected.name != ".McClaude-removing-" + data["transaction_id"]:
+            raise ValueError("bad tombstone path")
+        if data.get("old_version") is not None and re.fullmatch(r"[0-9a-f]{64}", data["old_version"]) is None:
+            raise ValueError("bad previous release")
+    daemon = data.get("daemon")
+    if not isinstance(daemon, dict) or daemon.get("daemon") not in {"running", "stopped"}:
+        raise ValueError("bad daemon snapshot")
+    if daemon["daemon"] == "running" and daemon.get("release_digest") != data.get("old_version"):
+        raise ValueError("foreign daemon snapshot")
+    from installer import _get_mcp_js_path, codex_config_path
+    config = load_config()
+    allowed = {root / "current.json", root / "launcher.py", root / "bin" / "mcclaude.cmd",
+               root / "install-id.json", root / "task-fingerprint.json",
+               _get_mcp_js_path(), CONFIG_DIR / "mcp-ownership.json",
+               Path.home() / ".claude.json", codex_config_path(config.get("codex_home"))}
+    files = data.get("files", {})
+    if not isinstance(files, dict) or any(Path(name) not in allowed for name in files):
+        raise ValueError("bad snapshot path")
+    if any(Path(name).is_symlink() or Path(name).is_junction()
+           or Path(name).parent.is_symlink() or Path(name).parent.is_junction() for name in files):
+        raise ValueError("linked snapshot path")
 
 
 def _finish_journal() -> None:
     _journal_path().unlink(missing_ok=True)
+
+
+def _transaction_marker(directory: Path, name: str, transaction_id: str) -> bool:
+    try:
+        marker = directory / name
+        if marker.is_symlink() or marker.is_junction() or not marker.is_file():
+            return False
+        value = json.loads(marker.read_text(encoding="utf-8"))
+        return value == {"transaction_id": transaction_id}
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _recover_pending(root: Path, scheduler=None) -> None:
@@ -802,6 +911,8 @@ def _recover_pending(root: Path, scheduler=None) -> None:
         quarantine = Path(journal["quarantine"])
         if quarantine.parent.resolve() != (root / "releases").resolve() or not quarantine.name.startswith(".quarantine-"):
             raise InstallFailure("recovery_required", "The quarantined release path is invalid.")
+        if quarantine.exists() and not _transaction_marker(quarantine, "quarantine-owner.json", journal["transaction_id"]):
+            raise InstallFailure("recovery_required", "The quarantined release does not match this transaction.")
         try:
             if quarantine.exists():
                 shutil.rmtree(quarantine)
@@ -821,14 +932,13 @@ def _recover_pending(root: Path, scheduler=None) -> None:
         lambda: _restore_task_state(journal["task"], root, scheduler),
         lambda: _restore_files(_files_from_journal(journal)),
         lambda: _restore_path_snapshot(root / "bin", _path_from_json(journal["path"])) if journal.get("path") else None,
-        lambda: _restore_daemon(root, journal.get("old_version"), journal["daemon"]),
-        lambda: shutil.rmtree(root / "releases" / journal["candidate"]) if journal.get("candidate")
-                and journal.get("candidate") != journal.get("old_version")
-                and (root / "releases" / journal["candidate"]).exists() else None,
-        lambda: shutil.rmtree(root / "releases" / journal["stage"]) if journal.get("stage")
-                and (root / "releases" / journal["stage"]).exists() else None,
+        lambda: _restore_daemon(root, journal.get("old_version"), journal["daemon"],
+                                candidate_version=journal.get("candidate") if journal["operation"] == "install" else None),
+        lambda: _remove_owned_candidate(root, journal),
+        lambda: _remove_owned_stage(root, journal),
         lambda: Path(journal["quarantine"]).rename(root / "releases" / journal["candidate"])
                 if journal.get("quarantine") and Path(journal["quarantine"]).exists()
+                and _transaction_marker(Path(journal["quarantine"]), "quarantine-owner.json", journal["transaction_id"])
                 and not (root / "releases" / journal["candidate"]).exists() else None,
     ):
         try:
@@ -838,6 +948,29 @@ def _recover_pending(root: Path, scheduler=None) -> None:
     if errors:
         raise InstallFailure("recovery_required", "Installer rollback is incomplete; retry recovery after inspecting the installation.")
     _finish_journal()
+
+
+def _remove_owned_candidate(root: Path, journal: dict) -> None:
+    if not journal.get("candidate_created_by_transaction"):
+        return
+    candidate = root / "releases" / journal["candidate"]
+    if not candidate.exists():
+        return
+    if (not _transaction_marker(candidate, "transaction-owner.json", journal["transaction_id"])
+            or not _verify_release(candidate, journal["candidate"], runtime=False, acl=False)):
+        raise InstallFailure("recovery_required", "The candidate release is not verified as this transaction's artifact.")
+    shutil.rmtree(candidate)
+
+
+def _remove_owned_stage(root: Path, journal: dict) -> None:
+    if not journal.get("stage"):
+        return
+    stage = root / "releases" / journal["stage"]
+    if not stage.exists():
+        return
+    if not _transaction_marker(stage, "transaction-owner.json", journal["transaction_id"]):
+        raise InstallFailure("recovery_required", "The staged release is not owned by this transaction.")
+    shutil.rmtree(stage)
 
 
 def _refresh_registrations(root: Path) -> dict:
@@ -979,7 +1112,8 @@ def _start_release_daemon(root: Path, version: str, snapshot: dict) -> dict:
     return state
 
 
-def _restore_daemon(root: Path, old_version: str | None, snapshot: dict) -> None:
+def _restore_daemon(root: Path, old_version: str | None, snapshot: dict,
+                    *, candidate_version: str | None = None) -> None:
     if snapshot.get("daemon") != "running":
         return
     from daemon import daemon_status, daemon_stop
@@ -987,12 +1121,28 @@ def _restore_daemon(root: Path, old_version: str | None, snapshot: dict) -> None
     if current.get("daemon") == "running" and current.get("release_digest") == old_version:
         if snapshot.get("mount") == "mounted" and current.get("mount") != "mounted":
             _daemon_command(root, old_version, "mount")
-        return
-    if current.get("daemon") == "running":
-        daemon_stop()
-    if not old_version:
-        raise InstallFailure("daemon_identity_unknown", "The prior daemon release could not be restored automatically.")
-    _start_release_daemon(root, old_version, snapshot)
+    else:
+        if current.get("daemon") == "running":
+            if current.get("release_digest") != candidate_version or candidate_version is None:
+                raise InstallFailure("daemon_rollback_foreign", "A different daemon became active during rollback; it was not stopped.")
+            daemon_stop()
+        if not old_version:
+            raise InstallFailure("daemon_identity_unknown", "The prior daemon release could not be restored automatically.")
+        _start_release_daemon(root, old_version, snapshot)
+    try:
+        verified = daemon_status()  # authenticated control readback in this logon session
+    except Exception:
+        raise InstallFailure("daemon_rollback_unverified", "Could not authenticate the restored daemon state.") from None
+    if verified.get("daemon") != "running" or verified.get("release_digest") != old_version:
+        raise InstallFailure("daemon_rollback_unverified", "The prior daemon release was not restored.")
+    expected_mount = snapshot.get("mount")
+    if expected_mount in {"mounted", "unmounted"} and verified.get("mount") != expected_mount:
+        raise InstallFailure("mount_rollback_unverified", "The prior drive state was not restored.")
+    if expected_mount == "mounted":
+        if (verified.get("drive") != snapshot.get("drive")
+                or (snapshot.get("mapping_version") is not None
+                    and verified.get("mapping_version") != snapshot["mapping_version"])):
+            raise InstallFailure("mapping_rollback_unverified", "The prior drive mapping ownership was not verified.")
 
 
 @contextmanager
@@ -1050,6 +1200,7 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
     old_task = autostart("status", root=root, scheduler=scheduler)
     stage = root / "releases" / (".stage-" + next(tempfile._get_candidate_names()))
     quarantine = root / "releases" / (".quarantine-" + digest + "-" + next(tempfile._get_candidate_names()))
+    transaction_id = secrets.token_hex(16)
     registration_snapshot = _registration_snapshot()
     path_before = _path_snapshot(root / "bin") if manage_path else None
     prepared_files = {root / "current.json": old_manifest, root / "launcher.py": old_launcher,
@@ -1057,6 +1208,7 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
                       root / "task-fingerprint.json": _read_optional(root / "task-fingerprint.json"),
                       **registration_snapshot}
     _save_journal({"operation": "install", "phase": "prepared", "root": str(root.resolve()),
+                   "transaction_id": transaction_id, "candidate_created_by_transaction": False,
                    "old_version": old_version, "candidate": digest, "stage": stage.name,
                    "quarantine": str(quarantine),
                    "task": old_task, "daemon": daemon_before,
@@ -1079,10 +1231,12 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
                     raise InstallFailure("release_corrupt", "The active release failed integrity checks; inspect it before repair.")
                 if release.is_symlink() or release.is_junction() or not release.is_dir() or release.parent.resolve() != (root / "releases").resolve():
                     raise InstallFailure("release_foreign", "The damaged release path is not a private McClaude directory.")
+                _atomic_text(release / "quarantine-owner.json", json.dumps({"transaction_id": transaction_id}) + "\n")
                 release.rename(quarantine)
                 quarantined = True
         if not release.exists():
             private_directory(stage)
+            _atomic_text(stage / "transaction-owner.json", json.dumps({"transaction_id": transaction_id}) + "\n")
             shutil.copy2(bundle, stage / "mcclaude.py")
             shutil.copy2(lock, stage / "requirements.lock")
             _stage_environment(stage, create_environment=create_environment)
@@ -1093,6 +1247,9 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
                 "dependencies_sha256": _sha(stage / "dependency-manifest.json")}, sort_keys=True) + "\n")
             if not _verify_release(stage, digest, runtime=create_environment, acl=create_environment):
                 raise InstallFailure("release_unverified", "The staged release failed integrity or import checks.")
+            pending = _read_journal(root)
+            pending["candidate_created_by_transaction"] = True
+            _save_journal(pending)
             stage.rename(release)
             candidate_created = True
             if not _verify_release(release, digest, runtime=create_environment, acl=create_environment):
@@ -1150,7 +1307,7 @@ def install(*, enable_autostart: bool, root: Path | None = None, scheduler=None,
             lambda: (root / "install-id.json").unlink(missing_ok=True) if identity_created else None,
             lambda: (root / "task-fingerprint.json").unlink(missing_ok=True) if identity_created else None,
             lambda: _restore_path_snapshot(root / "bin", path_before) if manage_path and path_before else None,
-            lambda: _restore_daemon(root, old_version, daemon_before) if cutover_started else None,
+            lambda: _restore_daemon(root, old_version, daemon_before, candidate_version=digest) if cutover_started else None,
             lambda: shutil.rmtree(release) if candidate_created else None,
             lambda: quarantine.rename(release) if quarantined and quarantine.exists() else None,
             lambda: shutil.rmtree(root / "bootstrap") if bootstrap_created else None,
@@ -1198,6 +1355,8 @@ def uninstall(*, stop: bool = False, purge: bool = False, root: Path | None = No
     path_snapshot = _path_snapshot(root / "bin") if manage_path else None
     old_version = json.loads((root / "current.json").read_text(encoding="utf-8"))["version"]
     daemon_before = _daemon_snapshot(root, old_version)
+    if daemon_before.get("daemon") == "running" and daemon_before.get("release_digest") != old_version:
+        raise InstallFailure("daemon_identity_unknown", "The running daemon does not match the installed release; stop it explicitly before uninstalling.")
     from daemon import daemon_stop
     deferred = (os.environ.get("MCCLAUDE_DEFER_CLEANUP") == "1"
                 and Path(sys.executable).resolve().is_relative_to(root.resolve()))
@@ -1209,8 +1368,10 @@ def uninstall(*, stop: bool = False, purge: bool = False, root: Path | None = No
     if _active_runtime_processes(root, exclude_ancestors=deferred,
                                  ignore_pid=daemon_before.get("pid")):
         raise InstallFailure("runtime_active", "An installed McClaude process is still active; close its TUI before uninstalling.")
-    tombstone = root.parent / (".McClaude-removing-" + secrets.token_hex(16))
+    transaction_id = secrets.token_hex(16)
+    tombstone = root.parent / (".McClaude-removing-" + transaction_id)
     _save_journal({"operation": "uninstall", "phase": "prepared", "root": str(root.resolve()),
+                   "transaction_id": transaction_id,
                    "old_version": old_version, "task": old_task, "daemon": daemon_before,
                    "path": _path_snapshot_json(path_snapshot), "files": _file_snapshot_json(snapshots),
                    "tombstone": str(tombstone)})

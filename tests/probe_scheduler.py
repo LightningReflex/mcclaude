@@ -14,6 +14,8 @@ import windows_install as wi
 name = f"org.mcclaude.client.proof.{uuid.uuid4().hex}"
 scheduler = wi.Scheduler(task_name=name)
 try:
+    assert scheduler.get() is None, "Disposable task name unexpectedly exists"
+    print(f"ABSENT_BEFORE {name}")
     with tempfile.TemporaryDirectory(prefix="mcclaude-task-proof-") as temporary:
         scheduler.register(Path(temporary), enabled=False, trigger=False)
         task = scheduler.get()
@@ -28,6 +30,7 @@ finally:
     try:
         if scheduler.get() is not None:
             scheduler.delete()
+        assert scheduler.get() is None, "Disposable task cleanup did not read back absent"
         print(f"CLEANED {name}")
     finally:
         import shutil

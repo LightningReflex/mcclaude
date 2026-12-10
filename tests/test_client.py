@@ -151,6 +151,7 @@ class ShutdownUITests(unittest.IsolatedAsyncioTestCase):
     async def _confirm_stop(self, pilot):
         self.assertTrue(await pilot.click("#quit-unmount-btn"))
         self.assertTrue(await pilot.click("#confirm-quit"))
+        await pilot.pause()  # Let the modal dismissal and callback reach the dashboard.
 
     async def test_priority_quit_queued_at_confirmation_waits_for_stop_and_acknowledgement(self):
         press = tui.QuitConfirmModal.on_button_pressed
