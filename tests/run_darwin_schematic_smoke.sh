@@ -17,6 +17,10 @@ java_version=$(java -version 2>&1)
 scratch=$(mktemp -d "${MCCLAUDE_DARWIN_TEMP_PARENT:-${TMPDIR:-/tmp}}/mcclaude-darwin.XXXXXX")
 scratch=$(cd "$scratch" && pwd -P)
 trap 'rm -rf -- "$scratch"' EXIT
+# The optional probe must traverse the disposable parent and read its public control.
+if [[ -n ${MCCLAUDE_DARWIN_SECOND_PRINCIPAL_PROBE:-} ]]; then
+    chmod 0711 "$scratch"
+fi
 export TMPDIR="$scratch"
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=\"$scratch\""
 

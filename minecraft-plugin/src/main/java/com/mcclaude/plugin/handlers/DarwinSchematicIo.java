@@ -6,11 +6,13 @@ import com.sun.jna.Native;
 import com.sun.jna.NativeLong;
 import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
+import com.sun.jna.ptr.IntByReference;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
@@ -22,6 +24,8 @@ final class DarwinSchematicIo implements AutoCloseable {
     private static final int COMMON = 0x80000000 | 0x2 | 0x8 | 0x8000 | 0x20000 | 0x02000000;
     private static final int FILE_ATTRS = 0x3; // ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE
     private static final String PAYLOAD = "payload.tmp";
+    private static final int PC_EXTENDED_SECURITY = 13; // _PC_EXTENDED_SECURITY_NP
+    private static final int FILESEC_ACL = 5;
 
     interface NativeApi extends Library {
         int open(String path, int flags, int mode);
@@ -31,6 +35,11 @@ final class DarwinSchematicIo implements AutoCloseable {
         int close(int fd);
         int geteuid();
         int fsync(int fd);
+        NativeLong fpathconf(int fd, int name);
+        Pointer filesec_init();
+        void filesec_free(Pointer security);
+        int fstatx_np(int fd, Pointer stat, Pointer security);
+        int filesec_query_property(Pointer security, int property, IntByReference present);
         int fgetattrlist(int fd, Pointer list, Pointer buffer, NativeLong size, NativeLong options);
         int getattrlistat(int fd, String path, Pointer list, Pointer buffer, NativeLong size, NativeLong options);
         int fclonefileat(int source, int targetDir, String target, int flags);
@@ -71,9 +80,12 @@ final class DarwinSchematicIo implements AutoCloseable {
     }
 
     static DarwinSchematicIo openNative(Path path) throws IOException {
-        if (!Platform.isMac()) throw new IOException("Darwin native fixture requires macOS.");
+        if (!Platform.isMac() || !Platform.is64Bit()) throw new IOException("Darwin native fixture requires 64-bit macOS.");
         try {
-            return open(path, Native.load(Platform.C_LIBRARY_NAME, NativeApi.class));
+            com.sun.jna.FunctionMapper symbols = (library, method) ->
+                    Platform.isIntel() && method.getName().equals("fstatx_np") ? "fstatx_np$INODE64" : method.getName();
+            return open(path, Native.load(Platform.C_LIBRARY_NAME, NativeApi.class,
+                    Map.of(Library.OPTION_FUNCTION_MAPPER, symbols)));
         } catch (LinkageError ex) {
             throw new IOException("Darwin schematic primitives are unavailable.", ex);
         }
@@ -126,6 +138,46 @@ final class DarwinSchematicIo implements AutoCloseable {
         }
     }
 
+    /**
+     * Query a fresh filesec from the pinned descriptor. A successful property
+     * query with no ACL is different from an ACL retrieval failure.
+     * Reject every present ACL, including an explicit empty one.
+     */
+    private void verifyPrivateAcl(int fd) throws IOException {
+        try {
+            if (api.fpathconf(fd, PC_EXTENDED_SECURITY).longValue() != 1) {
+                throw new IOException("Darwin staging ACL support could not be established.");
+            }
+            Pointer security = api.filesec_init();
+            if (security == null) throw new IOException("Could not allocate Darwin staging security metadata.");
+            // Space for Darwin's 64-bit struct stat; none of its fields are interpreted here.
+            try (var stat = new Memory(512)) {
+                var present = new IntByReference(-1);
+                if (api.fstatx_np(fd, stat, security) != 0
+                        || api.filesec_query_property(security, FILESEC_ACL, present) != 0
+                        || present.getValue() != 0) {
+                    throw new IOException("Darwin staging has an extended ACL or its absence could not be verified.");
+                }
+            } finally {
+                api.filesec_free(security);
+            }
+        } catch (LinkageError ex) {
+            throw new IOException("Darwin descriptor ACL primitives are unavailable.", ex);
+        }
+    }
+
+    private Identity verifyPrivateDescriptor(int fd, Identity expected, int mode, int kind) throws IOException {
+        boolean file = kind == REGULAR;
+        var current = descriptor(fd, file);
+        if (!expected.sameObject(current) || current.device != root.device) {
+            throw new IOException("Darwin staging descriptor no longer identifies the expected object on the root volume.");
+        }
+        current.requirePrivate(api.geteuid(), mode, kind);
+        if (file) current.requireFile();
+        verifyPrivateAcl(fd);
+        return current;
+    }
+
     void verify() throws IOException {
         if (!path.equals(path.toRealPath()) || !root.sameObject(lookup(dir, path.toString(), false))) {
             throw new IOException("Configured Darwin directory was moved or replaced.");
@@ -172,7 +224,7 @@ final class DarwinSchematicIo implements AutoCloseable {
             throw new IOException("Invalid Darwin schematic save.");
         }
         verify();
-        // A random 0700 directory and an exclusive 0600 file protect the source from other local UIDs.
+        // Check BSD permissions and ACL absence on the newly created, pinned staging objects.
         String staging = ".mcclaude-stage-" + UUID.randomUUID();
         if (api.mkdirat(dir, staging, 0700) != 0) throw new IOException("Could not create private Darwin staging.");
         Identity stageIdentity = null;
@@ -187,21 +239,22 @@ final class DarwinSchematicIo implements AutoCloseable {
             var opened = descriptor(stage, false);
             if (!expected.equals(opened)) throw new IOException("Darwin staging identity changed.");
             stageIdentity = opened;
+            verifyPrivateDescriptor(stage, stageIdentity, 0700, DIR);
             file = api.openat(stage, PAYLOAD, 2 | 0xa00 | NOFOLLOW | CLOEXEC, 0600);
             if (file < 0) throw new IOException("Could not create exclusive Darwin staged file.");
             var stagedFile = descriptor(file, true);
             stagedFile.requireFile();
             stagedFile.requirePrivate(api.geteuid(), 0600, REGULAR);
             fileIdentity = stagedFile;
+            verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
             if (api.write(file, bytes, new NativeLong(bytes.length)).longValue() != bytes.length || api.fsync(file) != 0) {
                 throw new IOException("Could not finish staging Darwin schematic.");
             }
             if (!allowed.getAsBoolean()) return SchematicFiles.Publication.stopped();
             verify();
-            var complete = descriptor(file, true);
-            complete.requireFile();
-            complete.requirePrivate(api.geteuid(), 0600, REGULAR);
-            if (!stagedFile.sameObject(complete) || complete.size != bytes.length) throw new IOException("Darwin staged payload changed.");
+            verifyPrivateDescriptor(stage, stageIdentity, 0700, DIR);
+            var complete = verifyPrivateDescriptor(file, fileIdentity, 0600, REGULAR);
+            if (complete.size != bytes.length) throw new IOException("Darwin staged payload changed.");
             if (!commit.getAsBoolean()) return SchematicFiles.Publication.stopped();
             // Apple specifies an exclusive destination. The source is the opened descriptor itself.
             if (api.fclonefileat(file, dir, name, 0) != 0) {

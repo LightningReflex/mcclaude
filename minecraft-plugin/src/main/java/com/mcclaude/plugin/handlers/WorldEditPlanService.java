@@ -35,6 +35,7 @@ final class WorldEditPlanService {
     static final int MAX_TIMEOUT = 120_000;
 
     private record Preview(String owner, WorldEditPlan plan, PlanResources resources, Object backend, long policy, long expires) {}
+    private record RetiredPreview(String owner, String reason, long expires) {}
     private static final class PlanResources {
         private final WorldEditClipboards.Budget transforms;
         private final List<WorldEditClipboards.Pin> pins = new ArrayList<>();
@@ -95,7 +96,8 @@ final class WorldEditPlanService {
     private final LongSupplier clock;
     private final WorldEditOperationRegistry registry;
     final WorldEditClipboards clipboards;
-    private final Map<String, Preview> previews = new HashMap<>();
+    private final LinkedHashMap<String, Preview> previews = new LinkedHashMap<>();
+    private final LinkedHashMap<String, RetiredPreview> retiredPreviews = new LinkedHashMap<>();
     private final Map<String, History> history = new LinkedHashMap<>();
     private volatile Map<String, Long> historyExpirations = Map.of();
     private final Map<UUID, Job> jobs = new LinkedHashMap<>();
@@ -129,10 +131,11 @@ final class WorldEditPlanService {
     }
 
     private JsonObject preview(String owner, JsonObject input) {
-        var access = environment.backend();
-        if (access.editor == null) return unavailable(access);
-        cleanup();
+        var access = currentBackend();
+        cleanup(access);
+        if (access == null || access.editor == null) return unavailable(access);
         if (previews.size() >= PREVIEW_LIMIT) return busy();
+        long policy = environment.policy();
         int pasteSteps = 0;
         if (input.has("steps") && input.get("steps").isJsonArray()) {
             for (var entry : input.getAsJsonArray("steps")) {
@@ -144,32 +147,32 @@ final class WorldEditPlanService {
         var transformBudget = clipboards.reserve(0, pasteSteps * WorldEditClipboards.PALETTE_LIMIT);
         if (transformBudget == null) return busy();
         var resources = new PlanResources(transformBudget);
-        WorldEditPlan plan;
+        boolean stored = false;
         try {
-            plan = environment.prepare(input, maxVolume(), clipboardId -> {
+            var plan = environment.prepare(input, maxVolume(), clipboardId -> {
                 var clip = clipboards.owned(owner, clipboardId);
                 var pin = clip == null ? null : clipboards.pin(clip);
                 if (pin == null) return null;
                 resources.pins.add(pin);
                 return clip;
             });
-        } catch (RuntimeException | LinkageError e) {
-            resources.release();
-            throw e;
+            String id = registry.epoch() + "." + UUID.randomUUID();
+            var result = success();
+            result.addProperty("plan_id", id);
+            result.addProperty("world_id", plan.world().id().toString());
+            result.add("bounds", plan.bounds().json());
+            result.addProperty("max_block_visits", plan.visits());
+            result.addProperty("world_snapshot", false);
+            result.addProperty("expires_in_seconds", PREVIEW_SECONDS);
+            result.addProperty("history_available", false);
+            result.addProperty("history", plan.copyOnly() ? "copy_read_only" : "bounded_verified_changes_only");
+            previews.put(id, new Preview(owner, plan, resources, access.identity, policy,
+                    clock.getAsLong() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
+            stored = true;
+            return result;
+        } finally {
+            if (!stored) resources.release();
         }
-        String id = registry.epoch() + "." + UUID.randomUUID();
-        previews.put(id, new Preview(owner, plan, resources, access.identity, environment.policy(),
-                clock.getAsLong() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
-        var result = success();
-        result.addProperty("plan_id", id);
-        result.addProperty("world_id", plan.world().id().toString());
-        result.add("bounds", plan.bounds().json());
-        result.addProperty("max_block_visits", plan.visits());
-        result.addProperty("world_snapshot", false);
-        result.addProperty("expires_in_seconds", PREVIEW_SECONDS);
-        result.addProperty("history_available", false);
-        result.addProperty("history", plan.copyOnly() ? "copy_read_only" : "bounded_verified_changes_only");
-        return result;
     }
 
     private JsonObject admit(String owner, String type, JsonObject input) {
@@ -190,34 +193,35 @@ final class WorldEditPlanService {
         var retry = registry.retry(owner, key, reference, timeout);
         if (retry != null) return admission(retry);
 
-        cleanup();
-        var access = environment.backend();
-        if (access.editor == null) return unavailable(access);
+        var access = currentBackend();
+        cleanup(access);
+        Preview preview = null;
         WorldEditPlan plan = null;
         PlanResources resources = null;
         History prior = null;
         Target world;
         String digest;
         if (execute) {
-            var preview = previews.get(ref);
+            preview = previews.get(ref);
             if (preview == null || !preview.owner.equals(owner)) {
-                return ToolResponse.error("worldedit_plan_not_found", "Preview is unavailable for this installation.");
-            }
-            if (preview.backend != access.identity || preview.policy != environment.policy()) {
-                return ToolResponse.error("worldedit_preview_stale", "Editor prerequisites changed. Preview the plan again.");
+                var retired = retiredPreviews.get(ref);
+                if ((access == null || access.editor == null) && (retired == null || !retired.owner.equals(owner))) {
+                    return unavailable(access);
+                }
+                return unavailablePreview(owner, ref);
             }
             plan = preview.plan;
             resources = preview.resources;
-            for (var clip : plan.clips()) {
-                if (clipboards.owned(owner, clip.id()) != clip) {
-                    return ToolResponse.error("worldedit_clipboard_unavailable", "A preview clipboard has expired.");
-                }
+            try {
+                plan.checkLoaded();
+            } catch (RuntimeException | LinkageError ex) {
+                retirePreview(ref, preview, "worldedit_preview_stale");
+                return unavailablePreview(owner, ref);
             }
-            if (plan.visits() > maxVolume()) throw invalid("Plan exceeds the current block visit limit.");
-            plan.checkLoaded();
             world = plan.world();
             digest = plan.digest();
         } else {
+            if (access == null || access.editor == null) return unavailable(access);
             prior = history.get(ref);
             if (prior == null || !prior.owner.equals(owner)
                     || (type.equals(WorldEditOperations.REDO) != prior.action.equals(WorldEditOperations.UNDO))) {
@@ -249,8 +253,16 @@ final class WorldEditPlanService {
                     reference, timeout, environment.maxConcurrent());
             if (admitted.lease() != null) {
                 if (resources != null) resources.retain();
-                jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior, resources));
-                transferred = true;
+                try {
+                    jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior, resources));
+                    transferred = true;
+                } finally {
+                    if (!transferred) {
+                        if (resources != null) resources.release();
+                        if (admitted.lease().claim()) admitted.lease().settle(FAILED, 0, "job_initialization_failed");
+                    }
+                }
+                if (preview != null) retirePreview(ref, preview, "worldedit_plan_consumed");
             }
             return admission(admitted);
         } finally {
@@ -275,7 +287,7 @@ final class WorldEditPlanService {
         if (stopping || ticking) return;
         ticking = true;
         try {
-            cleanup();
+            cleanup(previews.isEmpty() ? null : currentBackend());
             var iterator = jobs.values().iterator();
             while (!stopping && iterator.hasNext()) {
                 var job = iterator.next();
@@ -307,20 +319,57 @@ final class WorldEditPlanService {
         jobs.clear();
         previews.values().forEach(preview -> preview.resources.release());
         previews.clear();
+        retiredPreviews.clear();
         clipboards.clear();
         history.clear();
         historyExpirations = Map.of();
         historyBlocks = 0;
     }
 
-    private void cleanup() {
+    private Backend currentBackend() {
+        try {
+            return environment.backend();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    private void cleanup(Backend access) {
         clipboards.sweep();
         long now = clock.getAsLong();
-        previews.values().removeIf(preview -> {
-            if (now - preview.expires < 0) return false;
-            preview.resources.release();
-            return true;
-        });
+        retiredPreviews.values().removeIf(preview -> now - preview.expires >= 0);
+        long policy = environment.policy();
+        var live = previews.entrySet().iterator();
+        while (live.hasNext()) {
+            var entry = live.next();
+            var preview = entry.getValue();
+            if (now - preview.expires >= 0) {
+                live.remove();
+                preview.resources.release();
+            } else {
+                String reason = staleReason(preview, access, policy, now);
+                if (reason != null) {
+                    live.remove();
+                    preview.resources.release();
+                    rememberRetirement(entry.getKey(), preview, reason);
+                }
+            }
+        }
+        // Check a few surviving previews per pass. Even a full cache is swept
+        // across a bounded number of ticks without rechecking all chunks at once.
+        int checks = Math.min(4, previews.size());
+        for (int i = 0; i < checks; i++) {
+            var entry = previews.firstEntry();
+            if (entry == null) break;
+            String id = entry.getKey();
+            var preview = entry.getValue();
+            try {
+                preview.plan.checkLoaded();
+                previews.putLast(id, preview);
+            } catch (RuntimeException | LinkageError ex) {
+                retirePreview(id, preview, "worldedit_preview_stale");
+            }
+        }
         var iterator = history.values().iterator();
         boolean changed = false;
         while (iterator.hasNext()) {
@@ -332,6 +381,44 @@ final class WorldEditPlanService {
             }
         }
         if (changed) publishHistory();
+    }
+
+    private String staleReason(Preview preview, Backend access, long policy, long now) {
+        if (access == null || access.editor == null || preview.backend != access.identity || preview.policy != policy
+                || preview.plan.visits() > maxVolume()) return "worldedit_preview_stale";
+        try {
+            if (!preview.plan.world().loaded()) return "worldedit_preview_stale";
+        } catch (RuntimeException | LinkageError ex) {
+            return "worldedit_preview_stale";
+        }
+        for (var clip : preview.plan.clips()) {
+            if (!clipboards.availableForPreview(clip, now)) return "worldedit_clipboard_unavailable";
+        }
+        return null;
+    }
+
+    private void retirePreview(String id, Preview preview, String reason) {
+        if (previews.remove(id, preview)) {
+            preview.resources.release();
+            rememberRetirement(id, preview, reason);
+        }
+    }
+
+    private void rememberRetirement(String id, Preview preview, String reason) {
+        if (retiredPreviews.size() >= PREVIEW_LIMIT * 2) retiredPreviews.pollFirstEntry();
+        retiredPreviews.put(id, new RetiredPreview(preview.owner, reason, preview.expires));
+    }
+
+    private JsonObject unavailablePreview(String owner, String id) {
+        var retired = retiredPreviews.get(id);
+        if (retired == null || !retired.owner.equals(owner)) {
+            return ToolResponse.error("worldedit_plan_not_found", "Preview is unavailable for this installation.");
+        }
+        return ToolResponse.error(retired.reason, switch (retired.reason) {
+            case "worldedit_plan_consumed" -> "Preview has already started an operation. Preview again for new work.";
+            case "worldedit_clipboard_unavailable" -> "A preview clipboard has expired.";
+            default -> "Editor or world prerequisites changed. Preview the plan again.";
+        });
     }
 
     private void retain(String id, History record) {
@@ -360,7 +447,7 @@ final class WorldEditPlanService {
     }
 
     private static JsonObject unavailable(Backend access) {
-        return ToolResponse.error(access.unavailableReason,
+        return ToolResponse.error(access == null ? "worldedit_backend_unavailable" : access.unavailableReason,
                 "A verified WorldEdit backend is required.");
     }
 

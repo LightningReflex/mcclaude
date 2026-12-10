@@ -91,6 +91,7 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     # Treat the initial response as lost and recover its operation ID by reusing the key.
     retry = mcp.tool(start_tool, plan_id=plan["plan_id"], idempotency_key=key)
     assert starting["operation_id"] == retry["operation_id"], (starting, retry)
+    mcp.tool(start_tool, error="worldedit_plan_consumed", plan_id=plan["plan_id"], idempotency_key=str(uuid4()))
     mcp.tool(start_tool, error="worldedit_idempotency_mismatch", plan_id=plan["plan_id"],
              idempotency_key=key, timeout_ms=1000)
     applied = finished(retry)
@@ -147,12 +148,12 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     assert skipped_tile["state"] == "completed" and skipped_tile["changed_blocks"] == 0, skipped_tile
     check_block(3, 111, 2, "chest")
 
-    lengthy = preview([{"type": "set", "bounds": bounds([0, 112, 0], [31, 127, 15]), "pattern": block("stone")}])
-    queued = execute(lengthy)
+    lengthy = [{"type": "set", "bounds": bounds([0, 112, 0], [31, 127, 15]), "pattern": block("stone")}]
+    queued = execute(preview(lengthy))
     mcp.tool("worldedit_cancel_operation", operation_id=queued["operation_id"])
     stopped = finished(queued)
     assert stopped["state"] == "cancelled" and stopped["stop_requested"], stopped
-    timed_out = finished(execute(lengthy, timeout_ms=250))
+    timed_out = finished(execute(preview(lengthy), timeout_ms=250))
     assert timed_out["timed_out"] and timed_out["quiesced"] and timed_out["changed_blocks"] < 8192, timed_out
     if timed_out["changed_blocks"] > 0:
         assert timed_out["history_available"], timed_out
@@ -304,18 +305,18 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     assert rejected_file["state"] == "failed" and "clipboard_id" not in rejected_file, rejected_file
     mcp.tool(load_tool, error="worldedit_operation_epoch_unavailable", epoch=str(uuid4()), name=name,
              idempotency_key=str(uuid4()))
-    too_big_copy = preview([{"type": "copy", "bounds": bounds([0, 170, 0], [31, 185, 15])}])
+    too_big_copy = [{"type": "copy", "bounds": bounds([0, 170, 0], [31, 185, 15])}]
     before_abort = {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]}
-    cancelled_copy = execute(too_big_copy)
+    cancelled_copy = execute(preview(too_big_copy))
     mcp.tool("worldedit_cancel_operation", operation_id=cancelled_copy["operation_id"])
     stopped_copy = finished(cancelled_copy)
     assert stopped_copy["state"] == "cancelled" and "clipboard_id" not in stopped_copy, stopped_copy
-    timed_copy = finished(execute(too_big_copy, timeout_ms=250))
+    timed_copy = finished(execute(preview(too_big_copy), timeout_ms=250))
     assert timed_copy["timed_out"] and "clipboard_id" not in timed_copy, timed_copy
     assert {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]} == before_abort
     assert not list(schematic_root.glob("*.tmp"))
     print("disposable clipboard and configured Sponge v3 schematic round trip passed")
-    return too_big_copy["plan_id"]
+    return preview(too_big_copy)["plan_id"]
 
 
 def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False):

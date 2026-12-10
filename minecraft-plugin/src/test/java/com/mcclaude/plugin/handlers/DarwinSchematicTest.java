@@ -4,16 +4,20 @@ import com.sun.jna.Native;
 import com.sun.jna.NativeLong;
 import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
+import com.sun.jna.ptr.IntByReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -67,6 +71,53 @@ class DarwinSchematicTest {
         }
     }
 
+    @Test void descriptorAclFailuresAndGrantsStopBeforeWriting() throws IOException {
+        var fixture = new Fixture();
+        try (var root = DarwinSchematicIo.open(temp.toRealPath(), fixture.api())) {
+            fixture.aclAtFd = 3;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            assertEquals(0, fixture.filesOpened);
+            assertEquals(1, fixture.removed.size());
+            fixture.aclAtFd = 4;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            assertEquals(3, fixture.removed.size());
+            fixture.aclAtFd = 0;
+            fixture.filesecUnavailable = true;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            fixture.filesecUnavailable = false;
+            fixture.statFailure = true;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            fixture.statFailure = false;
+            fixture.aclQueryFailure = true;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            fixture.aclQueryFailure = false;
+            fixture.unresolvedAclPresence = true;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            fixture.unresolvedAclPresence = false;
+            fixture.noAclSupport = true;
+            assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> true, () -> true));
+            assertEquals(0, fixture.writes);
+            assertEquals(0, fixture.clones);
+            assertEquals(fixture.allocatedSecurity, fixture.freedSecurity);
+        }
+    }
+
+    @Test void changedStageOrFileAclStopsAtFinalCheck() throws IOException {
+        for (int fd : new int[]{3, 4}) {
+            var fixture = new Fixture();
+            try (var root = DarwinSchematicIo.open(temp.toRealPath(), fixture.api())) {
+                assertThrows(IOException.class, () -> root.save("sample.schem", PAYLOAD, () -> {
+                    fixture.aclAtFd = fd;
+                    return true;
+                }, () -> fail("ACL change must stop publication before admission")));
+                assertEquals(1, fixture.writes);
+                assertEquals(0, fixture.clones);
+                assertEquals(2, fixture.removed.size());
+                assertEquals(fixture.allocatedSecurity, fixture.freedSecurity);
+            }
+        }
+    }
+
     @Test void nativeApfsDescriptorSmoke() throws IOException {
         assumeTrue(Platform.isMac(), "Native APFS smoke requires a Mac");
         Path rootPath = Files.createDirectory(temp.resolve("native-root")).toRealPath();
@@ -116,11 +167,89 @@ class DarwinSchematicTest {
         }
     }
 
+    @Test void nativeRejectsInheritedAclWithoutChangingConfiguredRoot() throws IOException, InterruptedException {
+        assumeTrue(Platform.isMac(), "Native ACL smoke requires a Mac");
+        Path rootPath = Files.createDirectory(temp.resolve("inheriting-root")).toRealPath();
+        run("/bin/chmod", "+a", "everyone allow list,search,readattr,file_inherit,directory_inherit", rootPath.toString());
+        var before = aclEntries(rootPath);
+        assertFalse(before.isEmpty());
+        Path control = Files.createDirectory(rootPath.resolve("inheritance-control"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        assertTrue(aclEntries(control).stream().anyMatch(ace -> ace.contains("inherited")), "Fixture must inherit the grant.");
+        try (var root = DarwinSchematicIo.openNative(rootPath)) {
+            var failure = assertThrows(IOException.class, () -> root.save("rejected.schem", PAYLOAD,
+                    () -> fail("Inherited ACL must be rejected before commit authorization"), () -> true));
+            assertTrue(failure.getMessage().contains("extended ACL"), failure.toString());
+            assertFalse(Files.exists(rootPath.resolve("rejected.schem")));
+        }
+        assertEquals(before, aclEntries(rootPath));
+        try (var files = Files.list(rootPath)) {
+            assertEquals(List.of(control), files.toList());
+        }
+    }
+
+    @Test void nativeExistingSecondPrincipalCannotAccessStagedBytes() throws IOException {
+        assumeTrue(Platform.isMac(), "Native second-principal smoke requires a Mac");
+        String probe = System.getenv("MCCLAUDE_DARWIN_SECOND_PRINCIPAL_PROBE");
+        assumeTrue(probe != null && !probe.isBlank(), "No separately authenticated, nonprivileged local probe configured");
+        Path runner = Path.of(probe);
+        assertTrue(runner.isAbsolute() && Files.isExecutable(runner), "Supply an absolute executable probe.");
+        Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rwxr-xr-x"));
+        Path rootPath = Files.createDirectory(temp.resolve("second-principal-root"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))).toRealPath();
+        Path control = Files.writeString(rootPath.resolve("public-control.txt"), "McClaude Darwin fixture\n");
+        Files.setPosixFilePermissions(control, PosixFilePermissions.fromString("rw-r--r--"));
+        int owner = (int) Files.getAttribute(rootPath, "unix:uid");
+        assertNotEquals(0, owner, "Run the fixture as an unprivileged account.");
+        try (var root = DarwinSchematicIo.openNative(rootPath)) {
+            assertTrue(root.save("private.schem", PAYLOAD, () -> {
+                try (var files = Files.list(rootPath)) {
+                    Path stage = files.filter(path -> path.getFileName().toString().startsWith(".mcclaude-stage-"))
+                            .findFirst().orElseThrow();
+                    String result = run(runner.toString(), control.toString(), stage.toString(),
+                            stage.resolve("payload.tmp").toString()).strip();
+                    assertTrue(result.matches("PASS_SECOND_PRINCIPAL [0-9]{1,10}"), result);
+                    long uid = Long.parseLong(result.substring("PASS_SECOND_PRINCIPAL ".length()));
+                    assertNotEquals(0, uid, "Second principal must not be root.");
+                    assertNotEquals(Integer.toUnsignedLong(owner), uid, "Probe must use a distinct effective UID.");
+                    return true;
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return fail("Second-principal probe interrupted", e);
+                }
+            }, () -> true).committed());
+        }
+    }
+
+    private static List<String> aclEntries(Path path) throws IOException, InterruptedException {
+        return run("/bin/ls", "-lde", path.toString()).lines().map(String::strip)
+                .filter(line -> line.matches("[0-9]+:.*")).toList();
+    }
+
+    private static String run(String... command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        try {
+            process.getOutputStream().close();
+            if (!process.waitFor(15, TimeUnit.SECONDS)) throw new IOException("Darwin fixture command timed out.");
+            String output = new String(process.getInputStream().readNBytes(4096), StandardCharsets.UTF_8);
+            if (process.exitValue() != 0) throw new IOException("Darwin fixture command failed: " + output.strip());
+            return output;
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
     private static final class Fixture {
         int clones;
         int links = 1;
         int size;
         int reads;
+        int filesOpened, writes, allocatedSecurity, freedSecurity;
+        int inspectedFd;
+        int aclAtFd;
+        boolean noAclSupport, filesecUnavailable, statFailure, aclQueryFailure, unresolvedAclPresence;
         boolean substitute, collision, cloneUnavailable, moved, moveOnClone;
         final List<String> removed = new ArrayList<>();
 
@@ -129,13 +258,31 @@ class DarwinSchematicTest {
                     new Class<?>[]{DarwinSchematicIo.NativeApi.class}, (proxy, method, args) -> switch (method.getName()) {
                         case "open" -> 1;
                         case "openat" -> switch ((String) args[1]) {
-                            case "payload.tmp" -> { size = 0; yield 4; }
+                            case "payload.tmp" -> { size = 0; filesOpened++; yield 4; }
                             case "sample.schem" -> { reads = 0; yield 5; }
                             default -> ((String) args[1]).startsWith(".mcclaude-stage-") ? 3 : 2;
                         };
                         case "close", "mkdirat", "fsync" -> 0;
                         case "geteuid" -> 501;
-                        case "write" -> { size = ((byte[]) args[1]).length; yield new NativeLong(size); }
+                        case "write" -> { writes++; size = ((byte[]) args[1]).length; yield new NativeLong(size); }
+                        case "fpathconf" -> {
+                            assertEquals(13, args[1]);
+                            yield new NativeLong(noAclSupport ? 0 : 1);
+                        }
+                        case "filesec_init" -> {
+                            if (filesecUnavailable) throw new UnsatisfiedLinkError("fixture");
+                            allocatedSecurity++;
+                            yield Pointer.createConstant(10);
+                        }
+                        case "filesec_free" -> { freedSecurity++; yield null; }
+                        case "fstatx_np" -> { inspectedFd = (int) args[0]; yield statFailure ? -1 : 0; }
+                        case "filesec_query_property" -> {
+                            assertEquals(5, args[1]);
+                            if (!unresolvedAclPresence) {
+                                ((IntByReference) args[2]).setValue(aclAtFd == inspectedFd ? 1 : 0);
+                            }
+                            yield aclQueryFailure ? -1 : 0;
+                        }
                         case "read" -> {
                             if (reads++ != 0) yield new NativeLong(0);
                             System.arraycopy(PAYLOAD, 0, (byte[]) args[1], 0, PAYLOAD.length);

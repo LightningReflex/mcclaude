@@ -177,6 +177,10 @@ final class WorldEditClipboards {
         return clip != null && clip.owner().equals(owner) ? clip : null;
     }
 
+    synchronized boolean availableForPreview(Clip clip, long now) {
+        return clips.get(clip.id()) == clip && now - clip.expires() < 0;
+    }
+
     synchronized JsonArray list(String owner) {
         sweep();
         var result = new JsonArray();

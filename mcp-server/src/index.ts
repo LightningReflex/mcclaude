@@ -518,7 +518,7 @@ server.tool(
 
 server.tool(
   "worldedit_execute_plan",
-  "Start a validated plan from this installation. Poll the returned operation ID for completion or retained history.",
+  "Admit work from a single-use preview. Poll the returned operation ID, or reuse the same idempotency key and arguments after a lost reply. Create a fresh preview for new work.",
   { ...editStart, plan_id: operationIdInput },
   async ({ server, plan_id, idempotency_key, timeout_ms = 30_000 }, { signal }) => handleWorldEditOperation(
     server.toLowerCase(), "worldedit_execute_plan", { plan_id, idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),

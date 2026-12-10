@@ -144,16 +144,103 @@ class WorldEditPlanServiceTest {
         assertEquals(0, storage.chargedCells());
     }
 
+    @Test void stalePolicyBackendAndWorldRetireEvenWithoutAnAttemptAtThePreview() {
+        List<java.util.function.Consumer<Fixture>> invalidators = List.of(
+                f -> f.policy++, f -> f.backendIdentity = new Object(), f -> f.world.loaded = false,
+                f -> f.world.chunksReady = false);
+        for (var invalidate : invalidators) {
+            var fixture = new Fixture();
+            var storage = fixture.service.clipboards;
+            String id = fixture.pastePreview();
+            assertEquals(256, storage.chargedTransforms());
+            invalidate.accept(fixture);
+            fixture.clock.addAndGet(Duration.ofSeconds(1).toNanos());
+            fixture.service.tick();
+            assertEquals(0, storage.chargedTransforms());
+            assertEquals("worldedit_preview_stale", error(fixture.service.handle(OWNER, EXECUTE, request("plan_id", id))));
+            assertEquals("worldedit_plan_not_found", error(fixture.service.handle("other", EXECUTE, request("plan_id", id))));
+            fixture.world.loaded = true;
+            fixture.world.chunksReady = true;
+            assertNotEquals(id, fixture.pastePreview());
+            fixture.service.shutdown();
+            assertEquals(0, storage.chargedTransforms());
+            assertEquals(0, storage.chargedCells());
+        }
+    }
+
+    @Test void clipboardExpiryAndPreviewTtlFreeAllocationForNewWork() {
+        var fixture = new Fixture();
+        var storage = fixture.service.clipboards;
+        fixture.setClipboard();
+        fixture.clock.set(WorldEditClipboards.LIFETIME.minusSeconds(1).toNanos());
+        String expiredSource = fixture.pastePreview();
+        fixture.clock.addAndGet(Duration.ofSeconds(1).toNanos());
+        fixture.service.tick();
+        assertEquals(0, storage.chargedCells());
+        assertEquals(0, storage.chargedTransforms());
+        assertEquals("worldedit_clipboard_unavailable", error(fixture.service.handle(OWNER, EXECUTE, request("plan_id", expiredSource))));
+        fixture.setClipboard();
+        String expiredPreview = fixture.pastePreview();
+        fixture.clock.addAndGet(Duration.ofSeconds(WorldEditPlanService.PREVIEW_SECONDS).toNanos());
+        fixture.service.tick();
+        assertEquals(0, storage.chargedTransforms());
+        assertEquals("worldedit_plan_not_found", error(fixture.service.handle(OWNER, EXECUTE, request("plan_id", expiredPreview))));
+        assertNotNull(fixture.pastePreview());
+        fixture.service.shutdown();
+        assertEquals(0, storage.chargedCells());
+    }
+
+    @Test void admittedJobKeepsPinsAndRetainedRetryAfterPreviewConsumptionAndSourceExpiry() {
+        var fixture = new Fixture();
+        var storage = fixture.service.clipboards;
+        fixture.setClipboard();
+        fixture.clock.set(WorldEditClipboards.LIFETIME.minusSeconds(1).toNanos());
+        String plan = fixture.pastePreview();
+        var input = request("plan_id", plan);
+        String operation = fixture.service.handle(OWNER, EXECUTE, input).get("operation_id").getAsString();
+        assertEquals("worldedit_plan_consumed", error(fixture.service.handle(OWNER, EXECUTE, request("plan_id", plan))));
+        fixture.service.tick();
+        assertEquals(64, fixture.world.writes);
+        fixture.clock.addAndGet(Duration.ofSeconds(1).toNanos());
+        storage.sweep();
+        assertNull(storage.owned(OWNER, fixture.pasteClipboard));
+        assertEquals(1, storage.chargedCells());
+        assertEquals(256, storage.chargedTransforms());
+        fixture.service.tick();
+        assertEquals(65, fixture.world.writes);
+        assertEquals(0, storage.chargedCells());
+        assertEquals(0, storage.chargedTransforms());
+        fixture.policy++;
+        fixture.clock.addAndGet(Duration.ofSeconds(WorldEditPlanService.PREVIEW_SECONDS).toNanos());
+        assertEquals(operation, fixture.service.handle(OWNER, EXECUTE, input).get("operation_id").getAsString());
+    }
+
+    @Test void queuedStopReleasesTheConsumedPlansReferences() {
+        var fixture = new Fixture();
+        var storage = fixture.service.clipboards;
+        String plan = fixture.pastePreview();
+        String operation = fixture.service.handle(OWNER, EXECUTE, request("plan_id", plan)).get("operation_id").getAsString();
+        fixture.registry.lookup(OWNER, operation, true);
+        fixture.service.tick();
+        fixture.service.tick();
+        assertEquals(0, storage.chargedTransforms());
+        fixture.clock.set(WorldEditClipboards.LIFETIME.toNanos());
+        fixture.service.tick();
+        assertEquals(0, storage.chargedCells());
+        assertEquals(0, fixture.world.writes);
+    }
+
     private static final class FakeTarget implements Target {
         final UUID id = UUID.randomUUID();
         final Map<Point, BlockData> blocks = new HashMap<>();
         boolean loaded = true;
+        boolean chunksReady = true;
         int writes;
 
         @Override public UUID id() { return id; }
         @Override public boolean loaded() { return loaded; }
         @Override public void check(Bounds bounds, Set<Long> chunks) {
-            if (!loaded) throw invalid("Fixture world is unavailable.");
+            if (!loaded || !chunksReady) throw invalid("Fixture world or chunks are unavailable.");
         }
         @Override public BlockData read(Point point) { return loaded ? blocks.getOrDefault(point, AIR) : null; }
     }
@@ -166,6 +253,8 @@ class WorldEditPlanServiceTest {
         Runnable onClose = () -> {};
         long policy;
         String rejectClipboard;
+        String pasteClipboard;
+        Object backendIdentity = this;
 
         Fixture() { this(new FakeTarget(), new AtomicLong()); }
         Fixture(FakeTarget world, AtomicLong clock) {
@@ -176,7 +265,7 @@ class WorldEditPlanServiceTest {
         }
 
         @Override public WorldEditPlanService.Backend backend() {
-            return new WorldEditPlanService.Backend(this, (target, maxBlocks) -> new WorldEditPlanService.Session() {
+            return new WorldEditPlanService.Backend(backendIdentity, (target, maxBlocks) -> new WorldEditPlanService.Session() {
                 @Override public boolean set(Point point, BlockData value) {
                     world.writes++;
                     world.blocks.put(point, value);
@@ -196,10 +285,23 @@ class WorldEditPlanServiceTest {
             }
             var first = new Bounds(FIRST, FIRST.offset(63, 0, 0));
             var second = new Bounds(LAST, LAST);
+            var references = pasteClipboard == null ? List.<WorldEditClipboards.Clip>of() : List.of(clips.apply(pasteClipboard));
             var plan = new WorldEditPlan(world, List.of(new Step(first, (s, p) -> true, (s, p) -> STONE),
-                    new Step(second, (s, p) -> true, (s, p) -> STONE)), first.merge(second), 65, "a".repeat(64));
+                    new Step(second, (s, p) -> true, (s, p) -> STONE)), first.merge(second), 65, "a".repeat(64), references);
             plan.checkLoaded();
             return plan;
+        }
+        void setClipboard() {
+            var blocks = new WorldEditClipboards.Blocks(new WorldEditClipboards.Dimensions(1, 1, 1),
+                    List.of("minecraft:stone"), List.of(0));
+            try (var budget = service.clipboards.reserve(1, 0)) {
+                pasteClipboard = service.clipboards.publish(OWNER, blocks, null, budget).id();
+            }
+        }
+        String pastePreview() {
+            if (pasteClipboard == null) setClipboard();
+            var input = WorldEditPlan.parsePayload("{\"steps\":[{\"type\":\"paste\"}]}");
+            return service.handle(OWNER, PREVIEW, input).get("plan_id").getAsString();
         }
         @Override public BlockData blockData(String canonical) { return canonical.equals("minecraft:air") ? AIR : STONE; }
         JsonObject start() {
