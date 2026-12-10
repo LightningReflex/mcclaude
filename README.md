@@ -14,6 +14,13 @@ own private venv, bundle, hashed dependency lock, and integrity manifest;
 stable bootstrap venv contains no McClaude dependencies. The current user's PATH gains only that bin
 directory, so new shells can run `mcclaude`. Restart the shell after installing.
 
+When upgrading a running installation, McClaude records the authenticated
+daemon and mount state, stages the new release, stops the old daemon, switches
+`current.json`, and starts the new release. It remounts when the previous drive
+was mounted and verifies the daemon's reported release digest. A failed cutover
+restores the old pointer and attempts to restart and remount the old release.
+An incomplete rollback is reported explicitly for manual recovery.
+
 Interactive installation asks **Start daemon and mount at Windows login?** and
 defaults to yes. For scripts, use `install --autostart` or
 `install --no-autostart`; the default without a terminal is yes.
@@ -33,6 +40,19 @@ the installed command, final file cleanup runs just after that command exits;
 `uninstall_pending` reports this handoff. Add `--purge-config`
 to delete saved settings as well. A foreign
 task using McClaude's task name is never replaced or removed.
+
+Installer transactions are recorded in the protected roaming McClaude config
+directory. A crash during integration changes is rolled back on the next
+install or uninstall; a crash during final file cleanup is resumed from an
+owned tombstone. `autostart status` reports pending cleanup. MCP registrations
+are checked against the exact prior owned entry, including command, arguments,
+and environment. A legacy registration is adopted only if it matches the
+saved credentials and a known McClaude bundle. PATH entries present before
+installation remain untouched; duplicate or reordered owned entries require
+manual review. Windows Task Scheduler has no compare-and-delete operation, so
+a same-user task replacement in the final instant after the ownership reread
+remains a residual race; the private random task identity and per-user mutex
+reduce that window.
 
 Windows release locks support 64-bit CPython 3.12, 3.13, and 3.14. To update
 them, use `pip download --no-cache-dir --only-binary=:all:` with

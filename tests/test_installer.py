@@ -56,6 +56,10 @@ class InstallerTests(unittest.TestCase):
                         '[mcp_servers.other]\ncommand = "other"\n'
                         '[mcp_servers.mcclaude]\ntool_timeout_sec = 90\n'
                         '[mcp_servers.mcclaude.env]\nEXTRA = "keep"\n', encoding="utf-8")
+        installer.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (installer.CONFIG_DIR / "mcp-ownership.json").write_text(json.dumps({
+            "codex": tomlkit.parse(path.read_text(encoding="utf-8"))["mcp_servers"]["mcclaude"].unwrap(),
+        }), encoding="utf-8")
         for token in ['first', 'quote"slash\\unicode-é\n']:
             self.assertTrue(self.install(["codex"], token)["codex"]["ok"])
             config = self.read_codex()
@@ -102,6 +106,18 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(all(not result["ok"] for result in results.values()))
         self.assertFalse(self.claude.exists())
         self.assertFalse(self.codex.exists())
+
+    def test_foreign_named_registration_is_never_overwritten(self):
+        foreign = {"mcpServers": {"mcclaude": {"type": "stdio", "command": "foreign.exe",
+                                                "args": ["other.js"], "env": {"USER": "keep"}}}}
+        self.claude.write_text(json.dumps(foreign), encoding="utf-8")
+        js = installer._get_mcp_js_path()
+        js.parent.mkdir(parents=True, exist_ok=True)
+        js.write_text("old bundle", encoding="utf-8")
+        result = self.install(["claude"])
+        self.assertFalse(result["claude"]["ok"])
+        self.assertEqual(json.loads(self.claude.read_text()), foreign)
+        self.assertEqual(js.read_text(encoding="utf-8"), "old bundle")
 
     def test_default_codex_home(self):
         with patch.dict(os.environ, {"CODEX_HOME": ""}):

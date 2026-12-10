@@ -471,6 +471,8 @@ class SettingsScreen(Screen):
             self.query_one("#autostart-check", Checkbox).value = state["enabled"]
             if state.get("code") == "stale_install":
                 label.update("[yellow]Login task needs installation repair.[/yellow]")
+            elif state.get("code") in {"cleanup_pending", "quarantine_cleanup_pending", "recovery_required"}:
+                label.update("[yellow]Installation recovery is pending. Run mcclaude install or uninstall to retry.[/yellow]")
             elif state["enabled"] and (state.get("last_bootstrap") or {}).get("code") in {"relay_unavailable", "relay_timeout"}:
                 label.update("[yellow]Enabled; relay was unavailable at last login. Mount to retry.[/yellow]")
             else:

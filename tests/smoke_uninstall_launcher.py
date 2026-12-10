@@ -21,8 +21,9 @@ with tempfile.TemporaryDirectory(prefix="mcclaude-launcher-proof-") as temporary
     venv.EnvBuilder(with_pip=False).create(root / "bootstrap")
     venv.EnvBuilder(with_pip=False).create(release / "venv")
     (release / "mcclaude.py").write_text(
-        "from pathlib import Path\n"
-        "(Path(__file__).resolve().parents[2] / 'cleanup-pending').write_text('1')\n",
+        "import json\nfrom pathlib import Path\n"
+        "r=Path(__file__).resolve().parents[2]\n"
+        "(r / 'cleanup-pending').write_text(json.dumps({'tombstone':str(r.parent / '.McClaude-removing-fixture'), 'journal':str(r.parent / 'fixture-journal.json')}))\n",
         encoding="utf-8",
     )
     (root / "launcher.py").write_text(wi.LAUNCHER, encoding="utf-8")
@@ -32,7 +33,9 @@ with tempfile.TemporaryDirectory(prefix="mcclaude-launcher-proof-") as temporary
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     assert result.returncode == 0, result.stderr
     deadline = time.monotonic() + 35
-    while root.exists() and time.monotonic() < deadline:
+    tombstone = Path(temporary) / ".McClaude-removing-fixture"
+    while (root.exists() or tombstone.exists()) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not root.exists(), "Deferred cleanup did not remove the disposable installation"
+    assert not tombstone.exists()
     print("PASS installed launcher deferred cleanup removed the release and bootstrap after exit")

@@ -39,6 +39,11 @@ _PROTOCOL = 1
 _MAX_FRAME = 8192
 _LOOPBACK = "127.0.0.1"
 
+
+def _release_digest() -> str | None:
+    value = DAEMON_ENTRY.parent.name
+    return value if len(value) == 64 and all(char in "0123456789abcdef" for char in value) else None
+
 _MOUNT_LABELS = {
     "unmounted": "Drive unmounted",
     "mounted": "Drive {drive} mounted (WebDAV port {dav_port})",
@@ -376,7 +381,7 @@ class ControlServer(socketserver.ThreadingTCPServer):
         if not time.monotonic() < deadline <= time.monotonic() + MOUNT_TIMEOUT + 1:
             raise DaemonError("request_expired", "The McClaude daemon request expired.")
         same_logon = request.get("logon") == self.logon
-        result = {"ok": True, "daemon": "running", "pid": os.getpid()}
+        result = {"ok": True, "daemon": "running", "pid": os.getpid(), "release_digest": _release_digest()}
         if action != "status" and not same_logon:
             raise DaemonError("session_mismatch", "Run this command from the Windows logon session that started McClaude.")
         if not self.operation.acquire(blocking=False):

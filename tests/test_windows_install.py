@@ -19,7 +19,7 @@ from textual.app import App
 from textual.widgets import Checkbox, Static
 
 
-def fake_task(root, *, enabled=True, path=None, description=wi.OWNER):
+def fake_task(root, *, enabled=True, path=None, description=None):
     executable, arguments, working = wi._action(root)
     action = SimpleNamespace(Path=path or executable, Arguments=arguments,
                              WorkingDirectory=working, Type=0)
@@ -27,9 +27,11 @@ def fake_task(root, *, enabled=True, path=None, description=wi.OWNER):
     definition = SimpleNamespace(
         Actions=SimpleNamespace(Count=1, Item=lambda _: action),
         Triggers=SimpleNamespace(Count=1, Item=lambda _: trigger),
-        RegistrationInfo=SimpleNamespace(Description=description),
+        RegistrationInfo=SimpleNamespace(Description=description or wi._task_description(root)),
         Principal=SimpleNamespace(UserId="test-sid", LogonType=3, RunLevel=0),
-        Settings=SimpleNamespace(Hidden=True),
+        Settings=SimpleNamespace(Hidden=True, MultipleInstances=2, ExecutionTimeLimit="PT2M",
+                                 DisallowStartIfOnBatteries=False, StopIfGoingOnBatteries=False,
+                                 StartWhenAvailable=True, RunOnlyIfNetworkAvailable=False),
     )
     return SimpleNamespace(Definition=definition, Enabled=enabled)
 
@@ -60,8 +62,14 @@ class WindowsInstallTests(unittest.TestCase):
         platform = patch.object(wi.sys, "platform", "win32")
         user = patch.object(wi, "_user_id", return_value="test-sid")
         private = patch.object(wi, "private_directory", side_effect=lambda path: path.mkdir(parents=True, exist_ok=True))
+        config_root = patch.object(wi, "CONFIG_DIR", Path(temporary.name) / "config")
+        private_json = patch.object(wi, "write_private_json", side_effect=lambda path, data: wi._atomic_text(path, json.dumps(data)))
+        path_state = patch.object(wi, "_path_snapshot", return_value=("", 2, None))
+        restore_path = patch.object(wi, "_restore_path_snapshot", return_value=None)
+        daemon_state = patch.object(wi, "_daemon_snapshot", return_value={"daemon": "stopped", "mount": "unmounted", "pid": None})
+        no_processes = patch.object(wi, "_active_runtime_processes", return_value=False)
         mutex = patch.object(wi, "_installation_lock", side_effect=nullcontext)
-        for item in (platform, user, private, mutex):
+        for item in (platform, user, private, config_root, private_json, path_state, restore_path, daemon_state, no_processes, mutex):
             item.start()
             self.addCleanup(item.stop)
         home = patch.object(Path, "home", return_value=Path(temporary.name))
@@ -127,6 +135,36 @@ class WindowsInstallTests(unittest.TestCase):
                 wi.autostart(action, root=self.root, scheduler=scheduler)
             self.assertEqual(error.exception.code, "foreign_task")
         self.assertEqual(scheduler.deletes, 0)
+
+    def test_task_replacement_before_delete_is_refused(self):
+        self.installed_files()
+        class RacingScheduler(FakeScheduler):
+            reads = 0
+            def get(self):
+                self.reads += 1
+                if self.reads >= 2:
+                    self.task = fake_task(self_root, description="foreign replacement")
+                return self.task
+        self_root = self.root
+        scheduler = RacingScheduler(fake_task(self.root))
+        with self.assertRaises(wi.InstallFailure) as error:
+            wi.autostart("disable", root=self.root, scheduler=scheduler)
+        self.assertEqual(error.exception.code, "task_changed")
+        self.assertEqual(scheduler.deletes, 0)
+
+    def test_task_replacement_after_delete_is_reported_without_second_delete(self):
+        self.installed_files()
+        class ReplaceAfterDelete(FakeScheduler):
+            def delete(self):
+                self.deletes += 1
+                self.task = fake_task(self_root, description="foreign replacement")
+        self_root = self.root
+        scheduler = ReplaceAfterDelete(fake_task(self.root))
+        with self.assertRaises(wi.InstallFailure) as error:
+            wi.autostart("disable", root=self.root, scheduler=scheduler)
+        self.assertEqual(error.exception.code, "task_changed")
+        self.assertEqual(scheduler.deletes, 1)
+        self.assertEqual(scheduler.task.Definition.RegistrationInfo.Description, "foreign replacement")
 
     def test_changed_install_path_is_foreign_and_stale_release_is_reported(self):
         self.installed_files()
@@ -278,6 +316,36 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertEqual(value["Path"][0], r"C:\Tools;C:\Another")
         self.assertFalse((self.root / "path-owned").exists())
 
+    def test_preexisting_and_duplicate_path_entries_are_preserved(self):
+        value = {"Path": (r"C:\Tools;" + str(self.root / "bin"), 2)}
+        class Key:
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+        registry = SimpleNamespace(
+            HKEY_CURRENT_USER=1, KEY_READ=1, KEY_SET_VALUE=2, REG_EXPAND_SZ=2,
+            OpenKey=lambda *_: Key(), QueryValueEx=lambda _key, name: value[name],
+            SetValueEx=lambda _key, name, _reserved, kind, text: value.update({name: (text, kind)}),
+        )
+        self.root.mkdir()
+        fake_windows = SimpleNamespace(user32=SimpleNamespace(SendMessageTimeoutW=lambda *_: 0))
+        with patch.dict(sys.modules, {"winreg": registry}), patch.object(ctypes, "windll", fake_windows, create=True):
+            wi._user_path(True, self.root / "bin")
+            self.assertEqual(json.loads((self.root / "path-owned").read_text())["phase"], "preexisting")
+            wi._user_path(False, self.root / "bin")
+            self.assertEqual(value["Path"][0], r"C:\Tools;" + str(self.root / "bin"))
+            wi._user_path(True, self.root / "bin")
+            value["Path"] = (r"C:\Tools", 2)
+            wi._user_path(True, self.root / "bin")
+            self.assertEqual(json.loads((self.root / "path-owned").read_text())["phase"], "owned")
+            wi._user_path(False, self.root / "bin")
+            value["Path"] = (r"C:\Tools", 2)
+            wi._user_path(True, self.root / "bin")
+            value["Path"] = (str(self.root / "bin") + ";" + value["Path"][0], 2)
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._user_path(False, self.root / "bin")
+            self.assertEqual(error.exception.code, "path_ambiguous")
+            self.assertEqual(value["Path"][0].count(str(self.root / "bin")), 2)
+
     def test_upgrade_phase_failures_preserve_active_release(self):
         phases = ("venv", "verify", "registration", "task", "path", "pointer")
         for phase in phases:
@@ -302,10 +370,10 @@ class WindowsInstallTests(unittest.TestCase):
                     if phase == "verify" and path.name.startswith(".stage-"):
                         return False
                     return verify(path, version, **kwargs)
-                def registration_fault():
+                def registration_fault(path):
                     if phase == "registration":
                         raise wi.InstallFailure("registration_failed", "test")
-                    return register()
+                    return register(path)
                 def task_fault(action, **kwargs):
                     if phase == "task" and action == "enable":
                         raise wi.InstallFailure("scheduler_unavailable", "test")
@@ -341,11 +409,11 @@ class WindowsInstallTests(unittest.TestCase):
                                 manage_path=False, create_environment=False)
             (self.root / "releases" / first["version"] / "mcclaude.py").write_text("corrupt")
             self.bundle.write_text("print('test')\n", encoding="utf-8")
-            with self.assertRaises(wi.InstallFailure) as error:
-                wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
-                           manage_path=False, create_environment=False)
-        self.assertEqual(error.exception.code, "release_corrupt")
-        self.assertEqual(json.loads((self.root / "current.json").read_text())["version"], second["version"])
+            repaired = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                  manage_path=False, create_environment=False)
+        self.assertEqual(repaired["version"], first["version"])
+        self.assertEqual((self.root / "releases" / first["version"] / "mcclaude.py").read_bytes(), self.bundle.read_bytes())
+        self.assertFalse(any(path.name.startswith(".quarantine-") for path in (self.root / "releases").iterdir()))
 
     def test_existing_dependency_or_manifest_corruption_is_detected(self):
         scheduler = FakeScheduler()
@@ -428,12 +496,142 @@ class WindowsInstallTests(unittest.TestCase):
             with self.assertRaises(wi.InstallFailure):
                 wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
         self.assertTrue(wi._installed_release(self.root))
+
+    def test_running_mounted_daemon_cutover_and_rollback(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            old = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                             manage_path=False, create_environment=False)
+        snapshot = {"daemon": "running", "mount": "mounted", "release_digest": old["version"], "pid": 101}
+        self.bundle.write_text("print('candidate')\n", encoding="utf-8")
+        calls = []
+        def start(root, version, prior):
+            calls.append(("start", version, prior["mount"]))
+            return {"daemon": "running", "release_digest": version, "mount": "mounted"}
+        with patch.object(wi, "load_config", return_value={}), \
+             patch.object(wi, "_daemon_snapshot", return_value=snapshot), \
+             patch.object(wi, "_stop_daemon", side_effect=lambda prior: calls.append(("stop", prior["release_digest"]))), \
+             patch.object(wi, "_start_release_daemon", side_effect=start):
+            new = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                             manage_path=False, create_environment=False)
+        self.assertEqual(calls, [("stop", old["version"]), ("start", new["version"], "mounted")])
+        self.assertEqual(new["daemon_release"], new["version"])
+        self.assertTrue((self.root / "releases" / old["version"]).exists())
+        self.bundle.write_text("print('failing candidate')\n", encoding="utf-8")
+        failed_snapshot = {**snapshot, "release_digest": new["version"]}
+        with patch.object(wi, "load_config", return_value={}), \
+             patch.object(wi, "_daemon_snapshot", return_value=failed_snapshot), \
+             patch.object(wi, "_stop_daemon", return_value=None), \
+             patch.object(wi, "_start_release_daemon", side_effect=wi.InstallFailure("daemon_cutover_failed", "test")), \
+             patch.object(wi, "_restore_daemon", return_value=None) as restore:
+            with self.assertRaises(wi.InstallFailure):
+                wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                           manage_path=False, create_environment=False)
+        restore.assert_called_once()
+        self.assertEqual(json.loads((self.root / "current.json").read_text())["version"], new["version"])
+
+    def test_running_daemon_failure_phases_restore_old_pointer_and_daemon(self):
+        for phase in ("stop", "pointer", "start", "remount", "verify"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "McClaude"
+                scheduler = FakeScheduler()
+                with patch.object(wi, "load_config", return_value={}):
+                    old = wi.install(enable_autostart=False, root=root, scheduler=scheduler,
+                                     manage_path=False, create_environment=False)
+                before = {"daemon": "running", "mount": "mounted", "release_digest": old["version"], "pid": 101}
+                self.bundle.write_text(f"print('{phase}')\n", encoding="utf-8")
+                write = wi._atomic_text
+                def pointer(path, text):
+                    if phase == "pointer" and Path(path).name == "current.json":
+                        raise wi.InstallFailure("pointer_failed", "test")
+                    return write(path, text)
+                def cutover(_root, _digest, _prior):
+                    if phase in {"start", "remount", "verify"}:
+                        raise wi.InstallFailure("daemon_cutover_failed", phase)
+                    return {"daemon": "running", "release_digest": _digest, "mount": "mounted"}
+                def stop(_prior):
+                    if phase == "stop":
+                        raise wi.InstallFailure("daemon_stop_failed", "test")
+                with patch.object(wi, "load_config", return_value={}), \
+                     patch.object(wi, "_daemon_snapshot", return_value=before), \
+                     patch.object(wi, "_stop_daemon", side_effect=stop), \
+                     patch.object(wi, "_start_release_daemon", side_effect=cutover), \
+                     patch.object(wi, "_restore_daemon", return_value=None) as restore, \
+                     patch.object(wi, "_atomic_text", side_effect=pointer):
+                    with self.assertRaises(wi.InstallFailure):
+                        wi.install(enable_autostart=False, root=root, scheduler=scheduler,
+                                   manage_path=False, create_environment=False)
+                restore.assert_called_once()
+                self.assertEqual(json.loads((root / "current.json").read_text())["version"], old["version"])
+                self.assertEqual(len([item for item in (root / "releases").iterdir() if item.is_dir()]), 1)
+
+    def test_release_daemon_requires_digest_and_restored_mount(self):
+        version = "b" * 64
+        before = {"daemon": "running", "mount": "mounted"}
+        def wrong_digest(_root, _version, action):
+            if action == "status":
+                return {"daemon": "running", "release_digest": "wrong", "mount": "mounted"}
+            return {"ok": True}
+        with patch.object(wi, "_daemon_command", side_effect=wrong_digest):
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._start_release_daemon(self.root, version, before)
+            self.assertEqual(error.exception.code, "daemon_identity_failed")
+        def missing_mount(_root, _version, action):
+            if action == "status":
+                return {"daemon": "running", "release_digest": version, "mount": "unmounted"}
+            return {"ok": True}
+        with patch.object(wi, "_daemon_command", side_effect=missing_mount):
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._start_release_daemon(self.root, version, before)
+            self.assertEqual(error.exception.code, "mount_restore_failed")
+
+    def test_failed_uninstall_restores_running_mounted_daemon(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            installed = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                   manage_path=False, create_environment=False)
+        snapshot = {"daemon": "running", "mount": "mounted", "release_digest": installed["version"], "pid": 101}
+        def remove(root, *, dry_run=False):
+            if not dry_run:
+                raise wi.InstallFailure("registration_failed", "test")
+        with patch.object(wi, "_daemon_snapshot", return_value=snapshot), \
+             patch.object(wi, "_active_runtime_processes", return_value=False), \
+             patch.object(wi, "_remove_owned_registrations", side_effect=remove), \
+             patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}), \
+             patch.object(wi, "_restore_daemon", return_value=None) as restore:
+            with self.assertRaises(wi.InstallFailure):
+                wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
+        restore.assert_called_once_with(self.root, installed["version"], snapshot)
+        self.assertEqual(json.loads((self.root / "current.json").read_text())["version"], installed["version"])
         with patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}), \
              patch.object(wi, "_active_runtime_processes", return_value=True):
             with self.assertRaises(wi.InstallFailure) as error:
                 wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
         self.assertEqual(error.exception.code, "runtime_active")
         self.assertTrue(wi._installed_release(self.root))
+
+    def test_uninstall_rename_failure_restores_running_session(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            installed = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                   manage_path=False, create_environment=False)
+        snapshot = {"daemon": "running", "mount": "mounted", "release_digest": installed["version"], "pid": 101}
+        rename = Path.rename
+        def fail_root_rename(path, target):
+            if path == self.root:
+                raise PermissionError("locked root")
+            return rename(path, target)
+        with patch.object(wi, "_daemon_snapshot", return_value=snapshot), \
+             patch.object(wi, "_active_runtime_processes", return_value=False), \
+             patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}), \
+             patch.object(wi, "_restore_daemon", return_value=None) as restore, \
+             patch.object(Path, "rename", fail_root_rename):
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
+        self.assertEqual(error.exception.code, "uninstall_failed")
+        restore.assert_called_once_with(self.root, installed["version"], snapshot)
+        self.assertTrue(self.root.exists())
+        self.assertFalse(wi._journal_path().exists())
 
     def test_task_readback_failure_rolls_back_candidate(self):
         class BadReadback(FakeScheduler):
@@ -463,6 +661,24 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertIsNotNone(scheduler.task)
         self.assertFalse(scheduler.task.Enabled)
 
+    def test_failed_upgrade_restores_legacy_task_identity(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                       manage_path=False, create_environment=False)
+        (self.root / "install-id.json").unlink()
+        (self.root / "task-fingerprint.json").unlink()
+        scheduler.task = fake_task(self.root, enabled=True, description=wi.OWNER)
+        self.bundle.write_text("print('new')\n", encoding="utf-8")
+        with patch.object(wi, "load_config", return_value={}), \
+             patch.object(wi, "_user_path", side_effect=lambda add, _path: (_ for _ in ()).throw(OSError("path failure")) if add else None):
+            with self.assertRaises(wi.InstallFailure):
+                wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                           manage_path=True, create_environment=False)
+        self.assertEqual(wi._task_snapshot(scheduler.task)["description"], wi.OWNER)
+        self.assertTrue(scheduler.task.Enabled)
+        self.assertFalse((self.root / "install-id.json").exists())
+
     def test_uninstall_file_removal_reports_partial_state(self):
         scheduler = FakeScheduler()
         with patch.object(wi, "load_config", return_value={}):
@@ -470,7 +686,7 @@ class WindowsInstallTests(unittest.TestCase):
                        manage_path=False, create_environment=False)
         original_remove = wi.shutil.rmtree
         def fail_remove(path, *args, **kwargs):
-            if Path(path) == self.root:
+            if Path(path).name.startswith(".McClaude-removing-"):
                 raise PermissionError("active file")
             return original_remove(path, *args, **kwargs)
         with patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}), \
@@ -478,8 +694,67 @@ class WindowsInstallTests(unittest.TestCase):
              patch.object(wi.shutil, "rmtree", side_effect=fail_remove):
             with self.assertRaises(wi.InstallFailure) as error:
                 wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)
-        self.assertEqual(error.exception.code, "uninstall_partial")
+        self.assertEqual(error.exception.code, "cleanup_pending")
+        self.assertFalse(self.root.exists())
+        with patch.object(wi, "_active_runtime_processes", return_value=False):
+            self.assertEqual(wi.uninstall(root=self.root, scheduler=scheduler, manage_path=False)["code"], "already_uninstalled")
+        self.assertFalse(any(path.name.startswith(".McClaude-removing-") for path in self.root.parent.iterdir()))
+
+    def test_prepared_install_crash_restores_pointer_and_removes_candidate(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            old = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                             manage_path=False, create_environment=False)
+        original = (self.root / "current.json").read_bytes()
+        candidate = "a" * 64
+        (self.root / "releases" / candidate).mkdir()
+        (self.root / "current.json").write_text(json.dumps({"version": candidate}), encoding="utf-8")
+        wi._save_journal({"operation": "install", "phase": "prepared", "root": str(self.root.resolve()),
+                          "old_version": old["version"], "candidate": candidate, "stage": None,
+                          "task": {"installed": False, "enabled": False},
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None,
+                          "files": wi._file_snapshot_json({self.root / "current.json": original})})
+        wi._recover_pending(self.root, scheduler)
+        self.assertEqual((self.root / "current.json").read_bytes(), original)
+        self.assertFalse((self.root / "releases" / candidate).exists())
+        self.assertFalse(wi._journal_path().exists())
+
+    def test_prepared_quarantine_crash_restores_inactive_directory(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            old = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                             manage_path=False, create_environment=False)
+            self.bundle.write_text("print('new')\n", encoding="utf-8")
+            active = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                manage_path=False, create_environment=False)
+        source = self.root / "releases" / old["version"]
+        quarantine = self.root / "releases" / (".quarantine-" + old["version"] + "-fixture")
+        source.rename(quarantine)
+        current = (self.root / "current.json").read_bytes()
+        wi._save_journal({"operation": "install", "phase": "prepared", "root": str(self.root.resolve()),
+                          "old_version": active["version"], "candidate": old["version"], "stage": None,
+                          "quarantine": str(quarantine), "task": {"installed": False, "enabled": False},
+                          "daemon": {"daemon": "stopped", "mount": "unmounted"}, "path": None,
+                          "files": wi._file_snapshot_json({self.root / "current.json": current})})
+        wi._recover_pending(self.root, scheduler)
+        self.assertTrue(source.is_dir())
+        self.assertFalse(quarantine.exists())
+
+    def test_install_resumes_partial_uninstall_tombstone(self):
+        scheduler = FakeScheduler()
+        with patch.object(wi, "load_config", return_value={}):
+            wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                       manage_path=False, create_environment=False)
+            tombstone = self.root.parent / ".McClaude-removing-fixture"
+            self.root.rename(tombstone)
+            wi._save_journal({"operation": "uninstall", "phase": "cleanup", "root": str(self.root.resolve()),
+                              "tombstone": str(tombstone)})
+            repaired = wi.install(enable_autostart=False, root=self.root, scheduler=scheduler,
+                                  manage_path=False, create_environment=False)
+        self.assertTrue(repaired["ok"])
         self.assertTrue(self.root.exists())
+        self.assertFalse(tombstone.exists())
+        self.assertFalse(wi._journal_path().exists())
 
     def test_login_failure_has_bounded_no_secret_diagnostic(self):
         with patch.object(wi, "load_config", return_value={"token": "secret"}):
@@ -497,6 +772,25 @@ class WindowsInstallTests(unittest.TestCase):
         with patch.object(wi, "load_config", return_value={}), \
              patch("daemon.daemon_mount", side_effect=DaemonError("relay_unavailable", "secret url")):
             self.assertEqual(wi.login_bootstrap(), {"ok": False, "code": "relay_unavailable"})
+
+    def test_legacy_mcp_adoption_requires_full_known_identity(self):
+        import installer
+        config = {"api_url": "https://relay.example", "token": "test-secret"}
+        js = self.root.parent / "config" / "mcp-server.mjs"
+        js.parent.mkdir()
+        js.write_text("// known bundle\n", encoding="utf-8")
+        entry = {"type": "stdio", "command": "C:/node.exe", "args": [str(js)],
+                 "env": {"MCCLAUDE_URL": config["api_url"], "MCCLAUDE_TOKEN": config["token"]}}
+        claude = self.root.parent / ".claude.json"
+        claude.write_text(json.dumps({"mcpServers": {"mcclaude": entry}}), encoding="utf-8")
+        with patch.object(installer, "_get_mcp_js_path", return_value=js), \
+             patch.object(wi, "_known_js_hashes", return_value={wi._sha(js)}):
+            self.assertEqual(wi._owned_registrations(self.root, config, ["claude"]), {})
+            entry["command"] = "foreign.exe"
+            claude.write_text(json.dumps({"mcpServers": {"mcclaude": entry}}), encoding="utf-8")
+            with self.assertRaises(wi.InstallFailure) as error:
+                wi._owned_registrations(self.root, config, ["claude"])
+            self.assertEqual(error.exception.code, "foreign_registration")
 
 
 class SettingsAutostartTests(unittest.IsolatedAsyncioTestCase):

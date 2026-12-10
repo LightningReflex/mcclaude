@@ -1,0 +1,1 @@
+tests/run_wsl_isolated.sh text eol=lf
