@@ -28,6 +28,7 @@ import {
   worldEditOperation,
 } from "./api.js";
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
+import { worldEditSteps } from "./worldedit-schemas.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -463,15 +464,6 @@ server.tool(
 );
 
 const editServer = z.uuid().describe("Server ID from list_servers");
-const coordinate = z.tuple([z.int(), z.int(), z.int()]).describe("Absolute [x, y, z] block coordinates");
-const editBounds = z.strictObject({ min: coordinate, max: coordinate });
-const node = z.record(z.string(), z.unknown()).describe(
-  "Structured node with a type. Use block, weighted, simplex, linear_2d, linear_3d, existing, conditional, offset, spread or surface_spread for patterns. Use material, air, solid, surface, all, any or not for masks. See mounted guidance for fields.",
-);
-const editSteps = z.array(z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("set"), bounds: editBounds, pattern: node }),
-  z.strictObject({ type: z.literal("replace"), bounds: editBounds, mask: node, pattern: node }),
-])).min(1).max(8);
 const editStart = {
   server: editServer,
   idempotency_key: z.uuid().describe("Fresh UUID for this action. Reuse it with identical parameters if the reply is lost"),
@@ -481,7 +473,7 @@ const editStart = {
 server.tool(
   "worldedit_preview_plan",
   "Validate explicit cuboid set/replace steps in loaded chunks and get an expiring plan ID and upper bound. Preview does not sample or modify blocks.",
-  { server: editServer, world_id: z.uuid().describe("Loaded World UUID from get_server_capabilities"), steps: editSteps },
+  { server: editServer, world_id: z.uuid().describe("Loaded World UUID from get_server_capabilities"), steps: worldEditSteps },
   async ({ server, world_id, steps }, { signal }) => handleWorldEditOperation(
     server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps }, signal),
 );

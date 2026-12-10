@@ -25,9 +25,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
-record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.Bounds bounds,
+record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps, WorldEditPlan.Bounds bounds,
                      int visits, String digest) {
-    static final int MAX_AXIS = 128;
+    static final int MAX_AXIS = 64;
     static final int MAX_VOLUME = 32_768;
     static final int MAX_CHUNKS = 64;
     static final int MAX_STEPS = 8;
@@ -92,11 +92,29 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
     }
 
     record Step(Bounds bounds, Mask mask, Brush pattern) {}
-    record Sample(World world, Bounds bounds) {
-        BlockData read(Point p) {
-            if (!bounds.contains(p)) return null;
-            var block = world.getBlockAt(p.x, p.y, p.z);
+    interface Target {
+        UUID id();
+        boolean loaded();
+        void check(Bounds bounds, Set<Long> chunks);
+        BlockData read(Point point);
+    }
+
+    record BukkitTarget(World world) implements Target {
+        @Override public UUID id() { return world.getUID(); }
+        @Override public boolean loaded() { return Bukkit.getWorld(id()) == world; }
+        @Override public void check(Bounds bounds, Set<Long> chunks) { bounds.check(world, chunks); }
+        @Override public BlockData read(Point point) {
+            if (!loaded() || !world.isChunkLoaded(point.x >> 4, point.z >> 4)
+                    || point.y < world.getMinHeight() || point.y >= world.getMaxHeight()
+                    || !insideBorder(world, point)) return null;
+            var block = world.getBlockAt(point.x, point.y, point.z);
             return block.getState(false) instanceof TileState ? null : block.getBlockData();
+        }
+    }
+
+    record Sample(Target world, Bounds bounds) {
+        BlockData read(Point p) {
+            return bounds.contains(p) ? world.read(p) : null;
         }
     }
 
@@ -150,13 +168,13 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
             if (work > MAX_WORK) throw invalid("Plan exceeds the pattern work limit.");
             steps.add(new Step(bounds, mask, pattern));
         }
-        return new WorldEditPlan(world, List.copyOf(steps), all, (int) visits, hash(input));
+        return new WorldEditPlan(new BukkitTarget(world), List.copyOf(steps), all, (int) visits, hash(input));
     }
 
     void checkLoaded() {
-        if (Bukkit.getWorld(world.getUID()) != world) throw invalid("Preview world was unloaded or replaced.");
+        if (!world.loaded()) throw invalid("Preview world was unloaded or replaced.");
         var chunks = new HashSet<Long>();
-        for (var step : steps) step.bounds.check(world, chunks);
+        for (var step : steps) world.check(step.bounds, chunks);
     }
 
     static boolean insideBorder(World world, Point p) {
@@ -169,7 +187,7 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
         var min = point(region.get("min"), 30_000_000);
         var max = point(region.get("max"), 30_000_000);
         if (!axis(min.x, max.x) || !axis(min.y, max.y) || !axis(min.z, max.z)) {
-            throw invalid("Cuboid coordinates must be ordered with each axis at most 128 blocks.");
+            throw invalid("Cuboid coordinates must be ordered with each axis at most " + MAX_AXIS + " blocks.");
         }
         return new Bounds(min, max);
     }
@@ -197,7 +215,7 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
                     return state != null && materials.contains(state.getMaterial());
                 };
             }
-            case "air", "solid", "surface" -> {
+            case "air", "existing", "solid", "surface" -> {
                 fields(node, "type");
                 String type = string(node, "type");
                 if (type.equals("surface")) budget.cost += 6;
@@ -206,9 +224,28 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
                     if (state == null) return false;
                     return switch (type) {
                         case "air" -> state.getMaterial().isAir();
+                        case "existing" -> !state.getMaterial().isAir();
                         case "solid" -> state.getMaterial().isSolid();
                         default -> surface(sample, point);
                     };
+                };
+            }
+            case "y_range" -> {
+                fields(node, "type", "min_y", "max_y");
+                int min = integer(node.get("min_y"), -30_000_000, 30_000_000);
+                int max = integer(node.get("max_y"), min, 30_000_000);
+                yield (sample, point) -> point.y >= min && point.y <= max;
+            }
+            case "simplex_threshold" -> {
+                fields(node, "type", "scale", "seed", "min", "max");
+                int scale = integer(node.get("scale"), 1, 128);
+                int seed = integer(node.get("seed"), Integer.MIN_VALUE, Integer.MAX_VALUE);
+                int min = integer(node.get("min"), -1000, 1000);
+                int max = integer(node.get("max"), min, 1000);
+                budget.cost += 10;
+                yield (sample, point) -> {
+                    double noise = noise(point, scale, seed) * 1000;
+                    return noise >= min && noise <= max;
                 };
             }
             case "not" -> {
@@ -282,11 +319,16 @@ record WorldEditPlan(World world, List<WorldEditPlan.Step> steps, WorldEditPlan.
         var palette = new Palette(List.copyOf(blocks), weights, sum);
         return switch (type) {
             case "simplex" -> (sample, p) -> palette.fraction(
-                    (WorldEditNoise.simplex(p.x / (double) scale, p.y / (double) scale, p.z / (double) scale, seed) + 1) / 2);
+                    (noise(p, scale, seed) + 1) / 2);
             case "weighted" -> (sample, p) -> palette.at(Math.floorMod(WorldEditNoise.hash(p.x, p.y, p.z, seed), palette.total));
             case "linear_2d" -> (sample, p) -> palette.at(Math.floorMod(p.x + p.z, palette.total));
             default -> (sample, p) -> palette.at(Math.floorMod(p.x + p.y + p.z, palette.total));
         };
+    }
+
+    private static double noise(Point p, int scale, int seed) {
+        return Math.clamp(WorldEditNoise.simplex(p.x / (double) scale, p.y / (double) scale, p.z / (double) scale, seed),
+                -1.0, 1.0);
     }
 
     private static final List<Point> DIRECTIONS = List.of(new Point(1, 0, 0), new Point(-1, 0, 0),

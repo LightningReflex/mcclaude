@@ -183,12 +183,18 @@ public final class WorldEditOperations {
         }
         describeGroup(worldEdit, "patterns", canEdit, unavailableReason, "block", "weighted", "existing", "simplex",
                 "linear_2d", "linear_3d", "conditional", "offset", "spread", "surface_spread");
-        describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "solid", "surface", "not", "all", "any");
+        describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "existing", "solid", "surface",
+                "y_range", "simplex_threshold", "not", "all", "any");
+        var unsupportedMasks = new com.google.gson.JsonArray();
+        unsupportedMasks.add("block_state");
+        unsupportedMasks.add("conditional");
+        worldEdit.getAsJsonObject("masks").add("unsupported_nodes", unsupportedMasks);
         var history = worldEdit.getAsJsonObject("history");
         history.addProperty("available", canEdit);
         history.addProperty("reason", canEdit ? null : unavailableReason);
         history.addProperty("max_records", WorldEditPlanService.HISTORY_LIMIT);
         history.addProperty("max_blocks", WorldEditPlanService.HISTORY_BLOCKS);
+        history.addProperty("retention_seconds", WorldEditPlanService.HISTORY_RETENTION.toSeconds());
     }
 
     private static void describeGroup(JsonObject worldEdit, String group, boolean canEdit, String unavailableReason,
@@ -206,7 +212,7 @@ public final class WorldEditOperations {
     public void runBatches() { plans.tick(); }
 
     public void shutdown() {
-        operations.close();
         if (plans != null) plans.shutdown();
+        else operations.close();
     }
 }

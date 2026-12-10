@@ -1,0 +1,210 @@
+package com.mcclaude.plugin.handlers;
+
+import com.google.gson.JsonObject;
+import org.bukkit.block.data.BlockData;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static com.mcclaude.plugin.handlers.WorldEditOperations.*;
+import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorldEditPlanServiceTest {
+    private static final String OWNER = "installation-a";
+    private static final BlockData AIR = block("minecraft:air");
+    private static final BlockData STONE = block("minecraft:stone");
+    private static final Point FIRST = new Point(0, 100, 0);
+    private static final Point LAST = new Point(64, 100, 0);
+
+    @Test void uncertainCloseBlocksNewServicesAndPluginClassloaders() throws Exception {
+        var fixture = new Fixture();
+        var replacement = new Fixture(fixture.world, fixture.clock);
+        fixture.onClose = () -> {
+            assertEquals("worldedit_quiescence_unknown", error(replacement.start()));
+            throw new IllegalStateException("fixture refuses close");
+        };
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick();
+        var snapshot = fixture.status(id);
+        assertEquals("outcome_uncertain", snapshot.get("state").getAsString());
+        assertFalse(snapshot.get("quiesced").getAsBoolean());
+        assertTrue(snapshot.get("changed_blocks").isJsonNull());
+        assertFalse(snapshot.get("history_available").getAsBoolean());
+        assertEquals("session_close_unconfirmed", snapshot.get("detail").getAsString());
+        assertEquals(1, fixture.registry.activeCount());
+        assertEquals(64, fixture.world.writes);
+        fixture.registry.lookup(OWNER, id, true);
+        fixture.clock.set(Duration.ofMinutes(31).toNanos());
+        fixture.policy++;
+        assertEquals("worldedit_quiescence_unknown", error(fixture.start()));
+        fixture.service.shutdown();
+        assertEquals(1, fixture.registry.activeCount());
+        assertEquals("worldedit_quiescence_unknown", error(replacement.start()));
+        assertEquals("worldedit_operation_epoch_unavailable", error(replacement.status(id)));
+        assertEquals(0, replacement.registry.activeCount());
+
+        URL classes = WorldEditProcessInterlock.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var loader = new URLClassLoader(new URL[]{classes}, ClassLoader.getPlatformClassLoader())) {
+            var reloaded = Class.forName(WorldEditProcessInterlock.class.getName(), true, loader);
+            assertNotSame(WorldEditProcessInterlock.class, reloaded);
+            var acquire = reloaded.getDeclaredMethod("acquire", UUID.class);
+            acquire.setAccessible(true);
+            assertNull(acquire.invoke(null, fixture.world.id()));
+        }
+    }
+
+    @Test void reentrantDisableKeepsReservationUntilCloseActuallyReturns() {
+        var fixture = new Fixture();
+        var replacement = new Fixture(fixture.world, fixture.clock);
+        fixture.onClose = () -> {
+            fixture.service.shutdown();
+            assertEquals("worldedit_quiescence_unknown", error(replacement.start()));
+            assertEquals(1, fixture.registry.activeCount());
+        };
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick();
+        assertEquals(0, fixture.registry.activeCount());
+        var snapshot = fixture.status(id);
+        assertEquals("cancelled", snapshot.get("state").getAsString());
+        assertTrue(snapshot.get("quiesced").getAsBoolean());
+        assertEquals(64, snapshot.get("changed_blocks").getAsInt());
+        assertFalse(snapshot.get("history_available").getAsBoolean());
+        assertTrue(replacement.start().get("success").getAsBoolean());
+        replacement.service.shutdown();
+    }
+
+    @Test void invalidationBetweenBatchesKeepsOnlyTheVerifiedPartialUndo() {
+        var fixture = new Fixture();
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick();
+        fixture.world.loaded = false;
+        fixture.service.tick();
+        assertEquals(64, fixture.world.writes);
+        assertSame(AIR, fixture.world.blocks.getOrDefault(LAST, AIR));
+        var partial = fixture.status(id);
+        assertEquals("failed", partial.get("state").getAsString());
+        assertEquals("prerequisites_changed", partial.get("detail").getAsString());
+        assertTrue(partial.get("quiesced").getAsBoolean());
+        assertTrue(partial.get("history_available").getAsBoolean());
+        assertEquals(64, partial.get("changed_blocks").getAsInt());
+        assertEquals(0, fixture.registry.activeCount());
+        assertEquals("worldedit_plan_invalid", error(fixture.undo(id)));
+        fixture.world.loaded = true; // Deterministic prerequisite restoration, not a Bukkit unload/reload.
+        String inverse = fixture.undo(id).get("operation_id").getAsString();
+        fixture.complete();
+        assertEquals(64, fixture.status(inverse).get("changed_blocks").getAsInt());
+        assertSame(AIR, fixture.world.read(FIRST));
+        assertEquals(0, fixture.registry.activeCount());
+    }
+
+    @Test void historyOutlivesStatusAndExpiresAtThirtyMinutes() {
+        var fixture = new Fixture();
+        String first = fixture.start().get("operation_id").getAsString();
+        fixture.complete();
+        fixture.clock.set(Duration.ofMinutes(15).plusSeconds(1).toNanos());
+        assertEquals("worldedit_operation_not_found", error(fixture.status(first)));
+        assertTrue(fixture.service.historyAvailable(first));
+        assertEquals("worldedit_history_unavailable", error(fixture.service.handle("other", UNDO, request("operation_id", first))));
+        String undone = fixture.undo(first).get("operation_id").getAsString();
+        fixture.complete();
+        assertEquals(65, fixture.status(undone).get("changed_blocks").getAsInt());
+        assertFalse(fixture.service.historyAvailable(first));
+
+        long finishedAt = fixture.clock.get();
+        fixture.clock.set(finishedAt + Duration.ofMinutes(30).minusNanos(1).toNanos());
+        assertTrue(fixture.service.historyAvailable(undone));
+        fixture.clock.incrementAndGet();
+        assertFalse(fixture.service.historyAvailable(undone));
+        assertEquals("worldedit_history_unavailable", error(fixture.service.handle(OWNER, REDO, request("operation_id", undone))));
+    }
+
+    private static final class FakeTarget implements Target {
+        final UUID id = UUID.randomUUID();
+        final Map<Point, BlockData> blocks = new HashMap<>();
+        boolean loaded = true;
+        int writes;
+
+        @Override public UUID id() { return id; }
+        @Override public boolean loaded() { return loaded; }
+        @Override public void check(Bounds bounds, Set<Long> chunks) {
+            if (!loaded) throw invalid("Fixture world is unavailable.");
+        }
+        @Override public BlockData read(Point point) { return loaded ? blocks.getOrDefault(point, AIR) : null; }
+    }
+
+    private static final class Fixture implements WorldEditPlanService.Environment {
+        final FakeTarget world;
+        final AtomicLong clock;
+        final WorldEditOperationRegistry registry;
+        final WorldEditPlanService service;
+        Runnable onClose = () -> {};
+        long policy;
+
+        Fixture() { this(new FakeTarget(), new AtomicLong()); }
+        Fixture(FakeTarget world, AtomicLong clock) {
+            this.world = world;
+            this.clock = clock;
+            registry = new WorldEditOperationRegistry(clock::get, 256, WorldEditOperationRegistry.RETENTION);
+            service = new WorldEditPlanService(this, registry, clock::get);
+        }
+
+        @Override public WorldEditPlanService.Backend backend() {
+            return new WorldEditPlanService.Backend(this, (target, maxBlocks) -> new WorldEditPlanService.Session() {
+                @Override public boolean set(Point point, BlockData value) {
+                    world.writes++;
+                    world.blocks.put(point, value);
+                    return true;
+                }
+                @Override public void close() { onClose.run(); }
+            }, null);
+        }
+        @Override public long policy() { return policy; }
+        @Override public int maxVolume() { return MAX_VOLUME; }
+        @Override public int maxConcurrent() { return 1; }
+        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume) {
+            var first = new Bounds(FIRST, FIRST.offset(63, 0, 0));
+            var second = new Bounds(LAST, LAST);
+            var plan = new WorldEditPlan(world, List.of(new Step(first, (s, p) -> true, (s, p) -> STONE),
+                    new Step(second, (s, p) -> true, (s, p) -> STONE)), first.merge(second), 65, "a".repeat(64));
+            plan.checkLoaded();
+            return plan;
+        }
+        @Override public BlockData blockData(String canonical) { return canonical.equals("minecraft:air") ? AIR : STONE; }
+        JsonObject start() {
+            var preview = service.handle(OWNER, PREVIEW, new JsonObject());
+            return service.handle(OWNER, EXECUTE, request("plan_id", preview.get("plan_id").getAsString()));
+        }
+        JsonObject undo(String id) { return service.handle(OWNER, UNDO, request("operation_id", id)); }
+        JsonObject status(String id) { return result(registry.lookup(OWNER, id, false), service.historyAvailable(id)); }
+        void complete() { for (int i = 0; i < 6; i++) service.tick(); }
+    }
+
+    private static BlockData block(String name) {
+        return (BlockData) Proxy.newProxyInstance(BlockData.class.getClassLoader(), new Class<?>[]{BlockData.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAsString", "toString" -> name;
+                    case "equals" -> proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static JsonObject request(String field, String id) {
+        var request = new JsonObject();
+        request.addProperty(field, id);
+        request.addProperty("timeout_ms", 30_000);
+        request.addProperty("idempotency_key", UUID.randomUUID().toString());
+        return request;
+    }
+    private static String error(JsonObject result) { return result.getAsJsonObject("error").get("code").getAsString(); }
+}

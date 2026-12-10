@@ -5,10 +5,7 @@ import com.mcclaude.plugin.McClaudePlugin;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
 import com.sk89q.worldedit.math.BlockVector3;
 import org.bukkit.Bukkit;
-import org.bukkit.World;
-import org.bukkit.block.TileState;
 import org.bukkit.block.data.BlockData;
-import org.bukkit.plugin.Plugin;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -19,8 +16,8 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 import static com.mcclaude.plugin.handlers.WorldEditOperationRegistry.Evidence.*;
 import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
@@ -29,35 +26,80 @@ import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
 final class WorldEditPlanService {
     static final int PREVIEW_LIMIT = 32;
     static final int PREVIEW_SECONDS = 120;
-    static final int HISTORY_LIMIT = 16;
+    static final int HISTORY_LIMIT = 20;
     static final int HISTORY_BLOCKS = 65_536;
+    static final Duration HISTORY_RETENTION = Duration.ofMinutes(30);
     static final int BATCH = 64;
     static final int DEFAULT_TIMEOUT = 30_000;
     static final int MAX_TIMEOUT = 120_000;
 
-    private record Preview(String owner, WorldEditPlan plan, Plugin backend, long policy, long expires) {}
+    private record Preview(String owner, WorldEditPlan plan, Object backend, long policy, long expires) {}
     private record Change(Point point, String before, String after) {}
     private record Candidate(Point point, String before, BlockData target) {}
-    private record History(String owner, World world, String action, String digest,
+    private record History(String owner, Target world, String action, String digest,
                            List<Change> changes, long captured) {}
 
-    private final McClaudePlugin plugin;
+    interface Session extends AutoCloseable {
+        boolean set(Point point, BlockData target) throws Exception;
+        @Override void close();
+    }
+
+    @FunctionalInterface interface Editor { Session begin(Target world, int maxBlocks); }
+    record Backend(Object identity, Editor editor, String unavailableReason) {}
+    interface Environment {
+        Backend backend();
+        long policy();
+        int maxVolume();
+        int maxConcurrent();
+        WorldEditPlan prepare(JsonObject input, int maxVolume);
+        BlockData blockData(String canonical);
+    }
+
+    private record BukkitEnvironment(McClaudePlugin plugin) implements Environment {
+        @Override public Backend backend() {
+            var access = WorldEditAccess.inspect(plugin, plugin.getWorldEditInventory());
+            return new Backend(access.backend(), access.canEdit() ? (world, maxBlocks) -> {
+                var session = access.adapter().begin(((BukkitTarget) world).world(), maxBlocks);
+                return new Session() {
+                    @Override public boolean set(Point point, BlockData target) throws Exception {
+                        return session.setBlock(BlockVector3.at(point.x(), point.y(), point.z()), BukkitAdapter.adapt(target));
+                    }
+                    @Override public void close() { session.close(); }
+                };
+            } : null, access.editUnavailableReason());
+        }
+        @Override public long policy() { return plugin.getWorldEditPolicyRevision(); }
+        @Override public int maxVolume() { return plugin.getWorldEditMaxOperationVolume(); }
+        @Override public int maxConcurrent() { return plugin.getWorldEditMaxConcurrentOperations(); }
+        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume) { return parse(input, maxVolume); }
+        @Override public BlockData blockData(String canonical) { return Bukkit.createBlockData(canonical); }
+    }
+
+    private final Environment environment;
+    private final LongSupplier clock;
     private final WorldEditOperationRegistry registry;
     private final Map<String, Preview> previews = new HashMap<>();
     private final Map<String, History> history = new LinkedHashMap<>();
-    private volatile Set<String> historyIds = Set.of();
+    private volatile Map<String, Long> historyExpirations = Map.of();
     private final Map<UUID, Job> jobs = new LinkedHashMap<>();
-    private final Set<UUID> uncertainWorlds = new java.util.HashSet<>();
     private int historyBlocks;
+    private boolean ticking;
+    private boolean stopping;
 
     WorldEditPlanService(McClaudePlugin plugin, WorldEditOperationRegistry registry) {
-        this.plugin = plugin;
-        this.registry = registry;
+        this(new BukkitEnvironment(plugin), registry, System::nanoTime);
     }
 
-    int maxVolume() { return Math.min(MAX_VOLUME, plugin.getWorldEditMaxOperationVolume()); }
+    WorldEditPlanService(Environment environment, WorldEditOperationRegistry registry, LongSupplier clock) {
+        this.environment = environment;
+        this.registry = registry;
+        this.clock = clock;
+    }
+
+    int maxVolume() { return Math.min(MAX_VOLUME, environment.maxVolume()); }
 
     JsonObject handle(String owner, String type, JsonObject input) {
+        if (stopping) return ToolResponse.error("worldedit_backend_unavailable", "The edit service is stopping.");
         try {
             if (type.equals(WorldEditOperations.PREVIEW)) return preview(owner, input);
             return admit(owner, type, input);
@@ -69,17 +111,17 @@ final class WorldEditPlanService {
     }
 
     private JsonObject preview(String owner, JsonObject input) {
-        var access = access();
-        if (!access.canEdit()) return unavailable(access);
+        var access = environment.backend();
+        if (access.editor == null) return unavailable(access);
         cleanup();
         if (previews.size() >= PREVIEW_LIMIT) return busy();
-        WorldEditPlan plan = parse(input, maxVolume());
+        WorldEditPlan plan = environment.prepare(input, maxVolume());
         String id = registry.epoch() + "." + UUID.randomUUID();
-        previews.put(id, new Preview(owner, plan, access.backend(), plugin.getWorldEditPolicyRevision(),
-                System.nanoTime() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
+        previews.put(id, new Preview(owner, plan, access.identity, environment.policy(),
+                clock.getAsLong() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
         var result = success();
         result.addProperty("plan_id", id);
-        result.addProperty("world_id", plan.world().getUID().toString());
+        result.addProperty("world_id", plan.world().id().toString());
         result.add("bounds", plan.bounds().json());
         result.addProperty("max_block_visits", plan.visits());
         result.addProperty("world_snapshot", false);
@@ -108,18 +150,18 @@ final class WorldEditPlanService {
         if (retry != null) return admission(retry);
 
         cleanup();
-        var access = access();
-        if (!access.canEdit()) return unavailable(access);
+        var access = environment.backend();
+        if (access.editor == null) return unavailable(access);
         WorldEditPlan plan = null;
         History prior = null;
-        World world;
+        Target world;
         String digest;
         if (execute) {
             var preview = previews.get(ref);
             if (preview == null || !preview.owner.equals(owner)) {
                 return ToolResponse.error("worldedit_plan_not_found", "Preview is unavailable for this installation.");
             }
-            if (preview.backend != access.backend() || preview.policy != plugin.getWorldEditPolicyRevision()) {
+            if (preview.backend != access.identity || preview.policy != environment.policy()) {
                 return ToolResponse.error("worldedit_preview_stale", "Editor prerequisites changed. Preview the plan again.");
             }
             plan = preview.plan;
@@ -135,22 +177,36 @@ final class WorldEditPlanService {
             }
             world = prior.world;
             if (prior.changes.size() > maxVolume()) throw invalid("History exceeds the current block visit limit.");
-            if (Bukkit.getWorld(world.getUID()) != world) throw invalid("History world was unloaded or replaced.");
+            if (!world.loaded()) throw invalid("History world was unloaded or replaced.");
             digest = prior.digest;
         }
-        UUID worldId = world.getUID();
-        if (uncertainWorlds.contains(worldId)) {
-            return ToolResponse.error("worldedit_quiescence_unknown", "A prior session could not be verified closed. Restart before editing this world.");
-        }
+        UUID worldId = world.id();
         if (jobs.containsKey(worldId)) return busy();
-        long policy = plugin.getWorldEditPolicyRevision();
-        var admitted = registry.admit(owner, key,
-                WorldEditOperationAuth.digest(reference + "\n" + worldId + "\n" + policy + "\n" + digest),
-                reference, timeout, plugin.getWorldEditMaxConcurrentOperations());
-        if (admitted.lease() != null) {
-            jobs.put(worldId, new Job(owner, type, ref, admitted, world, access.backend(), policy, plan, prior));
+        WorldEditProcessInterlock.Reservation reservation;
+        try {
+            reservation = WorldEditProcessInterlock.acquire(worldId);
+        } catch (IllegalStateException ex) {
+            return ToolResponse.error("worldedit_interlock_unavailable", "The server-process session interlock could not be acquired.");
         }
-        return admission(admitted);
+        if (reservation == null) {
+            return ToolResponse.error("worldedit_quiescence_unknown",
+                    "The server process still holds a session reservation for this world or is at its reservation limit. "
+                    + "Wait for active work to quiesce. If closure remains unconfirmed, restart the server process.");
+        }
+        boolean transferred = false;
+        try {
+            long policy = environment.policy();
+            var admitted = registry.admit(owner, key,
+                    WorldEditOperationAuth.digest(reference + "\n" + worldId + "\n" + policy + "\n" + digest),
+                    reference, timeout, environment.maxConcurrent());
+            if (admitted.lease() != null) {
+                jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior));
+                transferred = true;
+            }
+            return admission(admitted);
+        } finally {
+            if (!transferred) reservation.release();
+        }
     }
 
     private JsonObject admission(WorldEditOperationRegistry.Admission admission) {
@@ -161,41 +217,60 @@ final class WorldEditPlanService {
                 historyAvailable(admission.operation().operationId()));
     }
 
-    boolean historyAvailable(String id) { return historyIds.contains(id); }
+    boolean historyAvailable(String id) {
+        Long expiry = historyExpirations.get(id);
+        return expiry != null && clock.getAsLong() - expiry < 0;
+    }
 
     void tick() {
-        cleanup();
-        var iterator = jobs.values().iterator();
-        while (iterator.hasNext()) {
-            if (iterator.next().advance()) iterator.remove();
+        if (stopping || ticking) return;
+        ticking = true;
+        try {
+            cleanup();
+            var iterator = jobs.values().iterator();
+            while (!stopping && iterator.hasNext()) {
+                if (iterator.next().advance()) iterator.remove();
+            }
+        } finally {
+            ticking = false;
+            if (stopping) drain();
         }
     }
 
     void shutdown() {
+        stopping = true;
+        registry.close();
+        // A backend hook may disable this plugin on the same thread while a session is open.
+        // The current tick owns closure and settlement until that stack unwinds.
+        if (!ticking) drain();
+    }
+
+    private void drain() {
         for (var job : jobs.values()) {
             if (job.claimed) job.finish(STOPPED, "plugin_disabled");
+            else job.reservation.release();
         }
         jobs.clear();
         previews.clear();
         history.clear();
-        historyIds = Set.of();
+        historyExpirations = Map.of();
         historyBlocks = 0;
     }
 
     private void cleanup() {
-        long now = System.nanoTime();
+        long now = clock.getAsLong();
         previews.values().removeIf(preview -> now - preview.expires >= 0);
         var iterator = history.values().iterator();
         boolean changed = false;
         while (iterator.hasNext()) {
             var record = iterator.next();
-            if (now - record.captured >= WorldEditOperationRegistry.RETENTION.toNanos()) {
+            if (now - record.captured >= HISTORY_RETENTION.toNanos()) {
                 historyBlocks -= record.changes.size();
                 iterator.remove();
                 changed = true;
             }
         }
-        if (changed) historyIds = Set.copyOf(history.keySet());
+        if (changed) publishHistory();
     }
 
     private void retain(String id, History record) {
@@ -207,13 +282,24 @@ final class WorldEditPlanService {
         }
         history.put(id, record);
         historyBlocks += record.changes.size();
-        historyIds = Set.copyOf(history.keySet());
+        publishHistory();
     }
 
-    private WorldEditAccess access() { return WorldEditAccess.inspect(plugin, plugin.getWorldEditInventory()); }
+    private void publishHistory() {
+        var expirations = new HashMap<String, Long>();
+        history.forEach((id, record) -> expirations.put(id, record.captured + HISTORY_RETENTION.toNanos()));
+        historyExpirations = Map.copyOf(expirations);
+    }
 
-    private static JsonObject unavailable(WorldEditAccess access) {
-        return ToolResponse.error(access.editUnavailableReason(),
+    private void discardHistory(String id) {
+        var removed = history.remove(id);
+        if (removed == null) return;
+        historyBlocks -= removed.changes.size();
+        publishHistory();
+    }
+
+    private static JsonObject unavailable(Backend access) {
+        return ToolResponse.error(access.unavailableReason,
                 "A verified WorldEdit backend is required.");
     }
 
@@ -230,8 +316,9 @@ final class WorldEditPlanService {
         final String referenceId;
         final WorldEditOperationRegistry.Lease lease;
         final String id;
-        final World world;
-        final Plugin backend;
+        final WorldEditProcessInterlock.Reservation reservation;
+        final Target world;
+        final Object backend;
         final long policy;
         final WorldEditPlan plan;
         final History inverse;
@@ -242,14 +329,17 @@ final class WorldEditPlanService {
         int preflight;
         boolean claimed;
         boolean historyVerified = true;
+        String unconfirmed;
 
-        Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission, World world,
-            Plugin backend, long policy, WorldEditPlan plan, History inverse) {
+        Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission,
+            WorldEditProcessInterlock.Reservation reservation, Target world, Object backend,
+            long policy, WorldEditPlan plan, History inverse) {
             this.owner = owner;
             this.action = action;
             this.referenceId = referenceId;
             this.lease = admission.lease();
             this.id = admission.operation().operationId();
+            this.reservation = reservation;
             this.world = world;
             this.backend = backend;
             this.policy = policy;
@@ -258,15 +348,19 @@ final class WorldEditPlanService {
         }
 
         boolean advance() {
+            if (unconfirmed != null) return true;
             if (!claimed) {
-                if (!lease.claim()) return true;
+                if (!lease.claim()) {
+                    reservation.release();
+                    return true;
+                }
                 claimed = true;
             }
             if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
             try {
-                var access = access();
-                if (!access.canEdit() || access.backend() != backend || plugin.getWorldEditPolicyRevision() != policy
-                        || Bukkit.getWorld(world.getUID()) != world) {
+                var access = environment.backend();
+                if (access.editor == null || access.identity != backend || environment.policy() != policy
+                        || !world.loaded()) {
                     return finish(FAILED, "prerequisites_changed");
                 }
                 if (inverse != null && preflight < inverse.changes.size()) {
@@ -277,7 +371,8 @@ final class WorldEditPlanService {
                 var candidates = new ArrayList<Candidate>(BATCH);
                 boolean done = plan != null ? collectPlan(candidates) : collectInverse(candidates);
                 if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
-                if (!candidates.isEmpty() && !apply(access.adapter(), candidates)) return true;
+                if (!candidates.isEmpty() && !apply(access.editor, candidates)) return true;
+                if (stopping) return finish(STOPPED, "plugin_disabled");
                 return done && finish(COMPLETED, null);
             } catch (HistoryConflict ex) {
                 return finish(FAILED, "history_conflict");
@@ -313,38 +408,39 @@ final class WorldEditPlanService {
             while (cursor < end) {
                 var change = inverse.changes.get(cursor++);
                 verifyExpected(change);
-                candidates.add(new Candidate(change.point, change.after, Bukkit.createBlockData(change.before)));
+                candidates.add(new Candidate(change.point, change.after, environment.blockData(change.before)));
             }
             return cursor >= inverse.changes.size();
         }
 
         private void verifyExpected(Change change) {
-            var data = read(change.point);
+            var data = world.read(change.point);
             if (data == null || !data.getAsString().equals(change.after)) throw new HistoryConflict();
         }
 
-        private BlockData read(Point point) {
-            if (!world.isChunkLoaded(point.x() >> 4, point.z() >> 4)
-                    || point.y() < world.getMinHeight() || point.y() >= world.getMaxHeight()
-                    || !insideBorder(world, point)) return null;
-            var block = world.getBlockAt(point.x(), point.y(), point.z());
-            return block.getState(false) instanceof TileState ? null : block.getBlockData();
-        }
-
-        private boolean apply(WorldEditAdapter adapter, List<Candidate> candidates) {
-            var session = adapter.begin(world, candidates.size());
+        private boolean apply(Editor editor, List<Candidate> candidates) {
+            Session session = null;
+            unconfirmed = "session_open_unconfirmed";
+            try {
+                session = editor.begin(world, candidates.size());
+            } finally {
+                if (session == null) lease.markUncertain(unconfirmed);
+            }
+            if (session == null) return false;
+            unconfirmed = "session_close_unconfirmed";
             int attempted = 0;
             boolean placementFailed = false;
             try {
                 for (var row : candidates) {
+                    if (stopping) break;
                     var point = row.point;
-                    var now = read(point);
+                    var now = world.read(point);
                     if (now == null || !now.getAsString().equals(row.before)) {
                         placementFailed = true;
                         break;
                     }
                     attempted++;
-                    if (!session.setBlock(BlockVector3.at(point.x(), point.y(), point.z()), BukkitAdapter.adapt(row.target))) {
+                    if (!session.set(point, row.target)) {
                         placementFailed = true;
                         break;
                     }
@@ -354,17 +450,22 @@ final class WorldEditPlanService {
             } finally {
                 try {
                     session.close();
+                    unconfirmed = null;
                 } catch (RuntimeException | LinkageError e) {
-                    historyVerified = false;
-                    uncertainWorlds.add(world.getUID());
-                    lease.markUncertain("session_close_unconfirmed");
+                    // No supported completion evidence is available after this exception.
+                } finally {
+                    if (unconfirmed != null) {
+                        historyVerified = false;
+                        if (inverse != null) discardHistory(referenceId);
+                        lease.markUncertain(unconfirmed);
+                    }
                 }
             }
-            if (uncertainWorlds.contains(world.getUID())) return false;
+            if (unconfirmed != null) return false;
             try {
                 for (int i = 0; i < attempted; i++) {
                     var row = candidates.get(i);
-                    var after = read(row.point);
+                    var after = world.read(row.point);
                     if (after == null) {
                         historyVerified = false;
                         continue;
@@ -400,16 +501,18 @@ final class WorldEditPlanService {
         }
 
         boolean finish(WorldEditOperationRegistry.Evidence evidence, String detail) {
+            if (unconfirmed != null) {
+                lease.markUncertain(unconfirmed);
+                return true;
+            }
             if (inverse != null && (!changes.isEmpty() || !historyVerified)) {
-                var removed = history.remove(referenceId);
-                if (removed != null) historyBlocks -= removed.changes.size();
-                historyIds = Set.copyOf(history.keySet());
+                discardHistory(referenceId);
             }
             if (historyVerified && !changes.isEmpty()) {
                 String digest = HexFormat.of().formatHex(historyDigest.digest());
-                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), System.nanoTime()));
+                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong()));
             }
-            lease.settle(evidence, historyVerified ? changes.size() : -1, detail);
+            if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail)) reservation.release();
             return true;
         }
     }

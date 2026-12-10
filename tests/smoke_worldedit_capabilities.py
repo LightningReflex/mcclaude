@@ -1,4 +1,4 @@
-"""Read-only capability matrix on disposable Purpur/Paper instances (requires --accept-eula)."""
+"""WorldEdit capability and edit matrix on disposable servers (requires --accept-eula)."""
 
 import argparse
 import json
@@ -73,12 +73,12 @@ def check_plans(mcp, world_id, identity):
     command("setblock 1 110 0 orange_wool")
     command("setblock 2 110 0 blue_wool")
     command("setblock 0 110 16 orange_concrete")
-    palette = [{"block": block(material)["block"], "weight": 1}
-               for material in ("white_concrete", "white_wool")]
+    orange_palette = [{"block": block(material)["block"], "weight": 1}
+                      for material in ("orange_concrete", "orange_wool")]
     mixed = [{"type": "replace", "bounds": bounds([0, 110, 0], [31, 110, 15]),
               "mask": {"type": "material", "materials": ["minecraft:orange_concrete",
                         "minecraft:orange_concrete_powder", "minecraft:orange_wool"]},
-              "pattern": {"type": "simplex", "scale": 15, "seed": 7, "entries": palette}}]
+              "pattern": {"type": "simplex", "scale": 15, "seed": 7, "entries": orange_palette}}]
     plan = preview(mixed)
     assert plan["max_block_visits"] == 512 and not plan["world_snapshot"], plan
     check_block(0, 110, 0, "orange_concrete_powder")
@@ -92,29 +92,32 @@ def check_plans(mcp, world_id, identity):
     mcp.tool(start_tool, error="worldedit_idempotency_mismatch", plan_id=plan["plan_id"],
              idempotency_key=key, timeout_ms=1000)
     applied = finished(retry)
-    assert applied["state"] == "completed" and applied["changed_blocks"] == 511 and applied["history_available"], applied
-    check_block(0, 110, 0, "orange_concrete_powder", False)
-    check_block(1, 110, 0, "orange_wool", False)
-    # Both palette entries must appear. Any test position from the initial region remains in bounds.
+    changed = applied["changed_blocks"]
+    assert applied["state"] == "completed" and changed == 293 and applied["history_available"], applied
+    # Check each sample against an actual palette entry rather than inferring it from a failed wool test.
     seen = set()
-    for x, z in ((3, 0), (8, 0), (14, 0), (22, 0), (30, 0), (6, 8), (14, 13), (28, 12)):
-        seen.add("wool" if "Test passed" in command(f"execute if block {x} 110 {z} white_wool") else "concrete")
-    assert seen == {"wool", "concrete"}, seen
+    for x, z in ((0, 0), (1, 0), (3, 0), (8, 0), (14, 0), (22, 0), (30, 0), (6, 8), (14, 13), (28, 12)):
+        if "Test passed" in command(f"execute if block {x} 110 {z} orange_wool"):
+            seen.add("orange_wool")
+        else:
+            check_block(x, 110, z, "orange_concrete")
+            seen.add("orange_concrete")
+    assert seen == {"orange_wool", "orange_concrete"}, seen
     check_block(2, 110, 0, "blue_wool")
     check_block(0, 110, 16, "orange_concrete")
 
     as_other_installation("worldedit_undo_operation", "worldedit_history_unavailable",
                           operation_id=applied["operation_id"], idempotency_key=str(uuid4()))
     undo = inverse("worldedit_undo_operation", applied)
-    assert undo["state"] == "completed" and undo["changed_blocks"] == 511, undo
+    assert undo["state"] == "completed" and undo["changed_blocks"] == changed, undo
     check_block(0, 110, 0, "orange_concrete_powder")
     check_block(1, 110, 0, "orange_wool")
     redone = inverse("worldedit_redo_operation", undo)
-    assert redone["state"] == "completed" and redone["changed_blocks"] == 511, redone
-    command("setblock 31 110 15 gold_block")
+    assert redone["state"] == "completed" and redone["changed_blocks"] == changed, redone
+    command("setblock 0 110 0 gold_block")
     rejected = inverse("worldedit_undo_operation", redone)
     assert rejected["state"] == "failed" and rejected["detail"] == "history_conflict" and rejected["changed_blocks"] == 0, rejected
-    check_block(31, 110, 15, "gold_block")
+    check_block(0, 110, 0, "gold_block")
 
     axial = [{"type": "set", "bounds": bounds([0, 111, 0], [1, 111, 1]),
               "pattern": block("oak_log", axis="x")}]
@@ -127,7 +130,7 @@ def check_plans(mcp, world_id, identity):
     axial[0]["pattern"] = block("command_block")
     mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
     axial[0]["pattern"] = block("stone")
-    axial[0]["bounds"] = bounds([0, 112, 0], [128, 112, 0])
+    axial[0]["bounds"] = bounds([0, 112, 0], [64, 112, 0])
     mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
     axial[0]["bounds"] = bounds([0, 320, 0], [0, 320, 0])
     mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=axial)
@@ -157,7 +160,28 @@ def check_plans(mcp, world_id, identity):
     def set_step(a, b, pattern):
         return {"type": "set", "bounds": bounds(a, b), "pattern": pattern}
 
+    command("fill 0 145 0 31 146 15 stone")
+    command("setblock 0 146 0 air")
+    mask_plan = [{"type": "replace", "bounds": bounds([0, 145, 0], [31, 146, 15]),
+                  "mask": {"type": "all", "masks": [{"type": "y_range", "min_y": 146, "max_y": 146},
+                            {"type": "existing"}, {"type": "simplex_threshold", "scale": 15, "seed": 7,
+                                                  "min": -1000, "max": 0}]},
+                  "pattern": block("yellow_wool")}]
+    masked = finished(execute(preview(mask_plan)))
+    assert masked["state"] == "completed" and 0 < masked["changed_blocks"] < 511, masked
+    check_block(0, 145, 0, "stone")
+    check_block(0, 146, 0, "air")
+    command("setblock 0 147 0 stone")
+    existing_mask = [{"type": "replace", "bounds": bounds([0, 147, 0], [1, 147, 0]),
+                      "mask": {"type": "existing"}, "pattern": block("pink_wool")}]
+    occupied = finished(execute(preview(existing_mask)))
+    assert occupied["state"] == "completed" and occupied["changed_blocks"] == 1, occupied
+    check_block(0, 147, 0, "pink_wool")
+    check_block(1, 147, 0, "air")
+
     command("fill 0 133 0 2 133 0 stone")
+    palette = [{"block": block(material)["block"], "weight": 1}
+               for material in ("white_concrete", "white_wool")]
     transforms = [
         set_step([0, 130, 0], [2, 130, 0], {"type": "linear_2d", "entries": palette}),
         set_step([0, 131, 0], [2, 131, 0], {"type": "linear_3d", "entries": palette}),
@@ -183,12 +207,14 @@ def check_plans(mcp, world_id, identity):
     check_block(3, 133, 0, "air")
 
     first = None
-    for x in range(17):
+    for x in range(21):
         point = [x, 140, 0]
         result = finished(execute(preview([set_step(point, point, block("stone"))])))
         assert result["history_available"], result
         if first is None:
             first = result["operation_id"]
+        if x == 19:
+            assert mcp.tool(status_tool, operation_id=first)["history_available"]
     retired = mcp.tool(status_tool, operation_id=first)
     assert retired["state"] == "completed" and not retired["history_available"], retired
     print("disposable plan preview, exact placement, simplex, undo/redo and conflicts passed")
@@ -267,6 +293,10 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
             assert (we["unavailable_reason"], we["implementation"]) == expected, we
             assert capabilities["schema_version"] == 2, capabilities
             assert we["operation_registry"]["identity_protocol"] == 1
+            assert we["resource_limits"]["max_axis"] == 64
+            assert we["history"]["max_records"] == 20
+            assert we["history"]["retention_seconds"] == 1800
+            assert we["operation_registry"]["retention_seconds"] == 900
             assert we["operation_registry"]["start_available"] == (name in {"fawe", "worldedit"})
             epoch = we["operation_registry"]["epoch"]
             unregistered = f"{epoch}.{uuid4()}"

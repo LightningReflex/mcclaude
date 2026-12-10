@@ -63,7 +63,7 @@ _WORLDEDIT_EXAMPLE = (
     '`{"type":"replace","bounds":{"min":[0,110,0],"max":[31,110,15]},'
     '"mask":{"type":"material","materials":["minecraft:orange_concrete","minecraft:orange_concrete_powder","minecraft:orange_wool"]},'
     '"pattern":{"type":"simplex","scale":15,"seed":7,"entries":['
-    '{"block":{"id":"minecraft:white_concrete"},"weight":1},{"block":{"id":"minecraft:white_wool"},"weight":1}]}}`'
+    '{"block":{"id":"minecraft:orange_concrete"},"weight":1},{"block":{"id":"minecraft:orange_wool"},"weight":1}]}}`'
 )
 _WORLDEDIT_NODES = (
     "Patterns: `block` takes `{block:{id,properties?}}`; palette nodes take `entries:[{block,weight}]`. "
@@ -71,7 +71,9 @@ _WORLDEDIT_NODES = (
     "`linear_2d` and `linear_3d` use the palette as a coordinate cycle. `existing` has no other fields. "
     "`offset` takes `offset:[dx,dy,dz]` and `pattern`; `spread` and `surface_spread` take `radius`, `seed`, and `pattern`. "
     "`conditional` takes `mask`, `then`, and `else`. Masks: `material` takes `materials`; `all` and `any` take `masks`; "
-    "`not` takes `mask`; `air`, `solid`, and `surface` have no other fields."
+    "`not` takes `mask`; `air`, `existing`, `solid`, and `surface` have no other fields. "
+    "`y_range` takes inclusive `min_y` and `max_y`. `simplex_threshold` takes `scale`, `seed`, "
+    "and inclusive `min` and `max` from -1000 to 1000."
 )
 
 
@@ -277,7 +279,7 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
         note_lines.append("- **Vault** is installed — economy/permissions/chat API bridge. Used by other plugins for economy access (balance, pay, etc.).")
 
     # General notes (always included)
-    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` toggle defaults to true. Use `worldedit_preview_plan` with a loaded world UUID and inclusive cuboid coordinates. Preview validates the plan without sampling block contents. Submit `worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. On a lost reply reuse that key with the same arguments. Follow `worldedit_operation_status`; a stop request does not undo changes. Undo uses an edit or redo operation ID; redo uses the undo operation ID. Selection, schematics, geometry, terrain, and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` toggle defaults to true. Use `worldedit_preview_plan` with a loaded world UUID and inclusive cuboid coordinates, at most 64 blocks per axis. Preview validates the plan without sampling block contents. Submit `worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. On a lost reply reuse that key with the same arguments. Follow `worldedit_operation_status`; a stop request does not undo changes. Undo uses an edit or redo operation ID; redo uses the undo operation ID. Keep the ID since retained history can outlast the status record. Selection, schematics, geometry, terrain, and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
     note_lines.append(_WORLDEDIT_EXAMPLE)
     note_lines.append(_WORLDEDIT_NODES)
     note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
