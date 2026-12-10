@@ -9,6 +9,7 @@ import tempfile
 import time
 import sys
 import unittest
+import tomlkit
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1133,6 +1134,95 @@ class WindowsInstallTests(unittest.TestCase):
             with self.assertRaises(wi.InstallFailure) as error:
                 wi._owned_registrations(self.root, config, ["claude"])
             self.assertEqual(error.exception.code, "foreign_registration")
+
+    def test_legacy_codex_enabled_is_narrowly_adopted_and_fully_owned(self):
+        import installer
+        config = {"api_url": "https://relay.example", "token": "test-secret",
+                  "agents": ["codex"], "codex_home": str(self.root.parent / "codex")}
+        js = wi.CONFIG_DIR / "mcp-server.mjs"
+        js.parent.mkdir(parents=True, exist_ok=True)
+        js.write_text("// known bundle\n", encoding="utf-8")
+        node = self.root.parent / "node.exe"
+        node.touch()
+        codex = Path(config["codex_home"]) / "config.toml"
+        codex.parent.mkdir()
+        entry = {"command": str(node), "args": [str(js)],
+                 "env": {"MCCLAUDE_URL": config["api_url"], "MCCLAUDE_TOKEN": config["token"]}}
+        def write_entry(value):
+            codex.write_text(tomlkit.dumps({"mcp_servers": {"mcclaude": value}}), encoding="utf-8")
+        with patch.object(installer, "CONFIG_DIR", wi.CONFIG_DIR), \
+             patch.object(installer, "private_directory", side_effect=lambda path: path.mkdir(parents=True, exist_ok=True)), \
+             patch.object(installer, "write_private_json", side_effect=lambda path, data: wi._atomic_text(path, json.dumps(data))), \
+             patch.object(installer, "_get_mcp_js_path", return_value=js), \
+             patch.object(wi, "_known_js_hashes", return_value={wi._sha(js)}), \
+             patch.object(wi.shutil, "which", return_value=str(node)), \
+             patch.object(wi, "load_config", return_value=config), \
+             patch.object(installer.install_mcp_server, "_embedded_js", "// known bundle\n", create=True):
+            for value, code in (({**entry, "enabled": True}, None),
+                                ({**entry, "enabled": False}, "registration_disabled"),
+                                ({**entry, "enabled": "true"}, "foreign_registration"),
+                                ({**entry, "enabled": 1}, "foreign_registration"),
+                                ({**entry, "enabled": True, "other": "keep"}, "foreign_registration")):
+                write_entry(value)
+                if code is None:
+                    self.assertEqual(wi._owned_registrations(self.root, config, ["codex"]), {})
+                else:
+                    with self.assertRaises(wi.InstallFailure) as error:
+                        wi._owned_registrations(self.root, config, ["codex"])
+                    self.assertEqual(error.exception.code, code)
+            write_entry({**entry, "enabled": True})
+            result = wi.install(enable_autostart=False, root=self.root, scheduler=FakeScheduler(),
+                                manage_path=False, create_environment=False)
+            self.assertTrue(result["ok"])
+            owned = json.loads((wi.CONFIG_DIR / "mcp-ownership.json").read_text(encoding="utf-8"))["codex"]
+            self.assertEqual(owned["enabled"], True)
+            self.assertEqual(owned, wi._registration_entry("codex", config))
+            changed = {**owned, "enabled": False}
+            write_entry(changed)
+            with patch("daemon.daemon_stop") as stop:
+                with self.assertRaises(wi.InstallFailure) as error:
+                    wi.uninstall(root=self.root, scheduler=FakeScheduler(), manage_path=False)
+                self.assertEqual(error.exception.code, "foreign_registration")
+                stop.assert_not_called()
+            write_entry(owned)
+            with patch("daemon.daemon_stop", return_value={"daemon": "stopped", "mount": "unmounted"}):
+                removed = wi.uninstall(root=self.root, scheduler=FakeScheduler(), manage_path=False)
+            self.assertTrue(removed["ok"])
+            self.assertIsNone(wi._registration_entry("codex", config))
+
+    def test_codex_enabled_adoption_rolls_back_exact_registration(self):
+        import installer
+        config = {"api_url": "https://relay.example", "token": "test-secret",
+                  "agents": ["codex"], "codex_home": str(self.root.parent / "codex")}
+        js = wi.CONFIG_DIR / "mcp-server.mjs"
+        js.parent.mkdir(parents=True, exist_ok=True)
+        js.write_text("// known bundle\n", encoding="utf-8")
+        node = self.root.parent / "node.exe"
+        node.touch()
+        codex = Path(config["codex_home"]) / "config.toml"
+        codex.parent.mkdir()
+        entry = {"command": str(node), "args": [str(js)], "enabled": True,
+                 "env": {"MCCLAUDE_URL": config["api_url"], "MCCLAUDE_TOKEN": config["token"]}}
+        codex.write_text(tomlkit.dumps({"mcp_servers": {"mcclaude": entry}}), encoding="utf-8")
+        previous = codex.read_bytes()
+        def path_failure(add, _path):
+            if add:
+                raise OSError("fixture PATH failure")
+        with patch.object(installer, "CONFIG_DIR", wi.CONFIG_DIR), \
+             patch.object(installer, "private_directory", side_effect=lambda path: path.mkdir(parents=True, exist_ok=True)), \
+             patch.object(installer, "write_private_json", side_effect=lambda path, data: wi._atomic_text(path, json.dumps(data))), \
+             patch.object(installer, "_get_mcp_js_path", return_value=js), \
+             patch.object(wi, "_known_js_hashes", return_value={wi._sha(js)}), \
+             patch.object(wi.shutil, "which", return_value=str(node)), \
+             patch.object(wi, "load_config", return_value=config), \
+             patch.object(installer.install_mcp_server, "_embedded_js", "// known bundle\n", create=True), \
+             patch.object(wi, "_user_path", side_effect=path_failure):
+            with self.assertRaises(wi.InstallFailure):
+                wi.install(enable_autostart=False, root=self.root, scheduler=FakeScheduler(),
+                           manage_path=True, create_environment=False)
+        self.assertEqual(codex.read_bytes(), previous)
+        self.assertFalse((wi.CONFIG_DIR / "mcp-ownership.json").exists())
+        self.assertFalse((self.root / "current.json").exists())
 
 
 class SettingsAutostartTests(unittest.IsolatedAsyncioTestCase):

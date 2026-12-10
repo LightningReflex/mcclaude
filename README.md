@@ -55,7 +55,11 @@ Previously existing inactive releases remain available after rollback.
 are checked against the exact prior owned entry, including command, arguments,
 and environment. A legacy registration is adopted only if it matches the
 saved credentials, a known McClaude bundle, and the current canonical Node
-executable. PATH entries present before
+executable. Codex's optional `enabled = true` is accepted and recorded as part
+of that exact registration; `enabled = false` requires you to enable the entry
+explicitly in Codex before adoption. Later changes to `enabled`, command,
+arguments, or environment cause install and uninstall to refuse that entry.
+PATH entries present before
 installation remain untouched; duplicate or reordered owned entries require
 manual review. Windows Task Scheduler has no compare-and-delete operation, so
 a same-user task replacement in the final instant after the ownership reread

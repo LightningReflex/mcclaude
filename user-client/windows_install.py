@@ -770,7 +770,10 @@ def _legacy_registration_owned(agent: str, entry: dict, config: dict, root: Path
         return False
     if agent == "claude":
         return set(entry) == {"type", "command", "args", "env"} and entry.get("type") == "stdio"
-    return "url" not in entry and set(entry) <= {"command", "args", "env"}
+    if "enabled" in entry and type(entry["enabled"]) is not bool:
+        return False
+    return ("url" not in entry and set(entry) <= {"command", "args", "env", "enabled"}
+            and entry.get("enabled", True) is True)
 
 
 def _owned_registrations(root: Path, config: dict, agents: list[str]) -> dict:
@@ -786,6 +789,9 @@ def _owned_registrations(root: Path, config: dict, agents: list[str]) -> dict:
             if current != record[agent]:
                 raise InstallFailure("foreign_registration", "The McClaude MCP registration changed; inspect it before updating.")
         elif not _legacy_registration_owned(agent, current, config, root):
+            if (agent == "codex" and current.get("enabled") is False
+                    and _legacy_registration_owned(agent, {**current, "enabled": True}, config, root)):
+                raise InstallFailure("registration_disabled", "Enable the existing Codex McClaude registration explicitly before adopting it.")
             raise InstallFailure("foreign_registration", "An unowned McClaude MCP registration exists; inspect it before updating.")
     return record
 
