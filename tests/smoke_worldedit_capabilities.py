@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from uuid import uuid4
 from zipfile import ZipFile
@@ -317,7 +318,7 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch):
     return too_big_copy["plan_id"]
 
 
-def run_case(name, server_jar, extra_jars, legacy_plugin=None):
+def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -427,8 +428,33 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
             else:
                 assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
             if name in {"fawe", "worldedit"}:
+                if darwin_quarantine:
+                    for tool in ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic"):
+                        assert we["per_tool"][tool]["unavailable_reason"] == "worldedit_schematic_darwin_unverified", we
+                        assert not we["per_tool"][tool]["available"], we
+                    mcp.tool("worldedit_list_schematics", error="worldedit_schematic_darwin_unverified")
+                    print(f"{name}: production Darwin schematic quarantine verified")
+                    return
                 world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
                 previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch)
+                if name == "worldedit":
+                    names = ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic")
+
+                    def schematic_status(expected):
+                        status = mcp.tool("get_server_capabilities")["features"]["worldedit"]["per_tool"]
+                        if all(status[tool]["unavailable_reason"] == expected for tool in names):
+                            return status
+
+                    wait_for(lambda: schematic_status(None), "fresh usable root capability", timeout=15)
+                    moved_root = schematic_root.with_name("moved-schematic-folder")
+                    schematic_root.rename(moved_root)
+                    mcp.tool("worldedit_list_schematics", error="worldedit_schematic_root_missing")
+                    missing = wait_for(lambda: schematic_status("worldedit_schematic_root_missing"),
+                                       "root capability after removal", timeout=15)
+                    assert all(not missing[tool]["available"] for tool in names)
+                    moved_root.rename(schematic_root)
+                    wait_for(lambda: schematic_status(None), "root capability after restoration", timeout=15)
+                    print("read-only root capabilities refreshed after removal and restoration")
             if name == "fawe":
                 def reload_inventory(previous):
                     minecraft.stdin.write("mcclaude reload\n")
@@ -472,12 +498,15 @@ def main():
     parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
     parser.add_argument("--legacy-plugin", type=Path, help="Also test a phase 1 McClaude jar")
     parser.add_argument("--case", choices=("none", "fawe", "worldedit", "both", "bluemap", "legacy"))
+    parser.add_argument("--darwin-quarantine", action="store_true", help="Check production schematic denial on a disposable Mac server")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
+    if args.darwin_quarantine and (sys.platform != "darwin" or args.case not in {"fawe", "worldedit"}):
+        parser.error("--darwin-quarantine requires macOS and --case fawe or --case worldedit")
     for name, jars in (("none", []), ("fawe", [args.fawe]),
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         if args.case is None or name == args.case:
-            run_case(name, args.server, jars)
+            run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine)
     if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
     if args.legacy_plugin and args.case in (None, "legacy"):

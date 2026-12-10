@@ -9,6 +9,7 @@ import com.sun.jna.NativeLong;
 import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
 import com.sun.jna.WString;
+import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.win32.StdCallLibrary;
 
 import java.io.ByteArrayOutputStream;
@@ -18,6 +19,7 @@ import java.nio.channels.Channels;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -37,6 +39,45 @@ final class SchematicFiles {
     private static final int LIST_LIMIT = 32;
     private static final int SCAN_LIMIT = 2048;
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
+    static final boolean DARWIN_VERIFIED = false; // Requires independent APFS and disposable-editor confirmation.
+
+    record Health(String readReason, String writeReason) {}
+    record Publication(boolean committed, String detail) {
+        static Publication stopped() { return new Publication(false, null); }
+    }
+
+    static String platformReason() {
+        if (Platform.isMac()) return DARWIN_VERIFIED ? null : "worldedit_schematic_darwin_unverified";
+        return Platform.isWindows() || Platform.isLinux() ? null : "worldedit_schematic_platform_unsupported";
+    }
+
+    static Health probe(Path path) {
+        String platform = platformReason();
+        if (platform != null) return new Health(platform, platform);
+        try {
+            Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW);
+            try (var root = Root.open(path)) {
+                if (!Files.isReadable(root.path) || Platform.isLinux() && !Files.isExecutable(root.path)) {
+                    return new Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+                }
+                var store = Files.getFileStore(root.path);
+                if (store.isReadOnly() || !Files.isWritable(root.path)) {
+                    return new Health(null, "worldedit_schematic_root_not_writable");
+                }
+                String type = store.type().toLowerCase(Locale.ROOT);
+                if (!root.publicationSupported()
+                        || Platform.isMac() && !type.equals("apfs")
+                        || Platform.isLinux() && (type.equals("vfat") || type.equals("exfat") || type.equals("msdos"))) {
+                    return new Health(null, "worldedit_schematic_publication_unsupported");
+                }
+                return new Health(null, null);
+            }
+        } catch (NoSuchFileException e) {
+            return new Health("worldedit_schematic_root_missing", "worldedit_schematic_root_missing");
+        } catch (IOException | RuntimeException | LinkageError e) {
+            return new Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+        }
+    }
 
     static boolean validName(String name) {
         return name != null && NAME.matcher(name).matches() && !DEVICE.matcher(name.substring(0, name.length() - 6)).matches();
@@ -80,22 +121,20 @@ final class SchematicFiles {
     static byte[] read(Path directory, String name) throws IOException {
         validateName(name);
         try (var root = Root.open(directory)) {
-            var before = root.regular(name);
-            byte[] data = root.read(name, before);
-            var after = root.regular(name);
-            root.verify();
-            if (data.length != before.size() || before.size() != after.size()
-                    || !before.lastModifiedTime().equals(after.lastModifiedTime())
-                    || !Objects.equals(before.fileKey(), after.fileKey())) throw new IOException("Schematic changed during read.");
-            return data;
+            return root.readChecked(name);
         }
     }
 
     static boolean save(Path directory, String name, byte[] bytes, BooleanSupplier allowed) throws IOException {
+        return save(directory, name, bytes, allowed, () -> true).committed();
+    }
+
+    static Publication save(Path directory, String name, byte[] bytes, BooleanSupplier allowed,
+                            BooleanSupplier commit) throws IOException {
         validateName(name);
         if (bytes.length == 0 || bytes.length > SpongeSchematic.MAX_COMPRESSED) throw new IOException("Schematic size limit.");
         try (var root = Root.open(directory)) {
-            return root.publish(name, bytes, allowed);
+            return root.publish(name, bytes, allowed, commit);
         }
     }
 
@@ -116,7 +155,9 @@ final class SchematicFiles {
             var path = configured.toAbsolutePath();
             if (!path.normalize().equals(path)) throw new IOException("Unsafe schematic directory path.");
             if (Platform.isWindows()) return WindowsRoot.openPinned(path);
-            if (Platform.isLinux() || Platform.isMac()) return PosixRoot.openPinned(path);
+            if (Platform.isLinux()) return PosixRoot.openPinned(path);
+            if (Platform.isMac() && DARWIN_VERIFIED) return new DarwinRoot(path);
+            if (Platform.isMac()) throw new IOException("Darwin schematic operations require native verification.");
             throw new IOException("This filesystem cannot pin the schematic directory.");
         }
 
@@ -135,14 +176,50 @@ final class SchematicFiles {
         }
 
         abstract byte[] read(String name, BasicFileAttributes expected) throws IOException;
-        abstract boolean publish(String name, byte[] bytes, BooleanSupplier allowed) throws IOException;
+        byte[] readChecked(String name) throws IOException {
+            var before = regular(name);
+            byte[] data = read(name, before);
+            var after = regular(name);
+            verify();
+            if (data.length != before.size() || before.size() != after.size()
+                    || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                    || !Objects.equals(before.fileKey(), after.fileKey())) throw new IOException("Schematic changed during read.");
+            return data;
+        }
+        abstract Publication publish(String name, byte[] bytes, BooleanSupplier allowed,
+                                     BooleanSupplier commit) throws IOException;
+        boolean publicationSupported() { return true; }
         @Override public abstract void close();
+    }
+
+    private static final class DarwinRoot extends Root {
+        private final DarwinSchematicIo io;
+
+        DarwinRoot(Path path) throws IOException {
+            super(path);
+            io = DarwinSchematicIo.openNative(path);
+        }
+
+        @Override void verify() throws IOException { io.verify(); }
+        @Override BasicFileAttributes regular(String name) throws IOException {
+            io.verifyFileMetadata(name);
+            return super.regular(name);
+        }
+        @Override byte[] readChecked(String name) throws IOException { return io.read(name); }
+        @Override byte[] read(String name, BasicFileAttributes ignored) throws IOException { return io.read(name); }
+        @Override Publication publish(String name, byte[] bytes, BooleanSupplier allowed, BooleanSupplier commit) throws IOException {
+            return io.save(name, bytes, allowed, commit);
+        }
+        @Override public void close() { io.close(); }
     }
 
     private interface Windows extends StdCallLibrary {
         Windows KERNEL = Native.load("kernel32", Windows.class);
         Pointer CreateFileW(WString path, int access, int share, Pointer security, int creation, int flags, Pointer template);
         boolean GetFileInformationByHandle(Pointer handle, Pointer info);
+        boolean GetVolumeInformationByHandleW(Pointer handle, Pointer volumeName, int volumeNameSize,
+                                              Pointer serial, Pointer maxComponent, IntByReference flags,
+                                              Pointer fileSystemName, int fileSystemNameSize);
         boolean CloseHandle(Pointer handle);
     }
 
@@ -150,6 +227,17 @@ final class SchematicFiles {
         private final List<Pointer> directories;
 
         WindowsRoot(Path path, List<Pointer> directories) throws IOException { super(path); this.directories = directories; }
+
+        @Override boolean publicationSupported() {
+            try {
+                var flags = new IntByReference();
+                return Windows.KERNEL.GetVolumeInformationByHandleW(directories.getLast(), null, 0,
+                        null, null, flags, null, 0)
+                        && (flags.getValue() & 0x00400000) != 0; // FILE_SUPPORTS_HARD_LINKS
+            } catch (LinkageError e) {
+                return false;
+            }
+        }
 
         static WindowsRoot openPinned(Path path) throws IOException {
             var handles = new ArrayList<Pointer>();
@@ -208,18 +296,19 @@ final class SchematicFiles {
             }
         }
 
-        @Override boolean publish(String name, byte[] bytes, BooleanSupplier allowed) throws IOException {
+        @Override Publication publish(String name, byte[] bytes, BooleanSupplier allowed, BooleanSupplier commit) throws IOException {
             var temporary = Files.createTempFile(path, ".mcclaude-", ".tmp");
             boolean committed = false;
             try {
                 Files.write(temporary, bytes, StandardOpenOption.WRITE, NOFOLLOW);
                 Pointer pinned = open(temporary, false);
                 try {
-                    if (!allowed.getAsBoolean()) return false;
+                    if (!allowed.getAsBoolean()) return Publication.stopped();
                     verify();
+                    if (!commit.getAsBoolean()) return Publication.stopped();
                     Files.createLink(path.resolve(name), temporary);
                     committed = true;
-                    return true;
+                    return new Publication(true, null);
                 } finally {
                     Windows.KERNEL.CloseHandle(pinned);
                 }
@@ -250,11 +339,11 @@ final class SchematicFiles {
     }
 
     private static final class PosixRoot extends Root {
-        private static final int NO_LINK = Platform.isMac() ? 0x0100 : 0x20000;
-        private static final int DIRECTORY = Platform.isMac() ? 0x100000 : 0x10000;
-        private static final int NONBLOCK = Platform.isMac() ? 0x4 : 0x800;
-        private static final int CLOEXEC = Platform.isMac() ? 0x1000000 : 0x80000;
-        private static final int CREATE_EXCLUSIVE = Platform.isMac() ? 0xa00 : 0xc0;
+        private static final int NO_LINK = 0x20000;
+        private static final int DIRECTORY = 0x10000;
+        private static final int NONBLOCK = 0x800;
+        private static final int CLOEXEC = 0x80000;
+        private static final int CREATE_EXCLUSIVE = 0xc0;
         private final int dir;
 
         PosixRoot(Path path, int dir) throws IOException {
@@ -265,7 +354,7 @@ final class SchematicFiles {
 
         @Override void verify() throws IOException {
             super.verify();
-            if (Platform.isLinux() && !Files.isSameFile(fdPath(dir), path)) {
+            if (!Files.isSameFile(fdPath(dir), path)) {
                 throw new IOException("Schematic directory descriptor changed.");
             }
         }
@@ -302,13 +391,11 @@ final class SchematicFiles {
             int file = Posix.LIBC.openat(dir, name, NO_LINK | NONBLOCK | CLOEXEC, 0);
             if (file < 0) throw new IOException("Could not open schematic file.");
             try {
-                if (Platform.isLinux()) {
-                    Path descriptor = fdPath(file);
-                    var actual = Files.readAttributes(descriptor, BasicFileAttributes.class);
-                    if (!actual.isRegularFile() || !Objects.equals(expected.fileKey(), actual.fileKey())
-                            || !Integer.valueOf(1).equals(Files.getAttribute(descriptor, "unix:nlink"))) {
-                        throw new IOException("Schematic file descriptor changed.");
-                    }
+                Path descriptor = fdPath(file);
+                var actual = Files.readAttributes(descriptor, BasicFileAttributes.class);
+                if (!actual.isRegularFile() || !Objects.equals(expected.fileKey(), actual.fileKey())
+                        || !Integer.valueOf(1).equals(Files.getAttribute(descriptor, "unix:nlink"))) {
+                    throw new IOException("Schematic file descriptor changed.");
                 }
                 var bytes = new ByteArrayOutputStream();
                 byte[] buffer = new byte[8192];
@@ -325,7 +412,7 @@ final class SchematicFiles {
             }
         }
 
-        @Override boolean publish(String name, byte[] bytes, BooleanSupplier allowed) throws IOException {
+        @Override Publication publish(String name, byte[] bytes, BooleanSupplier allowed, BooleanSupplier commit) throws IOException {
             String temporary = ".mcclaude-" + UUID.randomUUID().toString().toLowerCase(Locale.ROOT) + ".tmp";
             int file = Posix.LIBC.openat(dir, temporary, 1 | CREATE_EXCLUSIVE | NO_LINK | CLOEXEC, 0600);
             if (file < 0) throw new IOException("Could not prepare schematic save.");
@@ -333,17 +420,20 @@ final class SchematicFiles {
                 if (Posix.LIBC.write(file, bytes, new NativeLong(bytes.length)).longValue() != bytes.length) {
                     throw new IOException("Could not write schematic data.");
                 }
-                if (!allowed.getAsBoolean()) return false;
+                if (!allowed.getAsBoolean()) return Publication.stopped();
                 verify();
-                // Linux can link the pinned descriptor directly rather than reopening the temporary name.
-                int link = Platform.isLinux()
-                        ? Posix.LIBC.linkat(-100, fdPath(file).toString(), dir, name, 0x400)
-                        : Posix.LIBC.linkat(dir, temporary, dir, name, 0);
+                if (!commit.getAsBoolean()) return Publication.stopped();
+                int link = Posix.LIBC.linkat(-100, fdPath(file).toString(), dir, name, 0x400);
                 if (link != 0) {
                     if (Native.getLastError() == 17) throw new FileAlreadyExistsException(name);
                     throw new IOException("Schematic could not be published atomically.");
                 }
-                return true;
+                try {
+                    verify();
+                    return new Publication(true, null);
+                } catch (IOException | RuntimeException ex) {
+                    return new Publication(true, "schematic_saved_in_pinned_root");
+                }
             } finally {
                 Posix.LIBC.close(file);
                 Posix.LIBC.unlinkat(dir, temporary, 0);

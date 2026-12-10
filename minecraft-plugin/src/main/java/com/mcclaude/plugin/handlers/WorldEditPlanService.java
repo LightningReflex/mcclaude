@@ -34,7 +34,20 @@ final class WorldEditPlanService {
     static final int DEFAULT_TIMEOUT = 30_000;
     static final int MAX_TIMEOUT = 120_000;
 
-    private record Preview(String owner, WorldEditPlan plan, Object backend, long policy, long expires) {}
+    private record Preview(String owner, WorldEditPlan plan, PlanResources resources, Object backend, long policy, long expires) {}
+    private static final class PlanResources {
+        private final WorldEditClipboards.Budget transforms;
+        private final List<WorldEditClipboards.Pin> pins = new ArrayList<>();
+        private int references = 1;
+
+        PlanResources(WorldEditClipboards.Budget transforms) { this.transforms = transforms; }
+        void retain() { references++; }
+        void release() {
+            if (--references != 0) return;
+            pins.forEach(WorldEditClipboards.Pin::close);
+            transforms.close();
+        }
+    }
     private record Change(Point point, String before, String after) {}
     private record Candidate(Point point, String before, BlockData target) {}
     private record History(String owner, Target world, String action, String digest,
@@ -120,9 +133,32 @@ final class WorldEditPlanService {
         if (access.editor == null) return unavailable(access);
         cleanup();
         if (previews.size() >= PREVIEW_LIMIT) return busy();
-        WorldEditPlan plan = environment.prepare(input, maxVolume(), clipboardId -> clipboards.owned(owner, clipboardId));
+        int pasteSteps = 0;
+        if (input.has("steps") && input.get("steps").isJsonArray()) {
+            for (var entry : input.getAsJsonArray("steps")) {
+                if (entry.isJsonObject() && "paste".equals(WorldEditOperationAuth.string(entry.getAsJsonObject(), "type"))) {
+                    pasteSteps++;
+                }
+            }
+        }
+        var transformBudget = clipboards.reserve(0, pasteSteps * WorldEditClipboards.PALETTE_LIMIT);
+        if (transformBudget == null) return busy();
+        var resources = new PlanResources(transformBudget);
+        WorldEditPlan plan;
+        try {
+            plan = environment.prepare(input, maxVolume(), clipboardId -> {
+                var clip = clipboards.owned(owner, clipboardId);
+                var pin = clip == null ? null : clipboards.pin(clip);
+                if (pin == null) return null;
+                resources.pins.add(pin);
+                return clip;
+            });
+        } catch (RuntimeException | LinkageError e) {
+            resources.release();
+            throw e;
+        }
         String id = registry.epoch() + "." + UUID.randomUUID();
-        previews.put(id, new Preview(owner, plan, access.identity, environment.policy(),
+        previews.put(id, new Preview(owner, plan, resources, access.identity, environment.policy(),
                 clock.getAsLong() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
         var result = success();
         result.addProperty("plan_id", id);
@@ -158,6 +194,7 @@ final class WorldEditPlanService {
         var access = environment.backend();
         if (access.editor == null) return unavailable(access);
         WorldEditPlan plan = null;
+        PlanResources resources = null;
         History prior = null;
         Target world;
         String digest;
@@ -170,6 +207,7 @@ final class WorldEditPlanService {
                 return ToolResponse.error("worldedit_preview_stale", "Editor prerequisites changed. Preview the plan again.");
             }
             plan = preview.plan;
+            resources = preview.resources;
             for (var clip : plan.clips()) {
                 if (clipboards.owned(owner, clip.id()) != clip) {
                     return ToolResponse.error("worldedit_clipboard_unavailable", "A preview clipboard has expired.");
@@ -210,7 +248,8 @@ final class WorldEditPlanService {
                     WorldEditOperationAuth.digest(reference + "\n" + worldId + "\n" + policy + "\n" + digest),
                     reference, timeout, environment.maxConcurrent());
             if (admitted.lease() != null) {
-                jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior));
+                if (resources != null) resources.retain();
+                jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior, resources));
                 transferred = true;
             }
             return admission(admitted);
@@ -239,7 +278,11 @@ final class WorldEditPlanService {
             cleanup();
             var iterator = jobs.values().iterator();
             while (!stopping && iterator.hasNext()) {
-                if (iterator.next().advance()) iterator.remove();
+                var job = iterator.next();
+                if (job.advance()) {
+                    iterator.remove();
+                    job.releaseResources();
+                }
             }
         } finally {
             ticking = false;
@@ -259,8 +302,10 @@ final class WorldEditPlanService {
         for (var job : jobs.values()) {
             if (job.claimed) job.finish(STOPPED, "plugin_disabled");
             else job.reservation.release();
+            job.releaseResources();
         }
         jobs.clear();
+        previews.values().forEach(preview -> preview.resources.release());
         previews.clear();
         clipboards.clear();
         history.clear();
@@ -271,7 +316,11 @@ final class WorldEditPlanService {
     private void cleanup() {
         clipboards.sweep();
         long now = clock.getAsLong();
-        previews.values().removeIf(preview -> now - preview.expires >= 0);
+        previews.values().removeIf(preview -> {
+            if (now - preview.expires < 0) return false;
+            preview.resources.release();
+            return true;
+        });
         var iterator = history.values().iterator();
         boolean changed = false;
         while (iterator.hasNext()) {
@@ -334,6 +383,7 @@ final class WorldEditPlanService {
         final long policy;
         final WorldEditPlan plan;
         final History inverse;
+        final PlanResources resources;
         final MessageDigest historyDigest = WorldEditOperationAuth.newDigest();
         final Map<Point, Change> changes = new LinkedHashMap<>();
         int step;
@@ -343,11 +393,12 @@ final class WorldEditPlanService {
         boolean historyVerified = true;
         String unconfirmed;
         WorldEditClipboards.Builder copy;
+        WorldEditClipboards.Budget copyBudget;
         String copiedId;
 
         Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission,
             WorldEditProcessInterlock.Reservation reservation, Target world, Object backend,
-            long policy, WorldEditPlan plan, History inverse) {
+            long policy, WorldEditPlan plan, History inverse, PlanResources resources) {
             this.owner = owner;
             this.action = action;
             this.referenceId = referenceId;
@@ -359,6 +410,12 @@ final class WorldEditPlanService {
             this.policy = policy;
             this.plan = plan;
             this.inverse = inverse;
+            this.resources = resources;
+        }
+
+        void releaseResources() {
+            if (resources != null) resources.release();
+            if (copyBudget != null) copyBudget.close();
         }
 
         boolean advance() {
@@ -400,7 +457,11 @@ final class WorldEditPlanService {
             plan.checkLoaded();
             var bounds = plan.bounds();
             int volume = (int) bounds.volume();
-            if (copy == null) copy = new WorldEditClipboards.Builder(WorldEditClipboards.Dimensions.of(bounds));
+            if (copy == null) {
+                copyBudget = clipboards.reserve(volume, 0);
+                if (copyBudget == null) return finish(FAILED, "clipboard_capacity");
+                copy = new WorldEditClipboards.Builder(WorldEditClipboards.Dimensions.of(bounds));
+            }
             int end = Math.min(cursor + BATCH, volume);
             try {
                 while (cursor < end) copy.add(world.read(bounds.at(cursor++)));
@@ -409,7 +470,9 @@ final class WorldEditPlanService {
             }
             if (stopping || lease.stopRequested()) return finish(STOPPED, "stop_requested");
             if (cursor < volume) return false;
-            var published = clipboards.publish(owner, copy.build(), null);
+            var blocks = copy.build();
+            if (!lease.beginPublication()) return finish(STOPPED, "stop_requested");
+            var published = clipboards.publish(owner, blocks, null, copyBudget);
             if (published == null) return finish(FAILED, "clipboard_capacity");
             copiedId = published.id();
             return finish(COMPLETED, null);

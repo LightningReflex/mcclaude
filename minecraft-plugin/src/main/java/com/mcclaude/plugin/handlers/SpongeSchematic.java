@@ -28,17 +28,21 @@ final class SpongeSchematic {
     private SpongeSchematic() {}
 
     static Blocks read(byte[] compressed, int currentDataVersion) throws IOException {
+        return read(compressed, currentDataVersion, WorldEditPlan.MAX_VOLUME);
+    }
+
+    static Blocks read(byte[] compressed, int currentDataVersion, int reservedVolume) throws IOException {
         if (compressed.length == 0 || compressed.length > MAX_COMPRESSED) throw invalid();
         try (var nbt = new DataInputStream(new DecodedLimit(new GZIPInputStream(new ByteArrayInputStream(compressed))))) {
             if (nbt.readUnsignedByte() != COMPOUND || !name(nbt, 0).isEmpty()
                     || nbt.readUnsignedByte() != COMPOUND || !name(nbt, 32).equals("Schematic")) throw invalid();
-            var schematic = readSchematic(nbt, currentDataVersion);
+            var schematic = readSchematic(nbt, currentDataVersion, reservedVolume);
             if (nbt.readUnsignedByte() != END || nbt.read() != -1) throw invalid();
             return schematic;
         }
     }
 
-    private static Blocks readSchematic(DataInputStream nbt, int currentDataVersion) throws IOException {
+    private static Blocks readSchematic(DataInputStream nbt, int currentDataVersion, int reservedVolume) throws IOException {
         int width = 0, height = 0, length = 0;
         boolean correctVersion = false, correctDataVersion = false;
         Payload payload = null;
@@ -66,7 +70,20 @@ final class SpongeSchematic {
         if (!correctVersion || !correctDataVersion || payload == null) throw invalid();
         try {
             var dimensions = new Dimensions(width, height, length);
-            return new Blocks(dimensions, payload.palette, indices(payload.data, payload.palette.size(), dimensions.volume()));
+            if (dimensions.volume() > reservedVolume) throw invalid();
+            var indices = indices(payload.data, payload.palette.size(), dimensions.volume());
+            // External files may contain unused palette entries. Keep only the cells' referenced states.
+            int[] remap = new int[payload.palette.size()];
+            boolean[] used = new boolean[remap.length];
+            for (int id : indices) used[id] = true;
+            var palette = new ArrayList<String>();
+            for (int id = 0; id < remap.length; id++) {
+                if (!used[id]) continue;
+                remap[id] = palette.size();
+                palette.add(payload.palette.get(id));
+            }
+            indices.replaceAll(index -> remap[index]);
+            return new Blocks(dimensions, palette, indices);
         } catch (IllegalArgumentException ex) {
             throw invalid();
         }

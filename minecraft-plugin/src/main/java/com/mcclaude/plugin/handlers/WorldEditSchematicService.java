@@ -21,7 +21,9 @@ import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
 
 /** I/O runs on a bounded worker slot. Only the server thread publishes decoded clipboards. */
 final class WorldEditSchematicService {
+    private static final long HEALTH_TTL = Duration.ofSeconds(5).toNanos();
     private record Settings(Path root, int version, Object editor, long revision) {}
+    private record RootObservation(Settings settings, SchematicFiles.Health health, long observedAt) {}
     private record Outcome(WorldEditOperationRegistry.Evidence evidence, String detail,
                            WorldEditClipboards.Blocks blocks, boolean saved) {}
 
@@ -29,6 +31,8 @@ final class WorldEditSchematicService {
     private final WorldEditOperationRegistry registry;
     private final WorldEditPlanService plans;
     private final AtomicBoolean ioBusy = new AtomicBoolean();
+    private final AtomicBoolean probeBusy = new AtomicBoolean();
+    private volatile RootObservation rootObservation;
     private volatile boolean closed;
     private Pending waiting;
 
@@ -46,6 +50,66 @@ final class WorldEditSchematicService {
         if (dataVersion <= 0) throw invalid("The editor could not verify the current Minecraft data version.");
         return new Settings(we.getWorkingDirectoryPath(we.getConfiguration().saveDir), dataVersion,
                 editor.backend(), plugin.getWorldEditPolicyRevision());
+    }
+
+    void describe(JsonObject tools, JsonObject files, boolean canEdit) {
+        SchematicFiles.Health health;
+        if (!canEdit) {
+            health = new SchematicFiles.Health("worldedit_edit_backend_unavailable", "worldedit_edit_backend_unavailable");
+        } else {
+            try {
+                health = observed(settings());
+            } catch (RuntimeException | LinkageError e) {
+                health = new SchematicFiles.Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+            }
+        }
+        for (String tool : new String[]{LIST, LOAD, SAVE}) {
+            String reason = tool.equals(SAVE) ? health.writeReason() : health.readReason();
+            var status = new JsonObject();
+            status.addProperty("available", reason == null);
+            status.addProperty("unavailable_reason", reason);
+            status.addProperty("requires_installation_identity", true);
+            tools.add(tool, status);
+        }
+        files.addProperty("root_probe_max_age_seconds", HEALTH_TTL / 1_000_000_000);
+        files.addProperty("root_read_unavailable_reason", health.readReason());
+        files.addProperty("root_write_unavailable_reason", health.writeReason());
+        files.addProperty("darwin_verified", SchematicFiles.DARWIN_VERIFIED);
+    }
+
+    private SchematicFiles.Health observed(Settings setting) {
+        if (SchematicFiles.platformReason() != null) {
+            String reason = SchematicFiles.platformReason();
+            return new SchematicFiles.Health(reason, reason);
+        }
+        var known = rootObservation;
+        if (known != null && known.settings.equals(setting) && System.nanoTime() - known.observedAt < HEALTH_TTL) return known.health;
+        if (probeBusy.compareAndSet(false, true)) {
+            try {
+                plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+                    try {
+                        probe(setting);
+                    } finally {
+                        probeBusy.set(false);
+                    }
+                });
+            } catch (RuntimeException e) {
+                probeBusy.set(false);
+                return new SchematicFiles.Health("worldedit_schematic_root_inaccessible", "worldedit_schematic_root_inaccessible");
+            }
+        }
+        return new SchematicFiles.Health("worldedit_schematic_root_pending", "worldedit_schematic_root_pending");
+    }
+
+    private SchematicFiles.Health probe(Settings setting) {
+        long began = System.nanoTime();
+        var health = SchematicFiles.probe(setting.root());
+        synchronized (this) {
+            if (rootObservation == null || began - rootObservation.observedAt >= 0) {
+                rootObservation = new RootObservation(setting, health, began);
+            }
+        }
+        return health;
     }
 
     void list(JsonObject input, Consumer<JsonObject> reply) {
@@ -66,6 +130,11 @@ final class WorldEditSchematicService {
                 try {
                     if (closed || plugin.getWorldEditPolicyRevision() != setting.revision()) {
                         reply.accept(error("worldedit_schematic_unavailable"));
+                        return;
+                    }
+                    var health = probe(setting);
+                    if (health.readReason() != null) {
+                        reply.accept(error(health.readReason()));
                         return;
                     }
                     var result = SchematicFiles.list(setting.root());
@@ -102,13 +171,24 @@ final class WorldEditSchematicService {
             WorldEditClipboards.Clip clip = save ? plans.clipboards.owned(owner, clipId) : null;
             if (save && clip == null) return error("worldedit_clipboard_unavailable");
             var setting = settings();
+            String platform = SchematicFiles.platformReason();
+            if (platform != null) return error(platform);
             if (!ioBusy.compareAndSet(false, true)) return busy();
             boolean transferred = false;
+            WorldEditClipboards.Pin pin = null;
+            WorldEditClipboards.Budget budget = null;
             try {
+                if (save) {
+                    pin = plans.clipboards.pin(clip);
+                    if (pin == null) return error("worldedit_clipboard_unavailable");
+                } else {
+                    budget = plans.clipboards.reserve(plans.maxVolume(), 0);
+                    if (budget == null) return error("worldedit_clipboard_capacity");
+                }
                 String digest = WorldEditOperationAuth.digest(reference + "\n" + setting.version() + "\n" + setting.revision());
                 var accepted = registry.admit(owner, key, digest, reference, timeout, plugin.getWorldEditMaxConcurrentOperations());
                 if (accepted.lease() == null) return admission(accepted);
-                var pending = new Pending(owner, name, accepted.lease(), setting, clip);
+                var pending = new Pending(owner, name, accepted.lease(), setting, clip, pin, budget, plans.maxVolume());
                 waiting = pending;
                 try {
                     plugin.getServer().getScheduler().runTaskAsynchronously(plugin, pending::run);
@@ -120,7 +200,11 @@ final class WorldEditSchematicService {
                 }
                 return admission(accepted);
             } finally {
-                if (!transferred) ioBusy.set(false);
+                if (!transferred) {
+                    if (pin != null) pin.close();
+                    if (budget != null) budget.close();
+                    ioBusy.set(false);
+                }
             }
         } catch (IllegalArgumentException ex) {
             return ToolResponse.error("worldedit_schematic_invalid", ex.getMessage());
@@ -139,6 +223,10 @@ final class WorldEditSchematicService {
             case "worldedit_operation_epoch_unavailable" -> "The server lifetime changed. Check capabilities before starting again.";
             case "worldedit_clipboard_unavailable" -> "Clipboard expired or is unavailable to this installation.";
             case "worldedit_schematic_invalid" -> "Invalid schematic action or file name.";
+            case "worldedit_schematic_darwin_unverified" -> "Schematic I/O on macOS is quarantined pending native verification.";
+            case "worldedit_schematic_root_missing" -> "The editor's configured schematic directory does not exist.";
+            case "worldedit_schematic_root_inaccessible" -> "The editor's configured schematic directory could not be verified and read.";
+            case "worldedit_schematic_root_not_writable" -> "The editor's configured schematic directory is not writable.";
             default -> "The schematic request could not be completed.";
         });
     }
@@ -172,12 +260,17 @@ final class WorldEditSchematicService {
                         return;
                     }
                     var blocks = new WorldEditClipboards.Blocks(outcome.blocks.size(), states, outcome.blocks.indices());
-                    var clip = plans.clipboards.publish(pending.owner, blocks, pending.name);
+                    if (!pending.lease.beginPublication()) {
+                        pending.finish(new Outcome(STOPPED, "stop_requested", null, false), null);
+                        return;
+                    }
+                    var clip = plans.clipboards.publish(pending.owner, blocks, pending.name, pending.budget);
                     pending.finish(clip == null ? new Outcome(FAILED, "clipboard_capacity", null, false) : outcome, clip);
                 }
             } catch (RuntimeException | LinkageError e) {
                 pending.finish(new Outcome(FAILED, "schematic_state_unsupported", null, false), null);
             } finally {
+                pending.release();
                 ioBusy.set(false);
             }
         }
@@ -191,7 +284,11 @@ final class WorldEditSchematicService {
             waiting = null;
             if (pending.output != null) {
                 var outcome = pending.output;
-                pending.finish(outcome.saved ? outcome : new Outcome(STOPPED, "plugin_disabled", null, false), null);
+                pending.finish(outcome.blocks == null ? outcome : new Outcome(STOPPED, "plugin_disabled", null, false), null);
+                pending.release();
+                ioBusy.set(false);
+            } else if (!pending.started) {
+                pending.release();
                 ioBusy.set(false);
             }
         }
@@ -203,14 +300,22 @@ final class WorldEditSchematicService {
         final WorldEditOperationRegistry.Lease lease;
         final Settings setting;
         final WorldEditClipboards.Clip clip;
+        final WorldEditClipboards.Pin pin;
+        final WorldEditClipboards.Budget budget;
+        final int reservedVolume;
+        boolean started;
         Outcome output;
 
-        Pending(String owner, String name, WorldEditOperationRegistry.Lease lease, Settings setting, WorldEditClipboards.Clip clip) {
+        Pending(String owner, String name, WorldEditOperationRegistry.Lease lease, Settings setting,
+                WorldEditClipboards.Clip clip, WorldEditClipboards.Pin pin, WorldEditClipboards.Budget budget, int reservedVolume) {
             this.owner = owner;
             this.name = name;
             this.lease = lease;
             this.setting = setting;
             this.clip = clip;
+            this.pin = pin;
+            this.budget = budget;
+            this.reservedVolume = reservedVolume;
         }
 
         boolean stopped() { return closed || lease.stopRequested(); }
@@ -232,18 +337,27 @@ final class WorldEditSchematicService {
         }
 
         void run() {
+            synchronized (this) {
+                if (closed) return;
+                started = true;
+            }
             Outcome outcome;
             if (!lease.claim() || stopped()) {
                 outcome = new Outcome(STOPPED, "stop_requested", null, false);
             } else {
                 try {
-                    if (clip == null) {
-                        var blocks = SpongeSchematic.read(SchematicFiles.read(setting.root(), name), setting.version());
+                    var health = probe(setting);
+                    String unavailable = clip == null ? health.readReason() : health.writeReason();
+                    if (unavailable != null) {
+                        outcome = new Outcome(FAILED, unavailable, null, false);
+                    } else if (clip == null) {
+                        var blocks = SpongeSchematic.read(SchematicFiles.read(setting.root(), name), setting.version(), reservedVolume);
                         outcome = new Outcome(COMPLETED, null, blocks, false);
                     } else {
                         var bytes = SpongeSchematic.write(clip.blocks(), setting.version());
-                        if (SchematicFiles.save(setting.root(), name, bytes, this::mayCommit)) {
-                            outcome = new Outcome(COMPLETED, null, null, true);
+                        var publication = SchematicFiles.save(setting.root(), name, bytes, this::mayCommit, lease::beginPublication);
+                        if (publication.committed()) {
+                            outcome = new Outcome(COMPLETED, publication.detail(), null, true);
                         } else outcome = new Outcome(STOPPED, "schematic_commit_stopped", null, false);
                     }
                 } catch (FileAlreadyExistsException e) {
@@ -254,10 +368,16 @@ final class WorldEditSchematicService {
             }
             synchronized (this) {
                 if (closed) {
-                    finish(outcome.saved ? outcome : new Outcome(STOPPED, "plugin_disabled", null, false), null);
+                    finish(outcome.blocks == null ? outcome : new Outcome(STOPPED, "plugin_disabled", null, false), null);
+                    release();
                     ioBusy.set(false);
                 } else output = outcome;
             }
+        }
+
+        void release() {
+            if (pin != null) pin.close();
+            if (budget != null) budget.close();
         }
 
         void finish(Outcome outcome, WorldEditClipboards.Clip published) {

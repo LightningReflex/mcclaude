@@ -18,12 +18,13 @@ import java.util.function.LongSupplier;
 
 import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
 
-/** Main-thread owned immutable block snapshots. The lower corner is the clipboard origin. */
+/** Immutable snapshots and reservations shared by the main thread and schematic I/O settlement. */
 final class WorldEditClipboards {
     static final int CAPACITY = 16;
     static final int MAX_OWNER = 4;
     static final int CELL_BUDGET = 65_536;
     static final int PALETTE_LIMIT = 256;
+    static final int TRANSFORM_BUDGET = 4096;
     static final Duration LIFETIME = Duration.ofMinutes(5);
 
     record Dimensions(int width, int height, int length) {
@@ -50,6 +51,9 @@ final class WorldEditClipboards {
             if (paletteSize == 0 || paletteSize > PALETTE_LIMIT || indices.size() != size.volume()
                     || indices.stream().anyMatch(i -> i < 0 || i >= paletteSize)) {
                 throw invalid("Clipboard palette or block data is out of bounds.");
+            }
+            if (new java.util.HashSet<>(indices).size() != paletteSize) {
+                throw invalid("Clipboard palettes must describe exactly the occupied index set.");
             }
         }
     }
@@ -84,33 +88,96 @@ final class WorldEditClipboards {
     private final String epoch;
     private final LongSupplier clock;
     private final Map<String, Clip> clips = new LinkedHashMap<>();
+    private final Map<String, Integer> pins = new HashMap<>();
     private int cells;
+    private int transforms;
 
     WorldEditClipboards(String epoch, LongSupplier clock) {
         this.epoch = epoch;
         this.clock = clock;
     }
 
-    Clip publish(String owner, Blocks blocks, String schematic) {
+    final class Budget implements AutoCloseable {
+        private int reservedCells;
+        private int reservedTransforms;
+        private boolean closed;
+
+        private Budget(int cells, int transforms) {
+            this.reservedCells = cells;
+            this.reservedTransforms = transforms;
+        }
+
+        @Override public void close() {
+            synchronized (WorldEditClipboards.this) {
+                if (closed) return;
+                closed = true;
+                cells -= reservedCells;
+                transforms -= reservedTransforms;
+                reservedCells = 0;
+                reservedTransforms = 0;
+            }
+        }
+    }
+
+    final class Pin implements AutoCloseable {
+        private final Clip clip;
+        private boolean closed;
+
+        private Pin(Clip clip) { this.clip = clip; }
+
+        @Override public void close() {
+            synchronized (WorldEditClipboards.this) {
+                if (closed) return;
+                closed = true;
+                int remaining = pins.get(clip.id()) - 1;
+                if (remaining == 0) {
+                    pins.remove(clip.id());
+                    if (!clips.containsKey(clip.id())) cells -= clip.blocks().size().volume();
+                } else pins.put(clip.id(), remaining);
+            }
+        }
+    }
+
+    synchronized Budget reserve(int cellsRequested, int transformRequested) {
         sweep();
-        if (clips.size() >= CAPACITY || cells + blocks.size().volume() > CELL_BUDGET
+        if (cellsRequested < 0 || transformRequested < 0 || cellsRequested > CELL_BUDGET - cells
+                || transformRequested > TRANSFORM_BUDGET - transforms) return null;
+        cells += cellsRequested;
+        transforms += transformRequested;
+        return new Budget(cellsRequested, transformRequested);
+    }
+
+    synchronized Pin pin(Clip clip) {
+        sweep();
+        if (clips.get(clip.id()) != clip) return null;
+        pins.merge(clip.id(), 1, Integer::sum);
+        return new Pin(clip);
+    }
+
+    synchronized Clip publish(String owner, Blocks blocks, String schematic, Budget budget) {
+        sweep();
+        int volume = blocks.size().volume();
+        if (budget.closed || budget.reservedCells < volume || clips.size() >= CAPACITY
                 || clips.values().stream().filter(clip -> clip.owner().equals(owner)).count() >= MAX_OWNER) {
             return null;
         }
         String id = epoch + "." + UUID.randomUUID();
         var clip = new Clip(id, owner, blocks, clock.getAsLong() + LIFETIME.toNanos(), schematic);
         clips.put(id, clip);
-        cells += blocks.size().volume();
+        budget.reservedCells -= volume; // Transfer the charge to the live snapshot.
         return clip;
     }
 
-    Clip owned(String owner, String id) {
+    synchronized int chargedCells() { return cells; }
+    synchronized int chargedTransforms() { return transforms; }
+
+    synchronized Clip owned(String owner, String id) {
         sweep();
         var clip = clips.get(id);
         return clip != null && clip.owner().equals(owner) ? clip : null;
     }
 
-    JsonArray list(String owner) {
+    synchronized JsonArray list(String owner) {
         sweep();
         var result = new JsonArray();
         for (var clip : clips.values()) {
@@ -127,21 +194,23 @@ final class WorldEditClipboards {
         return result;
     }
 
-    void sweep() {
+    synchronized void sweep() {
         long now = clock.getAsLong();
         var iterator = clips.values().iterator();
         while (iterator.hasNext()) {
             var clip = iterator.next();
             if (now - clip.expires() >= 0) {
-                cells -= clip.blocks().size().volume();
+                if (!pins.containsKey(clip.id())) cells -= clip.blocks().size().volume();
                 iterator.remove();
             }
         }
     }
 
-    void clear() {
+    synchronized void clear() {
+        for (var clip : clips.values()) {
+            if (!pins.containsKey(clip.id())) cells -= clip.blocks().size().volume();
+        }
         clips.clear();
-        cells = 0;
     }
 
     static boolean validId(String id) { return WorldEditOperationRegistry.validId(id); }

@@ -20,7 +20,6 @@ public final class WorldEditOperations {
     public static final String LOAD = "worldedit_load_schematic";
     public static final String SAVE = "worldedit_save_schematic";
     private static final String[] PLAN_TOOLS = {PREVIEW, EXECUTE, UNDO, REDO};
-    private static final String[] SCHEMATIC_TOOLS = {LIST, LOAD, SAVE};
 
     private final WorldEditOperationRegistry operations;
     private final WorldEditOperationAuth auth;
@@ -169,6 +168,7 @@ public final class WorldEditOperations {
         response.addProperty("stop_requested", operation.stopRequested());
         response.addProperty("timed_out", operation.timedOut());
         response.addProperty("quiesced", operation.quiesced());
+        response.addProperty("publication_admitted", operation.publicationAdmitted());
         if (!operation.quiesced() || operation.changed() < 0) response.add("changed_blocks", null);
         else response.addProperty("changed_blocks", operation.changed());
         response.addProperty("detail", operation.detail());
@@ -219,18 +219,14 @@ public final class WorldEditOperations {
             status.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
             status.addProperty("requires_installation_identity", true);
         }
-        for (String type : SCHEMATIC_TOOLS) {
-            var status = new JsonObject();
-            status.addProperty("available", canEdit);
-            status.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
-            status.addProperty("requires_installation_identity", true);
-            tools.add(type, status);
-        }
         var clipboard = new JsonObject();
         clipboard.addProperty("retention_seconds", WorldEditClipboards.LIFETIME.toSeconds());
         clipboard.addProperty("max_per_installation", WorldEditClipboards.MAX_OWNER);
         clipboard.addProperty("max_server_clipboards", WorldEditClipboards.CAPACITY);
-        clipboard.addProperty("max_total_cells", WorldEditClipboards.CELL_BUDGET);
+        clipboard.addProperty("max_retained_and_reserved_cells", WorldEditClipboards.CELL_BUDGET);
+        clipboard.addProperty("retained_and_reserved_cells", plans.clipboards.chargedCells());
+        clipboard.addProperty("max_reserved_transform_palette_entries", WorldEditClipboards.TRANSFORM_BUDGET);
+        clipboard.addProperty("reserved_transform_palette_entries", plans.clipboards.chargedTransforms());
         clipboard.addProperty("native_player_context_available", false);
         worldEdit.add("clipboards", clipboard);
         var files = new JsonObject();
@@ -238,6 +234,7 @@ public final class WorldEditOperations {
         files.addProperty("max_compressed_bytes", SpongeSchematic.MAX_COMPRESSED);
         files.addProperty("max_decoded_bytes", SpongeSchematic.MAX_DECODED);
         files.addProperty("overwrite_available", false);
+        schematics.describe(tools, files, canEdit);
         worldEdit.add("schematics", files);
         describeGroup(worldEdit, "patterns", canEdit, unavailableReason, "block", "weighted", "existing", "simplex",
                 "linear_2d", "linear_3d", "conditional", "offset", "spread", "surface_spread");
@@ -273,8 +270,8 @@ public final class WorldEditOperations {
     }
 
     public void shutdown() {
+        operations.close(); // Atomically order shutdown against any pending publication admission.
         if (schematics != null) schematics.shutdown();
         if (plans != null) plans.shutdown();
-        else operations.close();
     }
 }

@@ -21,6 +21,39 @@ class WorldEditOperationRegistryTest {
     private final AtomicLong time = new AtomicLong();
     private final WorldEditOperationRegistry registry = new WorldEditOperationRegistry(time::get, 3, Duration.ofSeconds(2));
 
+    @Test void stopAndDeadlineBeforePublicationPreventCommit() {
+        var first = registry.admit("owner-a", uuid(), DIGEST, TIMEOUT, 1);
+        assertTrue(first.lease().claim());
+        registry.lookup("owner-a", first.operation().operationId(), true);
+        assertFalse(first.lease().beginPublication());
+        assertTrue(first.lease().settle(STOPPED));
+        var second = registry.admit("owner-a", uuid(), DIGEST, TIMEOUT, 1);
+        assertTrue(second.lease().claim());
+        time.addAndGet(TIMEOUT.toNanos());
+        assertFalse(second.lease().beginPublication());
+        assertTrue(second.lease().settle(STOPPED));
+    }
+
+    @Test void admittedPublicationOutlivesLateStopAndKeepsItsSlotUntilEvidence() {
+        var attempt = registry.admit("owner-a", uuid(), DIGEST, TIMEOUT, 1);
+        assertTrue(attempt.lease().claim());
+        assertTrue(attempt.lease().beginPublication());
+        time.addAndGet(TIMEOUT.toNanos());
+        var status = registry.lookup("owner-a", attempt.operation().operationId(), true).operation();
+        assertEquals(PUBLISHING, status.state());
+        assertTrue(status.stopRequested());
+        assertTrue(status.timedOut());
+        assertFalse(status.quiesced());
+        assertEquals(1, registry.activeCount());
+        assertFalse(attempt.lease().settle(STOPPED));
+        assertTrue(attempt.lease().settle(Evidence.COMPLETED, 0, null, "clip", null));
+        status = registry.lookup("owner-a", attempt.operation().operationId(), false).operation();
+        assertEquals(COMPLETED, status.state());
+        assertEquals("clip", status.clipboardId());
+        assertTrue(status.publicationAdmitted());
+        assertEquals(0, registry.activeCount());
+    }
+
     @Test void ownerScopedIdempotencyValidatesPayloadAndRetainsResults() {
         String key = uuid();
         var first = registry.admit("owner-a", key, DIGEST, TIMEOUT, 1);

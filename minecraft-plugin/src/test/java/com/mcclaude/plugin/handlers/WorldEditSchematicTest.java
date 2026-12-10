@@ -31,18 +31,18 @@ class WorldEditSchematicTest {
     @Test void ownerScopeAndExpiryAreIndependentOfTheOperationRegistry() {
         var clock = new AtomicLong();
         var storage = new WorldEditClipboards(UUID.randomUUID().toString(), clock::get);
-        var clip = storage.publish("alice", FIXTURE, null);
+        var clip = publish(storage, "alice", FIXTURE);
         assertNull(storage.owned("bob", clip.id()));
         assertEquals(0, storage.list("bob").size());
         assertSame(clip, storage.owned("alice", clip.id()));
-        for (int i = 1; i < WorldEditClipboards.MAX_OWNER; i++) assertNotNull(storage.publish("alice", FIXTURE, null));
-        assertNull(storage.publish("alice", FIXTURE, null));
+        for (int i = 1; i < WorldEditClipboards.MAX_OWNER; i++) assertNotNull(publish(storage, "alice", FIXTURE));
+        assertNull(publish(storage, "alice", FIXTURE));
         clock.set(WorldEditClipboards.LIFETIME.toNanos() - 1);
         assertSame(clip, storage.owned("alice", clip.id()));
         clock.incrementAndGet();
         assertNull(storage.owned("alice", clip.id()));
         assertEquals(0, storage.list("alice").size());
-        assertNotNull(storage.publish("alice", FIXTURE, null));
+        assertNotNull(publish(storage, "alice", FIXTURE));
     }
 
     @Test void rejectsDecoderLimitsAndUnsafePayloadBeforeExpandedAllocation() throws IOException {
@@ -62,12 +62,50 @@ class WorldEditSchematicTest {
     @Test void twoBytePaletteIndicesRoundTrip() throws IOException {
         var states = new ArrayList<String>();
         for (int i = 0; i < 256; i++) states.add("minecraft:sample_" + i);
-        var blocks = new WorldEditClipboards.Blocks(FIXTURE.size(), states, List.of(0, 127, 128, 255));
+        var blocks = new WorldEditClipboards.Blocks(new WorldEditClipboards.Dimensions(16, 16, 1),
+                states, java.util.stream.IntStream.range(0, 256).boxed().toList());
         assertEquals(blocks, SpongeSchematic.read(SpongeSchematic.write(blocks, 4999), 4999));
     }
 
+    @Test void expiredPinsAndReservationsStillCountAndReleaseExactlyOnce() {
+        var clock = new AtomicLong();
+        var storage = new WorldEditClipboards(UUID.randomUUID().toString(), clock::get);
+        var large = new WorldEditClipboards.Blocks(new WorldEditClipboards.Dimensions(32, 32, 32),
+                List.of("minecraft:stone"), java.util.Collections.nCopies(32_768, 0));
+        var clip = publish(storage, "alice", large);
+        var preview = storage.pin(clip);
+        var save = storage.pin(clip);
+        clock.set(WorldEditClipboards.LIFETIME.toNanos());
+        assertNull(storage.owned("alice", clip.id()));
+        assertEquals(32_768, storage.chargedCells());
+        var load = storage.reserve(32_768, WorldEditClipboards.TRANSFORM_BUDGET);
+        assertNotNull(load);
+        assertNull(storage.reserve(1, 0));
+        assertNull(storage.reserve(0, 1));
+        assertNotNull(storage.publish("alice", FIXTURE, null, load));
+        load.close();
+        load.close();
+        assertEquals(32_772, storage.chargedCells());
+        assertEquals(0, storage.chargedTransforms());
+        preview.close();
+        storage.clear();
+        assertEquals(32_768, storage.chargedCells());
+        save.close();
+        assertEquals(0, storage.chargedCells());
+    }
+
+    private static WorldEditClipboards.Clip publish(WorldEditClipboards storage, String owner, WorldEditClipboards.Blocks blocks) {
+        try (var budget = storage.reserve(blocks.size().volume(), 0)) {
+            assertNotNull(budget);
+            return storage.publish(owner, blocks, null, budget);
+        }
+    }
+
     @Test void readWriteAndCollisionStayInTheConfiguredRoot() throws IOException {
+        assumeProductionFileIo();
         Path root = Files.createDirectory(temp.resolve("active-root"));
+        assertNull(SchematicFiles.probe(root).readReason());
+        assertNull(SchematicFiles.probe(root).writeReason());
         byte[] bytes = SpongeSchematic.write(FIXTURE, 4999);
         assertFalse(SchematicFiles.save(root, "cancelled.schem", bytes, () -> false));
         assertFalse(Files.exists(root.resolve("cancelled.schem")));
@@ -83,7 +121,41 @@ class WorldEditSchematicTest {
         try (var files = Files.list(root)) { assertEquals(1, files.count()); }
     }
 
+    @Test void actualSaveHonorsTheRegistryPublicationWinner() throws IOException {
+        assumeProductionFileIo();
+        Path root = Files.createDirectory(temp.resolve("publication-root"));
+        byte[] bytes = SpongeSchematic.write(FIXTURE, 4999);
+        var clock = new AtomicLong();
+        var registry = new WorldEditOperationRegistry(clock::get, 4, java.time.Duration.ofMinutes(15));
+        var timeout = java.time.Duration.ofSeconds(1);
+        var stopped = registry.admit("owner", UUID.randomUUID().toString(), "a".repeat(64), timeout, 1);
+        assertTrue(stopped.lease().claim());
+        assertFalse(SchematicFiles.save(root, "stopped.schem", bytes, () -> {
+            registry.lookup("owner", stopped.operation().operationId(), true);
+            return true;
+        }, stopped.lease()::beginPublication).committed());
+        assertTrue(stopped.lease().settle(WorldEditOperationRegistry.Evidence.STOPPED));
+        assertFalse(Files.exists(root.resolve("stopped.schem")));
+
+        var committed = registry.admit("owner", UUID.randomUUID().toString(), "a".repeat(64), timeout, 1);
+        assertTrue(committed.lease().claim());
+        assertTrue(SchematicFiles.save(root, "committed.schem", bytes, () -> true, () -> {
+            assertTrue(committed.lease().beginPublication());
+            clock.addAndGet(timeout.toNanos());
+            var lateStop = registry.lookup("owner", committed.operation().operationId(), true).operation();
+            assertTrue(lateStop.timedOut());
+            assertTrue(lateStop.publicationAdmitted());
+            assertFalse(lateStop.quiesced());
+            assertEquals(1, registry.activeCount());
+            return true;
+        }).committed());
+        assertArrayEquals(bytes, SchematicFiles.read(root, "committed.schem"));
+        assertTrue(committed.lease().settle(WorldEditOperationRegistry.Evidence.COMPLETED, 0, null, null, "committed.schem"));
+        assertEquals(0, registry.activeCount());
+    }
+
     @Test void refusesFileLinksAndLinkedRoot() throws IOException {
+        assumeProductionFileIo();
         Path root = Files.createDirectory(temp.resolve("active-root"));
         Path outside = Files.write(temp.resolve("outside.schem"), new byte[]{1, 2});
         Files.createLink(root.resolve("hard.schem"), outside);
@@ -99,6 +171,7 @@ class WorldEditSchematicTest {
     }
 
     @Test void commitCannotPublishIntoAReplacedRoot() throws IOException {
+        assumeProductionFileIo();
         Path root = Files.createDirectory(temp.resolve("active-root"));
         Path moved = temp.resolve("moved-root");
         byte[] bytes = SpongeSchematic.write(FIXTURE, 4999);
@@ -121,6 +194,10 @@ class WorldEditSchematicTest {
         }
         assertFalse(Files.exists(root.resolve("sample.schem")));
         assertFalse(Files.exists(moved.resolve("sample.schem")));
+    }
+
+    private static void assumeProductionFileIo() {
+        assumeTrue(SchematicFiles.platformReason() == null, "Production schematic I/O is unavailable on this platform.");
     }
 
     private static byte[] mutate(byte[] raw, String field, int highByte) throws IOException {

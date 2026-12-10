@@ -19,12 +19,12 @@ final class WorldEditOperationRegistry {
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile(UUID_TEXT);
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
 
-    enum State { QUEUED, RUNNING, CANCEL_REQUESTED, TIMED_OUT, COMPLETED, FAILED, CANCELLED, OUTCOME_UNCERTAIN }
+    enum State { QUEUED, RUNNING, PUBLISHING, CANCEL_REQUESTED, TIMED_OUT, COMPLETED, FAILED, CANCELLED, OUTCOME_UNCERTAIN }
     enum Evidence { COMPLETED, FAILED, STOPPED }
 
     record Snapshot(String operationId, State state, boolean started, boolean stopRequested,
                     boolean timedOut, boolean quiesced, int changed, String detail, String clipboardId,
-                    String schematicName) {}
+                    String schematicName, boolean publicationAdmitted) {}
     record Lookup(Snapshot operation, String error) {}
     record Admission(Snapshot operation, Lease lease, String error) {}
     private record RequestKey(String owner, String idempotencyKey) {}
@@ -41,6 +41,7 @@ final class WorldEditOperationRegistry {
         boolean stopRequested;
         boolean timedOut;
         boolean quiesced;
+        boolean publicationAdmitted;
         long finishedAt;
         int changed;
         String detail;
@@ -57,7 +58,8 @@ final class WorldEditOperationRegistry {
         }
 
         Snapshot snapshot() {
-            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail, clipboardId, schematicName);
+            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail, clipboardId,
+                    schematicName, publicationAdmitted);
         }
     }
 
@@ -84,6 +86,17 @@ final class WorldEditOperationRegistry {
             }
         }
 
+        /** The single decision point that orders a stop against a file or clipboard publication. */
+        boolean beginPublication() {
+            synchronized (WorldEditOperationRegistry.this) {
+                sweep(clock.getAsLong());
+                if (closed || entry.state != State.RUNNING || entry.stopRequested) return false;
+                entry.publicationAdmitted = true;
+                entry.state = State.PUBLISHING;
+                return true;
+            }
+        }
+
         /** Call only after the executor and its downstream work have quiesced. */
         boolean settle(Evidence evidence) {
             return settle(evidence, 0, null);
@@ -95,7 +108,7 @@ final class WorldEditOperationRegistry {
 
         boolean settle(Evidence evidence, int changed, String detail, String clipboardId, String schematicName) {
             synchronized (WorldEditOperationRegistry.this) {
-                if (!entry.started || entry.quiesced) return false;
+                if (!entry.started || entry.quiesced || evidence == Evidence.STOPPED && entry.publicationAdmitted) return false;
                 long now = clock.getAsLong();
                 sweep(now);
                 entry.changed = changed;
@@ -235,7 +248,7 @@ final class WorldEditOperationRegistry {
     private void requestStop(Entry entry, boolean timeout, long now) {
         entry.stopRequested = true;
         entry.timedOut |= timeout;
-        if (entry.state == State.OUTCOME_UNCERTAIN) return;
+        if (entry.state == State.OUTCOME_UNCERTAIN || entry.publicationAdmitted) return;
         if (!entry.started) {
             finish(entry, entry.timedOut ? State.TIMED_OUT : State.CANCELLED, now);
         } else {

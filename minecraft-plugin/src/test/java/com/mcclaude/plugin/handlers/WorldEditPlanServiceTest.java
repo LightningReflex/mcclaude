@@ -128,6 +128,22 @@ class WorldEditPlanServiceTest {
         assertEquals("worldedit_history_unavailable", error(fixture.service.handle(OWNER, REDO, request("operation_id", undone))));
     }
 
+    @Test void rejectedPreviewReleasesItsTransformBudgetAndClipboardPin() {
+        var fixture = new Fixture();
+        var storage = fixture.service.clipboards;
+        var blocks = new WorldEditClipboards.Blocks(new WorldEditClipboards.Dimensions(1, 1, 1),
+                List.of("minecraft:stone"), List.of(0));
+        try (var budget = storage.reserve(1, 0)) {
+            fixture.rejectClipboard = storage.publish(OWNER, blocks, null, budget).id();
+        }
+        var input = WorldEditPlan.parsePayload("{\"steps\":[{\"type\":\"paste\"}]}");
+        assertEquals("worldedit_plan_invalid", error(fixture.service.handle(OWNER, PREVIEW, input)));
+        assertEquals(0, storage.chargedTransforms());
+        fixture.clock.set(WorldEditClipboards.LIFETIME.toNanos());
+        fixture.service.tick();
+        assertEquals(0, storage.chargedCells());
+    }
+
     private static final class FakeTarget implements Target {
         final UUID id = UUID.randomUUID();
         final Map<Point, BlockData> blocks = new HashMap<>();
@@ -149,6 +165,7 @@ class WorldEditPlanServiceTest {
         final WorldEditPlanService service;
         Runnable onClose = () -> {};
         long policy;
+        String rejectClipboard;
 
         Fixture() { this(new FakeTarget(), new AtomicLong()); }
         Fixture(FakeTarget world, AtomicLong clock) {
@@ -173,6 +190,10 @@ class WorldEditPlanServiceTest {
         @Override public int maxConcurrent() { return 1; }
         @Override public WorldEditPlan prepare(JsonObject input, int maxVolume,
                 java.util.function.Function<String, WorldEditClipboards.Clip> clips) {
+            if (rejectClipboard != null) {
+                assertNotNull(clips.apply(rejectClipboard));
+                throw invalid("Deliberately reject a preview after pinning its source.");
+            }
             var first = new Bounds(FIRST, FIRST.offset(63, 0, 0));
             var second = new Bounds(LAST, LAST);
             var plan = new WorldEditPlan(world, List.of(new Step(first, (s, p) -> true, (s, p) -> STONE),
