@@ -472,10 +472,48 @@ const editStart = {
 
 server.tool(
   "worldedit_preview_plan",
-  "Validate explicit cuboid set/replace steps in loaded chunks and get an expiring plan ID and upper bound. Preview does not sample or modify blocks.",
+  "Validate explicit cuboid set, replace, copy or paste steps and get an expiring plan ID. Copy must be the only step. Paste uses an existing clipboard and does not change it.",
   { server: editServer, world_id: z.uuid().describe("Loaded World UUID from get_server_capabilities"), steps: worldEditSteps },
   async ({ server, world_id, steps }, { signal }) => handleWorldEditOperation(
     server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps }, signal),
+);
+
+server.tool(
+  "worldedit_get_context",
+  "Read metadata for this installation's temporary clipboards and recent WorldEdit operations.",
+  { server: editServer },
+  async ({ server }, { signal }) => handleWorldEditOperation(server.toLowerCase(), "worldedit_get_context", {}, signal),
+);
+
+server.tool(
+  "worldedit_list_schematics",
+  "List bounded .schem metadata from the editor's configured schematic directory.",
+  { server: editServer },
+  async ({ server }, { signal }) => handleWorldEditOperation(server.toLowerCase(), "worldedit_list_schematics", {}, signal),
+);
+
+const schematicStart = {
+  ...editStart,
+  epoch: z.uuid().describe("Current operation_registry.epoch from get_server_capabilities or worldedit_get_context"),
+  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\.schem$/).describe("Exact .schem filename in the editor's schematic directory"),
+};
+
+server.tool(
+  "worldedit_load_schematic",
+  "With the user's explicit permission for this named schematic, load a supported Sponge v3 file into a temporary clipboard. Poll the returned operation ID.",
+  schematicStart,
+  async ({ server, name, epoch, idempotency_key, timeout_ms = 30_000 }, { signal }) =>
+    handleWorldEditOperation(server.toLowerCase(), "worldedit_load_schematic",
+      { name, epoch: epoch.toLowerCase(), idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),
+);
+
+server.tool(
+  "worldedit_save_schematic",
+  "With the user's explicit permission for this named destination, save an installation-owned clipboard as a new Sponge v3 file. Existing names are refused.",
+  { ...schematicStart, clipboard_id: operationIdInput },
+  async ({ server, name, epoch, clipboard_id, idempotency_key, timeout_ms = 30_000 }, { signal }) =>
+    handleWorldEditOperation(server.toLowerCase(), "worldedit_save_schematic",
+      { name, epoch: epoch.toLowerCase(), clipboard_id, idempotency_key: idempotency_key.toLowerCase(), timeout_ms }, signal),
 );
 
 server.tool(

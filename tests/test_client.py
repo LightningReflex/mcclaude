@@ -79,6 +79,8 @@ class InstructionTests(unittest.TestCase):
         self.assertIn("minecraft:orange_concrete_powder", codex)
         self.assertIn('"entries":[{"block":{"id":"minecraft:orange_concrete"},"weight":1}', codex)
         self.assertIn('{"block":{"id":"minecraft:orange_wool"},"weight":1}', codex)
+        self.assertIn("Before loading, pasting, saving or overwriting a schematic, ask the user explicitly", codex)
+        self.assertIn("Ask separately before overwrite", codex)
         self.assertIn("worldedit.enabled", codex)
         self.assertIn("BlueMap", codex)
         self.assertIn("Do not dispatch raw WorldEdit/FAWE commands", codex)

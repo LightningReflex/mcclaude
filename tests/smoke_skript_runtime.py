@@ -95,10 +95,10 @@ class Mcp:
         request = self.send(method, params)
         return self.collect(request)[request]
 
-    def send_tool(self, name, **kwargs):
+    def send_tool(self, name, /, **kwargs):
         return self.send("tools/call", {"name": name, "arguments": {"server": self.server, **kwargs}})
 
-    def tool(self, name, *, error=None, **kwargs):
+    def tool(self, name, /, *, error=None, **kwargs):
         request = self.send_tool(name, **kwargs)
         result = self.collect(request)[request]
         assert bool(result.get("isError")) == (error is not None), result

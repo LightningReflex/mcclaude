@@ -1,7 +1,7 @@
 import { z } from "zod";
 
-const coordinate = z.tuple([z.int(), z.int(), z.int()]).describe("Absolute [x, y, z] block coordinates");
 const coordinateLimit = z.int().min(-30_000_000).max(30_000_000);
+const coordinate = z.tuple([coordinateLimit, coordinateLimit, coordinateLimit]).describe("Absolute [x, y, z] block coordinates");
 const bounds = z.strictObject({ min: coordinate, max: coordinate });
 const blockId = z.string().regex(/^minecraft:[a-z0-9_]{1,63}$/);
 const property = z.string().regex(/^[a-z0-9_]{1,32}$/);
@@ -42,4 +42,13 @@ const pattern: z.ZodType = z.lazy(() => z.discriminatedUnion("type", [
 export const worldEditSteps = z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("set"), bounds, pattern }),
   z.strictObject({ type: z.literal("replace"), bounds, mask, pattern }),
+  z.strictObject({ type: z.literal("copy"), bounds }),
+  z.strictObject({
+    type: z.literal("paste"),
+    clipboard_id: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+    destination: coordinate,
+    rotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+    mirror: z.enum(["none", "x", "z"]),
+    ignore_air: z.boolean(),
+  }),
 ])).min(1).max(8);

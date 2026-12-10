@@ -357,7 +357,8 @@ public class WebSocketClient extends WebSocketListener {
     private void dispatchRequest(WebSocket connection, String id, String type, JsonElement payload) {
         switch (type) {
             case WorldEditOperations.STATUS, WorldEditOperations.CANCEL, WorldEditOperations.PREVIEW,
-                 WorldEditOperations.EXECUTE, WorldEditOperations.UNDO, WorldEditOperations.REDO -> {
+                 WorldEditOperations.EXECUTE, WorldEditOperations.UNDO, WorldEditOperations.REDO,
+                 WorldEditOperations.CONTEXT, WorldEditOperations.LIST, WorldEditOperations.LOAD, WorldEditOperations.SAVE -> {
                 JsonObject result = new JsonObject();
                 JsonObject error = new JsonObject();
                 error.addProperty("code", "worldedit_identity_required");

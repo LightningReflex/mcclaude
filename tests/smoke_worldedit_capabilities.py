@@ -9,6 +9,7 @@ import socket
 import subprocess
 import tempfile
 from uuid import uuid4
+from zipfile import ZipFile
 
 from smoke_skript_runtime import Mcp, free_port, wait_for, write
 from process_test_support import WINDOWLESS
@@ -17,7 +18,7 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_plans(mcp, world_id, identity):
+def check_plans(mcp, world_id, identity, schematic_root, epoch):
     preview_tool = "worldedit_preview_plan"
     status_tool = "worldedit_operation_status"
     start_tool = "worldedit_execute_plan"
@@ -218,7 +219,102 @@ def check_plans(mcp, world_id, identity):
     retired = mcp.tool(status_tool, operation_id=first)
     assert retired["state"] == "completed" and not retired["history_available"], retired
     print("disposable plan preview, exact placement, simplex, undo/redo and conflicts passed")
-    return preview([set_step([0, 150, 0], [0, 150, 0], block("stone"))])["plan_id"]
+
+    copy = {"type": "copy", "bounds": bounds([0, 155, 0], [1, 155, 2])}
+    command("setblock 0 155 0 oak_stairs[facing=east]")
+    command("setblock 0 155 2 orange_wool")
+    command("fill 10 155 2 12 155 3 red_wool")
+    command("setblock 11 155 2 chest")
+    command("setblock 13 155 3 gold_block")
+    before_copy = mcp.tool("worldedit_get_context")["clipboards"]
+    copy_plan = preview([copy])
+    assert copy_plan["world_snapshot"] is False
+    assert mcp.tool("worldedit_get_context")["clipboards"] == before_copy
+    copied = finished(execute(copy_plan))
+    assert copied["state"] == "completed" and copied["changed_blocks"] == 0 and not copied["history_available"], copied
+    clip = copied["clipboard_id"]
+    context = mcp.tool("worldedit_get_context")
+    assert context["clipboards"][0]["dimensions"] == [2, 1, 3], context
+    assert context["recent_operations"][0]["clipboard_id"] == clip, context
+    original_seed = identity.read_bytes()
+    try:
+        identity.write_text(json.dumps({"seed": os.urandom(32).hex()}), encoding="utf-8")
+        assert not mcp.tool("worldedit_get_context")["clipboards"]
+        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[
+            {"type": "paste", "clipboard_id": clip, "destination": [10, 155, 2], "rotation": 90, "mirror": "x", "ignore_air": True}])
+    finally:
+        identity.write_bytes(original_seed)
+    paste = {"type": "paste", "clipboard_id": clip, "destination": [10, 155, 2],
+             "rotation": 90, "mirror": "x", "ignore_air": True}
+    mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[copy, paste])
+    pasted_plan = preview([paste])
+    assert pasted_plan["bounds"] == bounds([10, 155, 2], [12, 155, 3]), pasted_plan
+    assert pasted_plan["max_block_visits"] == 6, pasted_plan
+    check_block(12, 155, 3, "red_wool")
+    command("setblock 0 155 0 blue_wool")
+    pasted = finished(execute(pasted_plan))
+    assert pasted["state"] == "completed" and pasted["changed_blocks"] == 2, pasted
+    check_block(12, 155, 3, "oak_stairs[facing=north]")
+    check_block(10, 155, 3, "orange_wool")
+    check_block(12, 155, 2, "red_wool")
+    check_block(11, 155, 2, "chest")
+    check_block(13, 155, 3, "gold_block")
+    unpasted = inverse("worldedit_undo_operation", pasted)
+    assert unpasted["changed_blocks"] == 2, unpasted
+    check_block(12, 155, 3, "red_wool")
+    repasted = inverse("worldedit_redo_operation", unpasted)
+    assert repasted["changed_blocks"] == 2, repasted
+    command("setblock 12 155 3 gold_block")
+    conflict = inverse("worldedit_undo_operation", repasted)
+    assert conflict["detail"] == "history_conflict" and conflict["changed_blocks"] == 0, conflict
+
+    save_tool = "worldedit_save_schematic"
+    load_tool = "worldedit_load_schematic"
+    name = "fixture.schem"
+    save_key = str(uuid4())
+    params = {"epoch": epoch, "name": name, "clipboard_id": clip, "idempotency_key": save_key}
+    saving = mcp.tool(save_tool, **params)
+    assert mcp.tool(save_tool, **params)["operation_id"] == saving["operation_id"]
+    saved = finished(saving)
+    assert saved["state"] == "completed" and saved["schematic"] == name, saved
+    saved_file = schematic_root / name
+    original = saved_file.read_bytes()
+    assert original.startswith(b"\x1f\x8b")
+    listing = mcp.tool("worldedit_list_schematics")
+    assert listing["items"] == [{"name": name, "bytes": len(original), "format": "sponge_v3_candidate"}], listing
+    collision = finished(mcp.tool(save_tool, **{**params, "idempotency_key": str(uuid4())}))
+    assert collision["detail"] == "schematic_already_exists" and saved_file.read_bytes() == original, collision
+    loaded = finished(mcp.tool(load_tool, epoch=epoch, name=name, idempotency_key=str(uuid4())))
+    assert loaded["state"] == "completed" and loaded["clipboard_id"] != clip, loaded
+    command("fill 16 155 2 17 155 4 red_wool")
+    command("setblock 17 155 2 chest")
+    paste.update(clipboard_id=loaded["clipboard_id"], destination=[16, 155, 2], rotation=0, mirror="z", ignore_air=False)
+    loaded_paste = finished(execute(preview([paste])))
+    assert loaded_paste["state"] == "completed" and loaded_paste["changed_blocks"] == 5, loaded_paste
+    check_block(16, 155, 4, "oak_stairs[facing=east]")
+    check_block(16, 155, 2, "orange_wool")
+    check_block(17, 155, 4, "air")
+    check_block(17, 155, 2, "chest")
+    loaded_undo = inverse("worldedit_undo_operation", loaded_paste)
+    assert loaded_undo["changed_blocks"] == 5, loaded_undo
+    check_block(17, 155, 4, "red_wool")
+    (schematic_root / "broken.schem").write_bytes(b"not a schematic")
+    rejected_file = finished(mcp.tool(load_tool, epoch=epoch, name="broken.schem", idempotency_key=str(uuid4())))
+    assert rejected_file["state"] == "failed" and "clipboard_id" not in rejected_file, rejected_file
+    mcp.tool(load_tool, error="worldedit_operation_epoch_unavailable", epoch=str(uuid4()), name=name,
+             idempotency_key=str(uuid4()))
+    too_big_copy = preview([{"type": "copy", "bounds": bounds([0, 170, 0], [31, 185, 15])}])
+    before_abort = {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]}
+    cancelled_copy = execute(too_big_copy)
+    mcp.tool("worldedit_cancel_operation", operation_id=cancelled_copy["operation_id"])
+    stopped_copy = finished(cancelled_copy)
+    assert stopped_copy["state"] == "cancelled" and "clipboard_id" not in stopped_copy, stopped_copy
+    timed_copy = finished(execute(too_big_copy, timeout_ms=250))
+    assert timed_copy["timed_out"] and "clipboard_id" not in timed_copy, timed_copy
+    assert {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]} == before_abort
+    assert not list(schematic_root.glob("*.tmp"))
+    print("disposable clipboard and configured Sponge v3 schematic round trip passed")
+    return too_big_copy["plan_id"]
 
 
 def run_case(name, server_jar, extra_jars, legacy_plugin=None):
@@ -233,13 +329,21 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
     token = "disposable-" + os.urandom(24).hex()
     write(server / "eula.txt", "eula=true\n")
     write(server / "server.properties", f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\n"
-          "view-distance=3\nsimulation-distance=3\n")
+          "level-type=minecraft:flat\nlevel-seed=42\nview-distance=3\nsimulation-distance=3\n")
     write(server / "plugins/McClaude/config.yml", f"server-url: ws://127.0.0.1:{relay_port}/ws/plugin\n"
           f"server-token: '{token}'\nserver-name: disposable-{name}\n"
           "allowed-paths: ['']\nblocked-files: []\nblocked-commands: []\n")
     shutil.copyfile(legacy_plugin or ROOT / "minecraft-plugin/build/libs/McClaude.jar", server / "plugins/McClaude.jar")
     for jar in extra_jars:
         shutil.copyfile(jar, server / "plugins" / jar.name)
+    schematic_root = work / "configured-schematic-folder"
+    if name in {"fawe", "worldedit"}:
+        schematic_root.mkdir()
+        vendor, config, resource = (("FastAsyncWorldEdit", "worldedit-config.yml", "defaults/worldedit-config.yml")
+                                    if name == "fawe" else ("WorldEdit", "config.yml", "defaults/config.yml"))
+        with ZipFile(extra_jars[0]) as jar:
+            config_text = jar.read(resource).decode("utf-8").replace("dir: schematics", f"dir: {json.dumps(schematic_root.as_posix())}")
+        write(server / "plugins" / vendor / config, config_text)
     identity = work / "identity.json"
     with os.fdopen(os.open(identity, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump({"seed": os.urandom(32).hex()}, stream)
@@ -271,6 +375,8 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
                 assert "skript" in mcp.tool("get_server_capabilities")
                 for operation in ("worldedit_operation_status", "worldedit_cancel_operation"):
                     mcp.tool(operation, error="worldedit_capability_unavailable", operation_id=f"{uuid4()}.{uuid4()}")
+                for operation in ("worldedit_get_context", "worldedit_list_schematics"):
+                    mcp.tool(operation, error="worldedit_capability_unavailable")
                 mcp.tool("worldedit_execute_plan", error="worldedit_capability_unavailable",
                          plan_id=f"{uuid4()}.{uuid4()}", idempotency_key=str(uuid4()))
                 print("legacy plugin: existing capabilities work and operation tools report unavailable")
@@ -322,7 +428,7 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None):
                 assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
             if name in {"fawe", "worldedit"}:
                 world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
-                previous_plan = check_plans(mcp, world_id, identity)
+                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch)
             if name == "fawe":
                 def reload_inventory(previous):
                     minecraft.stdin.write("mcclaude reload\n")

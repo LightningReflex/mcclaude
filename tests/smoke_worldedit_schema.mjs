@@ -16,7 +16,7 @@ try {
   }
   collect(schema);
   const typeNames = new Set(nodes.map(node => node.properties.type.const ?? node.properties.type.enum?.[0]));
-  for (const name of ["set", "replace", "conditional", "simplex", "block", "material", "simplex_threshold", "y_range", "existing"]) {
+  for (const name of ["set", "replace", "copy", "paste", "conditional", "simplex", "block", "material", "simplex_threshold", "y_range", "existing"]) {
     assert(typeNames.has(name), name);
   }
   assert(nodes.every(node => node.additionalProperties === false));
@@ -33,6 +33,11 @@ try {
   assert(!worldEditSteps.safeParse([{ ...step, mask: { type: "air", extra: true } }]).success);
   assert(!worldEditSteps.safeParse([{ ...step, mask: { type: "block_state" } }]).success);
   assert(!worldEditSteps.safeParse([{ ...step, pattern: { ...step.pattern, else: undefined } }]).success);
+  const clip = "12345678-1234-1234-1234-123456789abc.12345678-1234-1234-1234-123456789abc";
+  const paste = { type: "paste", clipboard_id: clip, destination: [0, 100, 0], rotation: 90, mirror: "x", ignore_air: true };
+  assert(worldEditSteps.safeParse([paste]).success);
+  assert(!worldEditSteps.safeParse([{ ...paste, rotation: 45 }]).success);
+  assert(!worldEditSteps.safeParse([{ ...paste, ignore_air: "false" }]).success);
   console.log("Published strict recursive WorldEdit plan schema passed");
 } finally {
   await client.close();

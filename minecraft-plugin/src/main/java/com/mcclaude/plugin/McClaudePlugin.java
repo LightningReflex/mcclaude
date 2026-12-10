@@ -42,7 +42,7 @@ public class McClaudePlugin extends JavaPlugin {
     private String worldEditVersionPolicy;
     private int worldEditMaxOperationVolume;
     private int worldEditMaxConcurrentOperations;
-    private long worldEditPolicyRevision;
+    private volatile long worldEditPolicyRevision;
     public record WorldEditInventorySnapshot(boolean conflict, boolean unavailable, Instant refreshedAt) {}
 
     private static final WorldEditInventorySnapshot INVENTORY_PENDING = new WorldEditInventorySnapshot(false, true, null);

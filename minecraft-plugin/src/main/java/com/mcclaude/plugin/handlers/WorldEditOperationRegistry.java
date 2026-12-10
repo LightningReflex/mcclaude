@@ -2,6 +2,8 @@ package com.mcclaude.plugin.handlers;
 
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -21,7 +23,8 @@ final class WorldEditOperationRegistry {
     enum Evidence { COMPLETED, FAILED, STOPPED }
 
     record Snapshot(String operationId, State state, boolean started, boolean stopRequested,
-                    boolean timedOut, boolean quiesced, int changed, String detail) {}
+                    boolean timedOut, boolean quiesced, int changed, String detail, String clipboardId,
+                    String schematicName) {}
     record Lookup(Snapshot operation, String error) {}
     record Admission(Snapshot operation, Lease lease, String error) {}
     private record RequestKey(String owner, String idempotencyKey) {}
@@ -41,6 +44,8 @@ final class WorldEditOperationRegistry {
         long finishedAt;
         int changed;
         String detail;
+        String clipboardId;
+        String schematicName;
 
         Entry(RequestKey key, String id, String digest, String reference, long timeoutNanos, long now) {
             this.key = key;
@@ -52,7 +57,7 @@ final class WorldEditOperationRegistry {
         }
 
         Snapshot snapshot() {
-            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail);
+            return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail, clipboardId, schematicName);
         }
     }
 
@@ -85,12 +90,18 @@ final class WorldEditOperationRegistry {
         }
 
         boolean settle(Evidence evidence, int changed, String detail) {
+            return settle(evidence, changed, detail, null, null);
+        }
+
+        boolean settle(Evidence evidence, int changed, String detail, String clipboardId, String schematicName) {
             synchronized (WorldEditOperationRegistry.this) {
                 if (!entry.started || entry.quiesced) return false;
                 long now = clock.getAsLong();
                 sweep(now);
                 entry.changed = changed;
                 entry.detail = detail;
+                entry.clipboardId = clipboardId;
+                entry.schematicName = schematicName;
                 finish(entry, switch (evidence) {
                     case COMPLETED -> State.COMPLETED;
                     case FAILED -> State.FAILED;
@@ -111,7 +122,7 @@ final class WorldEditOperationRegistry {
     }
 
     private final String epoch = UUID.randomUUID().toString();
-    private final Map<String, Entry> operations = new HashMap<>();
+    private final LinkedHashMap<String, Entry> operations = new LinkedHashMap<>();
     private final Map<RequestKey, Entry> requests = new HashMap<>();
     private final LongSupplier clock;
     private final int capacity;
@@ -190,6 +201,12 @@ final class WorldEditOperationRegistry {
     synchronized int activeCount() {
         sweep(clock.getAsLong());
         return active;
+    }
+
+    synchronized List<Snapshot> recent(String owner) {
+        sweep(clock.getAsLong());
+        return operations.reversed().values().stream().filter(entry -> entry.key.owner().equals(owner))
+                .limit(16).map(Entry::snapshot).toList();
     }
 
     synchronized void close() {

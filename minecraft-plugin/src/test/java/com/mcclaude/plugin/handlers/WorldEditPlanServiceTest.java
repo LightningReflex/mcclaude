@@ -171,7 +171,8 @@ class WorldEditPlanServiceTest {
         @Override public long policy() { return policy; }
         @Override public int maxVolume() { return MAX_VOLUME; }
         @Override public int maxConcurrent() { return 1; }
-        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume) {
+        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume,
+                java.util.function.Function<String, WorldEditClipboards.Clip> clips) {
             var first = new Bounds(FIRST, FIRST.offset(63, 0, 0));
             var second = new Bounds(LAST, LAST);
             var plan = new WorldEditPlan(world, List.of(new Step(first, (s, p) -> true, (s, p) -> STONE),

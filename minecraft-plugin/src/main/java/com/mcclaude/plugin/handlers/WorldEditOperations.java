@@ -15,12 +15,18 @@ public final class WorldEditOperations {
     public static final String EXECUTE = "worldedit_execute_plan";
     public static final String UNDO = "worldedit_undo_operation";
     public static final String REDO = "worldedit_redo_operation";
+    public static final String CONTEXT = "worldedit_get_context";
+    public static final String LIST = "worldedit_list_schematics";
+    public static final String LOAD = "worldedit_load_schematic";
+    public static final String SAVE = "worldedit_save_schematic";
     private static final String[] PLAN_TOOLS = {PREVIEW, EXECUTE, UNDO, REDO};
+    private static final String[] SCHEMATIC_TOOLS = {LIST, LOAD, SAVE};
 
     private final WorldEditOperationRegistry operations;
     private final WorldEditOperationAuth auth;
     private final McClaudePlugin plugin;
     private final WorldEditPlanService plans;
+    private final WorldEditSchematicService schematics;
     private final AtomicInteger pendingPlans = new AtomicInteger();
 
     public WorldEditOperations() {
@@ -40,11 +46,12 @@ public final class WorldEditOperations {
         this.auth = auth;
         this.plugin = plugin;
         this.plans = plugin == null ? null : new WorldEditPlanService(plugin, operations);
+        this.schematics = plans == null ? null : new WorldEditSchematicService(plugin, operations, plans);
     }
 
     public static boolean handles(String type) {
         return switch (type) {
-            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO -> true;
+            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO, CONTEXT, LIST, LOAD, SAVE -> true;
             default -> false;
         };
     }
@@ -85,7 +92,15 @@ public final class WorldEditOperations {
         try {
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 try {
-                    reply.accept(withNonce(plans.handle(proof.owner(), type, validated), nonce));
+                    if (LIST.equals(type)) schematics.list(validated, result -> reply.accept(withNonce(result, nonce)));
+                    else {
+                        JsonObject result = switch (type) {
+                            case CONTEXT -> context(proof.owner(), validated);
+                            case LOAD, SAVE -> schematics.start(proof.owner(), type, validated);
+                            default -> plans.handle(proof.owner(), type, validated);
+                        };
+                        reply.accept(withNonce(result, nonce));
+                    }
                 } finally {
                     pendingPlans.decrementAndGet();
                 }
@@ -94,6 +109,20 @@ public final class WorldEditOperations {
             pendingPlans.decrementAndGet();
             reply.accept(withNonce(ToolResponse.error("worldedit_backend_unavailable", "WorldEdit scheduling is unavailable."), nonce));
         }
+    }
+
+    private JsonObject context(String owner, JsonObject request) {
+        if (request.size() != 0) return ToolResponse.error("worldedit_context_invalid", "Unexpected context parameters.");
+        var response = new JsonObject();
+        response.addProperty("success", true);
+        response.addProperty("epoch", operations.epoch());
+        response.add("clipboards", plans.clipboards.list(owner));
+        var recent = new com.google.gson.JsonArray();
+        for (var entry : operations.recent(owner)) {
+            recent.add(result(new WorldEditOperationRegistry.Lookup(entry, null), plans.historyAvailable(entry.operationId())));
+        }
+        response.add("recent_operations", recent);
+        return response;
     }
 
     private static JsonObject withNonce(JsonObject result, String nonce) {
@@ -144,14 +173,20 @@ public final class WorldEditOperations {
         else response.addProperty("changed_blocks", operation.changed());
         response.addProperty("detail", operation.detail());
         response.addProperty("history_available", historyAvailable);
+        if (operation.clipboardId() != null) response.addProperty("clipboard_id", operation.clipboardId());
+        if (operation.schematicName() != null) response.addProperty("schematic", operation.schematicName());
         return response;
     }
 
     void describe(JsonObject worldEdit, boolean canEdit, String unavailableReason) {
         worldEdit.addProperty("active_operations", operations.activeCount());
         var tools = worldEdit.getAsJsonObject("per_tool");
-        for (String type : new String[]{STATUS, CANCEL}) {
+        for (String type : new String[]{STATUS, CANCEL, CONTEXT}) {
             var status = tools.getAsJsonObject(type);
+            if (status == null) {
+                status = new JsonObject();
+                tools.add(type, status);
+            }
             status.addProperty("available", true);
             status.add("unavailable_reason", null);
             status.addProperty("requires_installation_identity", true);
@@ -163,6 +198,9 @@ public final class WorldEditOperations {
         registry.addProperty("retention_seconds", WorldEditOperationRegistry.RETENTION.toSeconds());
         registry.addProperty("record_limit", WorldEditOperationRegistry.CAPACITY);
         registry.addProperty("start_available", canEdit);
+        var stepTypes = new com.google.gson.JsonArray();
+        if (canEdit) for (String step : new String[]{"set", "replace", "copy", "paste"}) stepTypes.add(step);
+        registry.add("step_types", stepTypes);
         worldEdit.add("operation_registry", registry);
         var limits = worldEdit.getAsJsonObject("resource_limits");
         limits.addProperty("max_operation_volume", plans.maxVolume());
@@ -181,6 +219,26 @@ public final class WorldEditOperations {
             status.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
             status.addProperty("requires_installation_identity", true);
         }
+        for (String type : SCHEMATIC_TOOLS) {
+            var status = new JsonObject();
+            status.addProperty("available", canEdit);
+            status.addProperty("unavailable_reason", canEdit ? null : unavailableReason);
+            status.addProperty("requires_installation_identity", true);
+            tools.add(type, status);
+        }
+        var clipboard = new JsonObject();
+        clipboard.addProperty("retention_seconds", WorldEditClipboards.LIFETIME.toSeconds());
+        clipboard.addProperty("max_per_installation", WorldEditClipboards.MAX_OWNER);
+        clipboard.addProperty("max_server_clipboards", WorldEditClipboards.CAPACITY);
+        clipboard.addProperty("max_total_cells", WorldEditClipboards.CELL_BUDGET);
+        clipboard.addProperty("native_player_context_available", false);
+        worldEdit.add("clipboards", clipboard);
+        var files = new JsonObject();
+        files.addProperty("format", "sponge_v3_blocks_current_data_version");
+        files.addProperty("max_compressed_bytes", SpongeSchematic.MAX_COMPRESSED);
+        files.addProperty("max_decoded_bytes", SpongeSchematic.MAX_DECODED);
+        files.addProperty("overwrite_available", false);
+        worldEdit.add("schematics", files);
         describeGroup(worldEdit, "patterns", canEdit, unavailableReason, "block", "weighted", "existing", "simplex",
                 "linear_2d", "linear_3d", "conditional", "offset", "spread", "surface_spread");
         describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "existing", "solid", "surface",
@@ -209,9 +267,13 @@ public final class WorldEditOperations {
 
     public void tick() { operations.activeCount(); }
 
-    public void runBatches() { plans.tick(); }
+    public void runBatches() {
+        plans.tick();
+        schematics.tick();
+    }
 
     public void shutdown() {
+        if (schematics != null) schematics.shutdown();
         if (plans != null) plans.shutdown();
         else operations.close();
     }

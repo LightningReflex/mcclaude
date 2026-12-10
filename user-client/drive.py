@@ -75,6 +75,16 @@ _WORLDEDIT_NODES = (
     "`y_range` takes inclusive `min_y` and `max_y`. `simplex_threshold` takes `scale`, `seed`, "
     "and inclusive `min` and `max` from -1000 to 1000."
 )
+_WORLDEDIT_SCHEMATICS = (
+    "Use `worldedit_get_context` for owned clipboard and operation metadata. Copy is one standalone plan step. "
+    "Paste references an existing clipboard, uses the destination as the transformed minimum corner, mirrors before "
+    "rotating clockwise, and has an explicit ignore-air setting. Use the mounted drive to transfer files into the editor's "
+    "configured schematic directory. Its usual default is `plugins/WorldEdit/schematics` or `plugins/FastAsyncWorldEdit/schematics`. "
+    "`worldedit_list_schematics` lists candidate metadata without approval. Before loading, pasting, saving or overwriting "
+    "a schematic, ask the user explicitly, naming the schematic and the action, with destination, bounds and volume where "
+    "relevant. State when dimensions are unknown. Ask separately before overwrite. MCP save creates new files only. "
+    "Load and save support block-only Sponge v3 `.schem` for the server data version. Use the current epoch and poll the operation."
+)
 
 
 class McclaudeRoot(DAVCollection):
@@ -150,6 +160,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` setting defaults to true. Preview explicit cuboid `set` or `replace` steps with `worldedit_preview_plan` using a loaded world UUID. Preview validates the plan without sampling block contents. Submit the returned plan ID through `worldedit_execute_plan` with an idempotency key and check `worldedit_operation_status`. Undo and redo require retained history. Do not dispatch raw WorldEdit or FAWE commands as a fallback.",
         _WORLDEDIT_EXAMPLE,
         _WORLDEDIT_NODES,
+        _WORLDEDIT_SCHEMATICS,
         "BlueMap is optional for future private rendering. Do not install it or expose a public renderer automatically.",
         "",
         "## Player safety",
@@ -279,9 +290,10 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
         note_lines.append("- **Vault** is installed — economy/permissions/chat API bridge. Used by other plugins for economy access (balance, pay, etc.).")
 
     # General notes (always included)
-    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` toggle defaults to true. Use `worldedit_preview_plan` with a loaded world UUID and inclusive cuboid coordinates, at most 64 blocks per axis. Preview validates the plan without sampling block contents. Submit `worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. On a lost reply reuse that key with the same arguments. Follow `worldedit_operation_status`; a stop request does not undo changes. Undo uses an edit or redo operation ID; redo uses the undo operation ID. Keep the ID since retained history can outlast the status record. Selection, schematics, geometry, terrain, and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
+    note_lines.append("**World building:** Call `mcclaude get_server_capabilities` first. The global `worldedit.enabled` toggle defaults to true. Use `worldedit_preview_plan` with a loaded world UUID and inclusive cuboid coordinates, at most 64 blocks per axis. Preview validates the plan without sampling block contents. Submit `worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. On a lost reply reuse that key with the same arguments. Follow `worldedit_operation_status`; a stop request does not undo changes. Undo uses an edit or redo operation ID; redo uses the undo operation ID. Keep the ID since retained history can outlast the status record. Player selection, native player clipboard, geometry, terrain, and BlueMap capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands or parse console output as a fallback.")
     note_lines.append(_WORLDEDIT_EXAMPLE)
     note_lines.append(_WORLDEDIT_NODES)
+    note_lines.append(_WORLDEDIT_SCHEMATICS)
     note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
     if "BlueMap" not in plugin_names:
         rec_lines.append("- **BlueMap** is optional for private future render capture; mention it only when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")

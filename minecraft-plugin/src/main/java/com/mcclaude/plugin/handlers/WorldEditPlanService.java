@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
+import java.util.function.Function;
 
 import static com.mcclaude.plugin.handlers.WorldEditOperationRegistry.Evidence.*;
 import static com.mcclaude.plugin.handlers.WorldEditPlan.*;
@@ -51,7 +52,7 @@ final class WorldEditPlanService {
         long policy();
         int maxVolume();
         int maxConcurrent();
-        WorldEditPlan prepare(JsonObject input, int maxVolume);
+        WorldEditPlan prepare(JsonObject input, int maxVolume, Function<String, WorldEditClipboards.Clip> clips);
         BlockData blockData(String canonical);
     }
 
@@ -71,13 +72,16 @@ final class WorldEditPlanService {
         @Override public long policy() { return plugin.getWorldEditPolicyRevision(); }
         @Override public int maxVolume() { return plugin.getWorldEditMaxOperationVolume(); }
         @Override public int maxConcurrent() { return plugin.getWorldEditMaxConcurrentOperations(); }
-        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume) { return parse(input, maxVolume); }
+        @Override public WorldEditPlan prepare(JsonObject input, int maxVolume, Function<String, WorldEditClipboards.Clip> clips) {
+            return parse(input, maxVolume, clips);
+        }
         @Override public BlockData blockData(String canonical) { return Bukkit.createBlockData(canonical); }
     }
 
     private final Environment environment;
     private final LongSupplier clock;
     private final WorldEditOperationRegistry registry;
+    final WorldEditClipboards clipboards;
     private final Map<String, Preview> previews = new HashMap<>();
     private final Map<String, History> history = new LinkedHashMap<>();
     private volatile Map<String, Long> historyExpirations = Map.of();
@@ -94,6 +98,7 @@ final class WorldEditPlanService {
         this.environment = environment;
         this.registry = registry;
         this.clock = clock;
+        this.clipboards = new WorldEditClipboards(registry.epoch(), clock);
     }
 
     int maxVolume() { return Math.min(MAX_VOLUME, environment.maxVolume()); }
@@ -115,7 +120,7 @@ final class WorldEditPlanService {
         if (access.editor == null) return unavailable(access);
         cleanup();
         if (previews.size() >= PREVIEW_LIMIT) return busy();
-        WorldEditPlan plan = environment.prepare(input, maxVolume());
+        WorldEditPlan plan = environment.prepare(input, maxVolume(), clipboardId -> clipboards.owned(owner, clipboardId));
         String id = registry.epoch() + "." + UUID.randomUUID();
         previews.put(id, new Preview(owner, plan, access.identity, environment.policy(),
                 clock.getAsLong() + Duration.ofSeconds(PREVIEW_SECONDS).toNanos()));
@@ -127,7 +132,7 @@ final class WorldEditPlanService {
         result.addProperty("world_snapshot", false);
         result.addProperty("expires_in_seconds", PREVIEW_SECONDS);
         result.addProperty("history_available", false);
-        result.addProperty("history", "bounded_verified_changes_only");
+        result.addProperty("history", plan.copyOnly() ? "copy_read_only" : "bounded_verified_changes_only");
         return result;
     }
 
@@ -165,6 +170,11 @@ final class WorldEditPlanService {
                 return ToolResponse.error("worldedit_preview_stale", "Editor prerequisites changed. Preview the plan again.");
             }
             plan = preview.plan;
+            for (var clip : plan.clips()) {
+                if (clipboards.owned(owner, clip.id()) != clip) {
+                    return ToolResponse.error("worldedit_clipboard_unavailable", "A preview clipboard has expired.");
+                }
+            }
             if (plan.visits() > maxVolume()) throw invalid("Plan exceeds the current block visit limit.");
             plan.checkLoaded();
             world = plan.world();
@@ -252,12 +262,14 @@ final class WorldEditPlanService {
         }
         jobs.clear();
         previews.clear();
+        clipboards.clear();
         history.clear();
         historyExpirations = Map.of();
         historyBlocks = 0;
     }
 
     private void cleanup() {
+        clipboards.sweep();
         long now = clock.getAsLong();
         previews.values().removeIf(preview -> now - preview.expires >= 0);
         var iterator = history.values().iterator();
@@ -330,6 +342,8 @@ final class WorldEditPlanService {
         boolean claimed;
         boolean historyVerified = true;
         String unconfirmed;
+        WorldEditClipboards.Builder copy;
+        String copiedId;
 
         Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission,
             WorldEditProcessInterlock.Reservation reservation, Target world, Object backend,
@@ -368,6 +382,7 @@ final class WorldEditPlanService {
                     while (preflight < end) verifyExpected(inverse.changes.get(preflight++));
                     return false;
                 }
+                if (plan != null && plan.copyOnly()) return copyBatch();
                 var candidates = new ArrayList<Candidate>(BATCH);
                 boolean done = plan != null ? collectPlan(candidates) : collectInverse(candidates);
                 if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
@@ -379,6 +394,25 @@ final class WorldEditPlanService {
             } catch (RuntimeException | LinkageError ex) {
                 return finish(FAILED, "world_or_backend_unavailable");
             }
+        }
+
+        private boolean copyBatch() {
+            plan.checkLoaded();
+            var bounds = plan.bounds();
+            int volume = (int) bounds.volume();
+            if (copy == null) copy = new WorldEditClipboards.Builder(WorldEditClipboards.Dimensions.of(bounds));
+            int end = Math.min(cursor + BATCH, volume);
+            try {
+                while (cursor < end) copy.add(world.read(bounds.at(cursor++)));
+            } catch (IllegalArgumentException ex) {
+                return finish(FAILED, "copy_block_unavailable");
+            }
+            if (stopping || lease.stopRequested()) return finish(STOPPED, "stop_requested");
+            if (cursor < volume) return false;
+            var published = clipboards.publish(owner, copy.build(), null);
+            if (published == null) return finish(FAILED, "clipboard_capacity");
+            copiedId = published.id();
+            return finish(COMPLETED, null);
         }
 
         private boolean collectPlan(List<Candidate> candidates) {
@@ -512,7 +546,7 @@ final class WorldEditPlanService {
                 String digest = HexFormat.of().formatHex(historyDigest.digest());
                 retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong()));
             }
-            if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail)) reservation.release();
+            if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail, copiedId, null)) reservation.release();
             return true;
         }
     }
