@@ -4,10 +4,36 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 final class WorldEditSupport {
     static final String FAWE_VERSION = "2.16.3";
     static final String WE_VERSION = "7.4.6";
+    private static final String NUMBER = "(0|[1-9][0-9]{0,9})";
+    private static final String RELEASE = NUMBER + "\\." + NUMBER + "\\." + NUMBER;
+    // Bukkit release descriptors use +<short git hash> for FAWE and +<build>-<short git hash> for WE.
+    private static final Pattern FAWE_RELEASE = Pattern.compile(RELEASE + "(?:\\+[0-9a-f]{7})?");
+    private static final Pattern WE_RELEASE = Pattern.compile(RELEASE + "(?:\\+[0-9]{1,10}-[0-9a-f]{7})?");
+    private static final Release TESTED_FAWE = Release.parse(FAWE_VERSION, FAWE_RELEASE);
+    private static final Release TESTED_WE = Release.parse(WE_VERSION, WE_RELEASE);
+
+    private record Release(int major, int minor, int patch) {
+        static Release parse(String version, Pattern grammar) {
+            if (version == null) return null;
+            var match = grammar.matcher(version);
+            if (!match.matches()) return null;
+            try {
+                return new Release(Integer.parseInt(match.group(1)), Integer.parseInt(match.group(2)),
+                        Integer.parseInt(match.group(3)));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+
+        boolean isNewerPatchOf(Release tested) {
+            return major == tested.major && minor == tested.minor && patch > tested.patch;
+        }
+    }
     static final List<String> PLANNED_TOOLS = List.of("get_worldedit_selection", "get_worldedit_clipboard",
             "worldedit_set_region", "worldedit_replace_region", "worldedit_copy_region", "worldedit_paste",
             "worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic",
@@ -72,10 +98,11 @@ final class WorldEditSupport {
             return new Detection(enabled, null, null, "unsupported", "worldedit_not_installed", false);
         if (!installed.enabled())
             return new Detection(enabled, impl, installed.version(), "unsupported", "worldedit_plugin_disabled", false);
-        String tested = impl.equals("fawe") ? FAWE_VERSION : WE_VERSION;
-        String normalized = installed.version() == null ? null : installed.version().split("\\+", 2)[0];
-        boolean exact = tested.equals(normalized);
-        boolean compatible = "compatible-api".equals(policy) && sameApiLine(tested, normalized);
+        Release tested = fawe != null ? TESTED_FAWE : TESTED_WE;
+        Release installedRelease = Release.parse(installed.version(), fawe != null ? FAWE_RELEASE : WE_RELEASE);
+        boolean exact = tested.equals(installedRelease);
+        boolean compatible = "compatible-api".equals(policy) && installedRelease != null
+                && installedRelease.isNewerPatchOf(tested);
         if (!exact && !compatible)
             return new Detection(enabled, impl, installed.version(), "unsupported", "worldedit_version_unsupported", false);
         if (!linkagePassed)
@@ -85,12 +112,4 @@ final class WorldEditSupport {
                 enabled ? null : "worldedit_disabled", enabled);
     }
 
-    private static boolean sameApiLine(String tested, String found) {
-        if (found == null) return false;
-        String[] want = tested.split("\\.");
-        String[] got = found.split("\\.");
-        if (got.length < 3 || !want[0].equals(got[0]) || !want[1].equals(got[1])) return false;
-        try { return Integer.parseInt(got[2]) >= Integer.parseInt(want[2]); }
-        catch (NumberFormatException ignored) { return false; }
-    }
 }

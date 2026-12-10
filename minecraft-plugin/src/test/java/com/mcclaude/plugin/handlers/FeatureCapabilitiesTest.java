@@ -52,6 +52,36 @@ class FeatureCapabilitiesTest {
                 FAWE, null, true, false, true).reason());
     }
 
+    @Test void stableReleaseGrammarUsesImplementationSpecificBuildMetadata() {
+        assertVersion("2.16.3+44adc13", true, "tested");
+        assertVersion("7.4.6+7648-00664b0", false, "tested");
+        assertVersion("2.16.4+ab12cd3", true, "untested");
+        assertVersion("7.4.7+7649-ab12cd3", false, "untested");
+        assertVersion("7.4.7", false, "untested");
+        assertVersion("2.16.2147483647", true, "untested");
+        for (String invalid : new String[] {"2.16.4.0-beta", "2.16.4.0", "2.16.4-rc.1+44adc13",
+                "2.16.4+", "2.16.4+arbitrary", "2.16.3+arbitrary", "2.16.4+7648-00664b0",
+                "2.16.04", "2.16.4\n", "2.16.2147483648", "2147483648.16.4", "2.2147483648.4"}) {
+            assertVersion(invalid, true, "unsupported");
+        }
+        for (String invalid : new String[] {"7.4.7.0-rc", "7.4.7-rc.1", "7.4.7+00664b0", "7.5.0"}) {
+            assertVersion(invalid, false, "unsupported");
+        }
+    }
+
+    private static void assertVersion(String version, boolean fawe, String expected) {
+        var installed = new WorldEditSupport.PluginState(version, true);
+        var result = WorldEditSupport.detect(true, "compatible-api", fawe ? installed : null,
+                fawe ? null : installed, true, false, false);
+        assertEquals(expected, result.supportStatus(), version);
+        if (expected.equals("unsupported")) {
+            assertFalse(result.available(), version);
+            assertEquals("worldedit_version_unsupported", result.reason(), version);
+        } else {
+            assertTrue(result.available(), version);
+        }
+    }
+
     @Test void outputRemainsBoundedAndMarksFutureToolsUnavailable() {
         var result = WorldEditSupport.detect(true, "tested-only", FAWE, null, true, false, false).json("tested-only", new JsonArray(), false, 32768, 1);
         assertEquals(0, result.getAsJsonObject("resource_limits").get("max_operation_volume").getAsInt() - 32768);

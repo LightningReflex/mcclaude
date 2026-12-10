@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -39,8 +40,13 @@ public class McClaudePlugin extends JavaPlugin {
     private String worldEditVersionPolicy;
     private int worldEditMaxOperationVolume;
     private int worldEditMaxConcurrentOperations;
-    private boolean worldEditJarConflict;
-    private boolean worldEditJarInventoryUnavailable;
+    public record WorldEditInventorySnapshot(boolean conflict, boolean unavailable, Instant refreshedAt) {}
+
+    private static final WorldEditInventorySnapshot INVENTORY_PENDING = new WorldEditInventorySnapshot(false, true, null);
+    private volatile WorldEditInventorySnapshot worldEditInventory = INVENTORY_PENDING;
+    private long inventoryRevision;
+    private boolean inventoryScanRunning;
+    private boolean inventoryStopped;
 
     private static final String[] ADJECTIVES = {
         "brave", "swift", "calm", "dark", "bold", "keen", "wild", "pure",
@@ -86,6 +92,7 @@ public class McClaudePlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        stopWorldEditInventory();
         try {
             if (webSocketClient != null) {
                 var relay = webSocketClient;
@@ -209,14 +216,6 @@ public class McClaudePlugin extends JavaPlugin {
         worldEditMaxOperationVolume = worldEdit.maxVolume();
         worldEditMaxConcurrentOperations = worldEdit.maxConcurrent();
         if (worldEdit.invalid()) getLogger().warning("Invalid WorldEdit configuration; safe defaults were used.");
-        try {
-            worldEditJarConflict = WorldEditJarInventory.hasBoth(getDataFolder().toPath().getParent());
-            worldEditJarInventoryUnavailable = false;
-        } catch (IOException e) {
-            worldEditJarConflict = false;
-            worldEditJarInventoryUnavailable = true;
-            getLogger().warning("WorldEdit plugin jar inventory is unavailable; WorldEdit capability will be denied.");
-        }
         externalSkriptRoot = loadExternalSkriptRoot();
 
         // These must be set
@@ -232,6 +231,42 @@ public class McClaudePlugin extends JavaPlugin {
             saveConfig();
             getLogger().info("Generated server name: " + displayName);
         }
+        refreshWorldEditInventory();
+    }
+
+    private synchronized void refreshWorldEditInventory() {
+        worldEditInventory = INVENTORY_PENDING;
+        if (inventoryStopped) return;
+        inventoryRevision++;
+        if (inventoryScanRunning) return;
+        Path plugins = getDataFolder().toPath().getParent();
+        getServer().getScheduler().runTaskAsynchronously(this, () -> scanWorldEditInventory(plugins));
+        inventoryScanRunning = true;
+    }
+
+    private void scanWorldEditInventory(Path plugins) {
+        while (true) {
+            long revision;
+            synchronized (this) {
+                if (inventoryStopped) return;
+                revision = inventoryRevision;
+            }
+            var result = WorldEditJarInventory.inspect(plugins);
+            synchronized (this) {
+                if (inventoryStopped) return;
+                // A reload during the scan needs a fresh result. Coalesce further reloads.
+                if (revision != inventoryRevision) continue;
+                worldEditInventory = new WorldEditInventorySnapshot(result == WorldEditJarInventory.Result.CONFLICT,
+                        result == WorldEditJarInventory.Result.UNAVAILABLE, Instant.now());
+                inventoryScanRunning = false;
+                return;
+            }
+        }
+    }
+
+    private synchronized void stopWorldEditInventory() {
+        inventoryStopped = true;
+        worldEditInventory = INVENTORY_PENDING;
     }
 
     private Path loadExternalSkriptRoot() {
@@ -322,7 +357,5 @@ public class McClaudePlugin extends JavaPlugin {
 
     public int getWorldEditMaxConcurrentOperations() { return worldEditMaxConcurrentOperations; }
 
-    public boolean hasWorldEditJarConflict() { return worldEditJarConflict; }
-
-    public boolean isWorldEditJarInventoryUnavailable() { return worldEditJarInventoryUnavailable; }
+    public WorldEditInventorySnapshot getWorldEditInventory() { return worldEditInventory; }
 }

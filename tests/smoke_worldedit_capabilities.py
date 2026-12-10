@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 
@@ -20,6 +21,10 @@ def run_case(name, server_jar, extra_jars):
     server = work / "server"
     server.mkdir()
     port, relay_port = free_port(), free_port()
+    if name == "bluemap":
+        web_port = free_port()
+        write(server / "plugins/BlueMap/webserver.conf", f'enabled: false\nip: "127.0.0.1"\nport: {web_port}\n')
+        write(server / "plugins/BlueMap/core.conf", "accept-download: true\nrender-thread-count: 1\n")
     token = "disposable-" + os.urandom(24).hex()
     write(server / "eula.txt", "eula=true\n")
     write(server / "server.properties", f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\n"
@@ -54,14 +59,51 @@ def run_case(name, server_jar, extra_jars):
                 except Exception:
                     return None
             mcp.server = wait_for(online, f"{name} server online", timeout=130)
-            capabilities = mcp.tool("get_server_capabilities")
+            def read_inventory(previous=None):
+                try:
+                    result = mcp.tool("get_server_capabilities")
+                except AssertionError:
+                    return None  # The relay can be reconnecting during a config reload.
+                stamp = result["features"]["worldedit"]["inventory_refreshed_at"]
+                return result if stamp and stamp != previous else None
+
+            capabilities = wait_for(read_inventory, "jar inventory refresh")
             we = capabilities["features"]["worldedit"]
             expected = {"none": ("worldedit_not_installed", None),
                         "fawe": (None, "fawe"), "worldedit": (None, "worldedit"),
-                        "both": ("worldedit_conflicting_plugins", None)}[name]
+                        "both": ("worldedit_conflicting_plugins", None),
+                        "bluemap": ("worldedit_not_installed", None)}[name]
             assert (we["unavailable_reason"], we["implementation"]) == expected, we
             assert capabilities["schema_version"] == 2, capabilities
-            assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
+            if name == "bluemap":
+                assert capabilities["features"]["rendering"]["detected"], capabilities["features"]["rendering"]
+
+                def rendering_ready():
+                    rendering = mcp.tool("get_server_capabilities")["features"]["rendering"]
+                    return rendering if rendering["api_health"] == "ready" else None
+
+                rendering = wait_for(rendering_ready, "BlueMap API readiness", timeout=130)
+                assert rendering["detected"] and rendering["api_available"], rendering
+                assert not rendering["private_renderer"]["available"], rendering
+                with socket.socket() as sock:
+                    assert sock.connect_ex(("127.0.0.1", web_port)) != 0, "BlueMap webserver opened its test port"
+                print(f"BlueMap {rendering['version']}, API {rendering['api_version']} ready with webserver disabled")
+            else:
+                assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
+            if name == "fawe":
+                def reload_inventory(previous):
+                    minecraft.stdin.write("mcclaude reload\n")
+                    minecraft.stdin.flush()
+                    result = wait_for(lambda: read_inventory(previous), "new inventory after config reload")
+                    return result["features"]["worldedit"]
+
+                corrupt = server / "plugins/unverifiable.jar"
+                corrupt.write_bytes(b"not a jar")
+                denied = reload_inventory(we["inventory_refreshed_at"])
+                assert denied["unavailable_reason"] == "worldedit_jar_inventory_unavailable", denied
+                corrupt.unlink()
+                restored = reload_inventory(denied["inventory_refreshed_at"])
+                assert restored["implementation"] == "fawe" and restored["available"], restored
             print(f"{name}: {we['implementation']} {we['version']} {we['unavailable_reason']}")
         except Exception:
             print(f"Disposable logs: {work}")
@@ -84,11 +126,14 @@ def main():
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--fawe", type=Path, required=True)
     parser.add_argument("--worldedit", type=Path, required=True)
+    parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     for name, jars in (("none", []), ("fawe", [args.fawe]),
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         run_case(name, args.server, jars)
+    if args.bluemap:
+        run_case("bluemap", args.server, [args.bluemap])
 
 
 if __name__ == "__main__":

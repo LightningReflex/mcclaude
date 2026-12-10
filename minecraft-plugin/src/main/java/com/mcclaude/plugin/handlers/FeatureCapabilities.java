@@ -23,8 +23,10 @@ public final class FeatureCapabilities {
         if (fawe != null && fawe == we) we = null;
         WorldEditSupport.PluginState f = state(fawe);
         WorldEditSupport.PluginState w = state(we);
+        var inventory = plugin.getWorldEditInventory();
         boolean linked = false;
-        if ((f == null) != (w == null) && (f != null ? f.enabled() : w.enabled())) {
+        if (!inventory.conflict() && !inventory.unavailable()
+                && (f == null) != (w == null) && (f != null ? f.enabled() : w.enabled())) {
             try {
                 WorldEditAdapter adapter = f != null ? new FaweAdapter() : new StandaloneWorldEditAdapter();
                 linked = adapter.probe();
@@ -44,9 +46,12 @@ public final class FeatureCapabilities {
             worlds.add(item);
         }
         var detection = WorldEditSupport.detect(plugin.isWorldEditEnabled(), plugin.getWorldEditVersionPolicy(),
-                f, w, linked, plugin.hasWorldEditJarConflict(), plugin.isWorldEditJarInventoryUnavailable());
-        features.add("worldedit", detection.json(plugin.getWorldEditVersionPolicy(), worlds, loaded.size() > 16,
-                plugin.getWorldEditMaxOperationVolume(), plugin.getWorldEditMaxConcurrentOperations()));
+                f, w, linked, inventory.conflict(), inventory.unavailable());
+        var worldEdit = detection.json(plugin.getWorldEditVersionPolicy(), worlds, loaded.size() > 16,
+                plugin.getWorldEditMaxOperationVolume(), plugin.getWorldEditMaxConcurrentOperations());
+        worldEdit.addProperty("inventory_refreshed_at",
+                inventory.refreshedAt() == null ? null : inventory.refreshedAt().toString());
+        features.add("worldedit", worldEdit);
 
         Plugin blueMap = Bukkit.getPluginManager().getPlugin("BlueMap");
         boolean apiReady = false;
