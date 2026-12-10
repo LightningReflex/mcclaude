@@ -469,7 +469,12 @@ class SettingsScreen(Screen):
         try:
             state = autostart("status")
             self.query_one("#autostart-check", Checkbox).value = state["enabled"]
-            label.update("[green]Enabled at login[/green]" if state["enabled"] else "Disabled at login")
+            if state.get("code") == "stale_install":
+                label.update("[yellow]Login task needs installation repair.[/yellow]")
+            elif state["enabled"] and (state.get("last_bootstrap") or {}).get("code") in {"relay_unavailable", "relay_timeout"}:
+                label.update("[yellow]Enabled; relay was unavailable at last login. Mount to retry.[/yellow]")
+            else:
+                label.update("[green]Enabled at login[/green]" if state["enabled"] else "Disabled at login")
         except InstallFailure as exc:
             label.update(f"[red]{escape(str(exc))}[/red]")
         except Exception:

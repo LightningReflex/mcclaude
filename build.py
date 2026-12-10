@@ -9,6 +9,7 @@ Output: dist/mcclaude.py + dist/requirements.txt
 
 import subprocess
 import sys
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -164,11 +165,16 @@ def build():
         "tomlkit>=0.13.0,<1\n",
         encoding="utf-8", newline="\n",
     )
+    lock_out = DIST_DIR / "locks"
+    lock_out.mkdir(exist_ok=True)
+    for lock in sorted((ROOT / "locks").glob("win-amd64-cp3*.txt")):
+        shutil.copyfile(lock, lock_out / lock.name)
 
     print()
     print(f"Done! Ship:")
     print(f"  dist/mcclaude.py       ({len(combined) // 1024}KB)")
     print(f"  dist/requirements.txt")
+    print(f"  dist/locks/           (hashed Windows wheel locks)")
 
 
 if __name__ == "__main__":

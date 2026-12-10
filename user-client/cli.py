@@ -50,7 +50,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     choice.add_argument("--no-autostart", action="store_true", help="Do not create a login task")
     installation.add_argument("--json", action="store_true")
     removal = commands.add_parser("uninstall", help="Remove the per-user installation")
-    removal.add_argument("--stop", action="store_true", help="Stop daemon and unmount first")
+    removal.add_argument("--stop", action="store_true", help="Compatibility flag; uninstall always stops and unmounts")
     removal.add_argument("--purge-config", action="store_true", help="Also delete saved settings")
     removal.add_argument("--json", action="store_true")
     startup = commands.add_parser("autostart", help="Manage login startup")
@@ -82,7 +82,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 result = uninstall(stop=args.stop, purge=args.purge_config)
             else:
                 result = autostart(args.action)
-        except InstallFailure as exc:
+        except (InstallFailure, ConfigError, DaemonError) as exc:
             result = {"ok": False, "code": exc.code, "message": str(exc)}
         except Exception:
             result = {"ok": False, "code": "install_failed", "message": "McClaude could not change the installation. Check permissions and retry."}

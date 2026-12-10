@@ -8,7 +8,10 @@ From a portable release (`dist/mcclaude.py` with `dist/requirements.txt`) or
 the source checkout, run `python dist/mcclaude.py install` or
 `python user-client/cli.py install`. The source command builds the portable bundle first. Installation
 places an independent Python environment, release bundle, and `mcclaude.cmd`
-under `%LOCALAPPDATA%\McClaude`. The current user's PATH gains only that bin
+under `%LOCALAPPDATA%\McClaude`. Each SHA-256 release directory contains its
+own private venv, bundle, hashed dependency lock, and integrity manifest;
+`current.json` selects the active release after verification. A separate
+stable bootstrap venv contains no McClaude dependencies. The current user's PATH gains only that bin
 directory, so new shells can run `mcclaude`. Restart the shell after installing.
 
 Interactive installation asks **Start daemon and mount at Windows login?** and
@@ -22,10 +25,23 @@ or a manual `mcclaude mount` retries. `mcclaude` and `mcclaude tui` open the
 dashboard on demand. Closing it leaves the daemon and drive running;
 **Quit & Unmount** stops both.
 
-`mcclaude uninstall` removes the owned task, shim, runtime, and installed
-bundle while preserving saved settings. Add `--stop` to unmount and stop the
-daemon first, or `--purge-config` to delete saved settings as well. A foreign
+`mcclaude uninstall` first stops the daemon and unmounts, then removes owned
+MCP registrations, task, PATH entry, shim, runtime, and releases while preserving
+saved settings. The old `--stop` flag remains accepted; stopping is now always
+required. Close other installed TUIs before uninstalling. When invoked through
+the installed command, final file cleanup runs just after that command exits;
+`uninstall_pending` reports this handoff. Add `--purge-config`
+to delete saved settings as well. A foreign
 task using McClaude's task name is never replaced or removed.
+
+Windows release locks support 64-bit CPython 3.12, 3.13, and 3.14. To update
+them, use `pip download --no-cache-dir --only-binary=:all:` with
+`--platform win_amd64 --implementation cp`, matching `--python-version` and
+`--abi`, and `-r dist/requirements.txt` into separate `cp312`, `cp313`, and
+`cp314` folders. Run `python tools/generate_windows_lock.py <parent-folder>`;
+review and commit the resulting exact versions and SHA-256 wheel hashes in
+`locks/`, then run `python build.py`. The installer uses `pip --require-hashes`
+and refuses unsupported interpreters, missing locks, and mismatched releases.
 
 McClaude bridges Claude Code or Codex and a running Minecraft server so your agent can read the console, run commands, and edit plugin files like Skript scripts in real time, without ever leaving the IDE. Install the integration in either agent or both, then use whichever you prefer.
 
