@@ -19,7 +19,9 @@ final class BlueMapSupport {
         JsonObject renderer = new JsonObject();
         renderer.addProperty("available", false);
         renderer.addProperty("private", true);
-        renderer.addProperty("unavailable_reason", "capture_not_implemented");
+        renderer.addProperty("unavailable_reason", reason != null ? reason : !BlueMapViews.VERSION.equals(version)
+                ? "bluemap_capture_version_unsupported" : "bluemap_private_provider_not_configured");
+        result.addProperty("capture_protocol", 1);
         result.add("private_renderer", renderer);
         if (version == null) {
             JsonObject recommendation = new JsonObject();

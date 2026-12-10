@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 export type OperationRpc = "worldedit_operation_status" | "worldedit_cancel_operation";
 export type PlanRpc = "worldedit_preview_plan" | "worldedit_execute_plan"
   | "worldedit_undo_operation" | "worldedit_redo_operation" | "worldedit_get_context"
-  | "worldedit_list_schematics" | "worldedit_load_schematic" | "worldedit_save_schematic" | "worldedit_analyze_region";
+  | "worldedit_list_schematics" | "worldedit_load_schematic" | "worldedit_save_schematic" | "worldedit_analyze_region"
+  | "capture_world_view";
 
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const MAX_IDENTITY_BYTES = 512;

@@ -374,7 +374,7 @@ public class WebSocketClient extends WebSocketListener {
             case WorldEditOperations.STATUS, WorldEditOperations.CANCEL, WorldEditOperations.PREVIEW,
                  WorldEditOperations.EXECUTE, WorldEditOperations.UNDO, WorldEditOperations.REDO,
                  WorldEditOperations.CONTEXT, WorldEditOperations.LIST, WorldEditOperations.LOAD, WorldEditOperations.SAVE,
-                 WorldEditOperations.ANALYZE -> {
+                 WorldEditOperations.ANALYZE, WorldEditOperations.VIEW -> {
                 JsonObject result = new JsonObject();
                 JsonObject error = new JsonObject();
                 error.addProperty("code", "worldedit_identity_required");

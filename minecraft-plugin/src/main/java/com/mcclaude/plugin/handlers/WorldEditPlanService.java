@@ -52,7 +52,14 @@ final class WorldEditPlanService {
     private record Change(Point point, String before, String after) {}
     private record Candidate(Point point, String before, BlockData target) {}
     private record History(String owner, Target world, String action, String digest,
-                           List<Change> changes, long captured, boolean terrain) {}
+                           List<Change> changes, long captured, boolean terrain, Bounds bounds) {}
+    record ViewFrame(Target world, Bounds bounds) {}
+
+    ViewFrame viewFrame(String owner, String id) {
+        var record = history.get(id);
+        return record != null && record.owner.equals(owner) && historyAvailable(id)
+                ? new ViewFrame(record.world, record.bounds) : null;
+    }
 
     interface Session extends AutoCloseable {
         boolean set(Point point, BlockData target) throws Exception;
@@ -760,7 +767,14 @@ final class WorldEditPlanService {
             if (historyVerified && !changes.isEmpty()) {
                 String digest = HexFormat.of().formatHex(historyDigest.digest());
                 boolean terrain = plan == null ? inverse.terrain : snapshotCells > 0;
-                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong(), terrain));
+                var first = changes.keySet().iterator().next();
+                int minX = first.x(), minY = first.y(), minZ = first.z(), maxX = minX, maxY = minY, maxZ = minZ;
+                for (var point : changes.keySet()) {
+                    minX = Math.min(minX, point.x()); minY = Math.min(minY, point.y()); minZ = Math.min(minZ, point.z());
+                    maxX = Math.max(maxX, point.x()); maxY = Math.max(maxY, point.y()); maxZ = Math.max(maxZ, point.z());
+                }
+                var bounds = new Bounds(new Point(minX, minY, minZ), new Point(maxX, maxY, maxZ));
+                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong(), terrain, bounds));
             }
             if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail, copiedId, null)) reservation.release();
             return true;

@@ -68,6 +68,8 @@ class InstructionTests(unittest.TestCase):
                 self.assertIn("worldedit_undo_operation", content)
                 self.assertIn("worldedit_analyze_region", content)
                 self.assertIn('"profile":"ridge"', content)
+                self.assertIn("capture_world_view", content)
+                self.assertIn("image's freshness is unknown", content)
                 self.assertIn("requires the same named-action permission as pasting it", content)
                 self.assertNotIn("this Claude Code session", content)
                 with self.assertRaises(DAVError):

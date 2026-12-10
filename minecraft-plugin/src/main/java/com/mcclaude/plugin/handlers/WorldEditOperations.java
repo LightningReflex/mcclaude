@@ -20,6 +20,7 @@ public final class WorldEditOperations {
     public static final String LOAD = "worldedit_load_schematic";
     public static final String SAVE = "worldedit_save_schematic";
     public static final String ANALYZE = "worldedit_analyze_region";
+    public static final String VIEW = "capture_world_view";
     private static final String[] PLAN_TOOLS = {PREVIEW, EXECUTE, UNDO, REDO};
 
     private final WorldEditOperationRegistry operations;
@@ -53,7 +54,7 @@ public final class WorldEditOperations {
 
     public static boolean handles(String type) {
         return switch (type) {
-            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO, CONTEXT, LIST, LOAD, SAVE, ANALYZE -> true;
+            case STATUS, CANCEL, PREVIEW, EXECUTE, UNDO, REDO, CONTEXT, LIST, LOAD, SAVE, ANALYZE, VIEW -> true;
             default -> false;
         };
     }
@@ -104,6 +105,7 @@ public final class WorldEditOperations {
                         JsonObject result = switch (type) {
                             case CONTEXT -> context(proof.owner(), validated);
                             case LOAD, SAVE -> schematics.start(proof.owner(), type, validated);
+                            case VIEW -> resolveView(proof.owner(), validated);
                             default -> plans.handle(proof.owner(), type, validated);
                         };
                         reply.accept(withNonce(result, nonce));
@@ -121,6 +123,15 @@ public final class WorldEditOperations {
     public void cancelAnalysis(Object connection, String id) { analysis.cancel(connection, id); }
 
     public void retireAnalysisConnection(Object connection) { analysis.retire(connection); }
+
+    private JsonObject resolveView(String owner, JsonObject input) {
+        var result = BlueMapViews.resolve(plans, owner, input);
+        if (result.get("success").getAsBoolean()) {
+            result.addProperty("server_epoch", operations.epoch());
+            result.addProperty("policy_revision", Long.toString(plugin.getWorldEditPolicyRevision()));
+        }
+        return result;
+    }
 
     private JsonObject context(String owner, JsonObject request) {
         if (request.size() != 0) return ToolResponse.error("worldedit_context_invalid", "Unexpected context parameters.");

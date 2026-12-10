@@ -65,8 +65,16 @@ _WORLDEDIT_WORKFLOW = (
     "`worldedit_execute_plan` with the returned plan ID and a new UUID idempotency key. Each preview admits one "
     "operation. Reuse the same arguments and key to reconcile a lost reply. Follow `worldedit_operation_status` and "
     "keep the operation ID for `worldedit_undo_operation` when verified history is available. Redo takes the undo "
-    "operation ID. Stops and failures can leave partial work. Player selection, native player clipboard and BlueMap "
-    "capture are unavailable. Do not dispatch raw WorldEdit/FAWE commands as a fallback."
+    "operation ID. Stops and failures can leave partial work. Player selection and native player clipboard "
+    "are unavailable. Do not dispatch raw WorldEdit/FAWE commands as a fallback."
+)
+_BLUEMAP_GUIDANCE = (
+    "BlueMap is optional. For a visual before/after check, consult `get_server_capabilities` for plugin presence, "
+    "API readiness and the status of the private renderer. `capture_world_view` can reuse the same explicit world "
+    "and camera for both views, or frame retained changes you own by operation ID. The image's freshness is unknown. "
+    "BlueMap updates its map separately, so a rendered view does not prove that it includes a completed edit. "
+    "Use `worldedit_analyze_region` for bounded inspection when capture is unavailable or current state matters. "
+    "Do not install BlueMap or browser dependencies automatically, expose a renderer publicly, or force map updates."
 )
 _WORLDEDIT_TERRAIN = (
     "For terrain, call `worldedit_analyze_region` with the loaded world UUID, the same bounds and `spacing:2` "
@@ -204,7 +212,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         _WORLDEDIT_EXAMPLE,
         _WORLDEDIT_NODES,
         _WORLDEDIT_SCHEMATICS,
-        "BlueMap is optional for future private rendering. Do not install it or expose a public renderer automatically.",
+        _BLUEMAP_GUIDANCE,
         "",
         "## Player safety",
         "",
@@ -339,9 +347,9 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
     note_lines.append(_WORLDEDIT_EXAMPLE)
     note_lines.append(_WORLDEDIT_NODES)
     note_lines.append(_WORLDEDIT_SCHEMATICS)
-    note_lines.append("**BlueMap:** Optional for future private rendering; no public renderer or automatic installation is provided.")
+    note_lines.append(_BLUEMAP_GUIDANCE)
     if "BlueMap" not in plugin_names:
-        rec_lines.append("- **BlueMap** is optional for private future render capture; mention it only when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")
+        rec_lines.append("- **BlueMap** is optional for private view capture. Mention it when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")
     note_lines.append("")
     note_lines.append("**YAML warning**: Minecraft configs (`.yml`) are strict about indentation. Always use spaces (not tabs), maintain consistent indentation, and don't break existing formatting. A single indentation error will break the entire config.")
     note_lines.append("")

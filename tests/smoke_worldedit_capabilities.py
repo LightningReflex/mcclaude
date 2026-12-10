@@ -1,6 +1,10 @@
 """WorldEdit capability and edit matrix on disposable servers (requires --accept-eula)."""
 
 import argparse
+import base64
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from uuid import uuid4
+from queue import Queue
+from threading import Thread
+from uuid import NAMESPACE_DNS, uuid4, uuid5
 from zipfile import ZipFile
 
 from smoke_skript_runtime import Mcp, free_port, wait_for, write
@@ -594,16 +600,144 @@ def check_analysis_abort(mcp, world_id, relay_log):
     print(f"signed MCP analysis abort released the disposable read slot in {time.monotonic() - began:.3f}s")
 
 
+def check_private_capture(mcp, world_id, web_port, identity, work, env):
+    def command(text):
+        response = mcp.call("tools/call", {"name": "send_command", "arguments": {"server": mcp.server, "command": text}})
+        assert not response.get("isError"), response
+
+    command("forceload add -64 -64 63 63")
+    command("fill -35 70 -25 -3 70 25 red_concrete")
+    command("fill 3 71 -25 35 71 25 blue_concrete")
+    command("fill -30 71 -15 -10 78 15 orange_wool")
+    command("save-all flush")
+
+    def tile_ready(path):
+        connection = http.client.HTTPConnection("127.0.0.1", web_port, timeout=1)
+        try:
+            connection.request("GET", path)
+            reply = connection.getresponse()
+            return reply.status == 200 and bool(reply.read(1))
+        except OSError:
+            return False
+        finally:
+            connection.close()
+
+    wait_for(lambda: tile_ready("/maps/world/tiles/0/x-1/z-1.prbm")
+             and tile_ready("/maps/world/tiles/0/x0/z-1.prbm"), "natural BlueMap fixture tile updates", timeout=180)
+    camera = {"kind": "camera", "world_id": world_id, "focus": [-16, 73, 0], "distance": 45, "yaw": 0, "pitch": 65}
+    mcp.tool("capture_world_view", error="bluemap_map_unavailable", view=camera, map_id="missing", width=320, height=256)
+    mcp.tool("capture_world_view", error="bluemap_view_invalid", view={**camera, "focus": [-16, 2000, 0]})
+
+    def capture(view, name):
+        reply = mcp.call("tools/call", {"name": "capture_world_view", "arguments": {
+            "server": mcp.server, "view": view, "width": 320, "height": 256}})
+        assert not reply.get("isError"), reply
+        data = reply["structuredContent"]
+        image, = [entry for entry in reply["content"] if entry["type"] == "image"]
+        png = base64.b64decode(image["data"], validate=True)
+        assert image["mimeType"] == "image/png" and png.startswith(b"\x89PNG\r\n\x1a\n"), data
+        assert int.from_bytes(png[16:20], "big") == 320 and int.from_bytes(png[20:24], "big") == 256
+        assert data["map_id"] == "world" and data["world_id"] == world_id, data
+        assert data["freshness"]["status"] == "unknown" and data["freshness"]["includes_referenced_edit"] is None, data
+        assert data["coverage"]["loaded_high_resolution_tiles"] > 0 and data["coverage"]["center_hit"], data
+        (work / f"{name}.png").write_bytes(png)
+        return data, hashlib.sha256(png).hexdigest()
+
+    left, first_image = capture(camera, "west-view")
+    right, second_image = capture({**camera, "focus": [16, 71, 0]}, "east-view")
+    assert left["coverage"]["center_hit"][0] < 0 < right["coverage"]["center_hit"][0]
+    assert first_image != second_image
+    ready = mcp.tool("get_server_capabilities")["features"]["rendering"]
+    assert ready["private_renderer"]["available"], ready
+
+    region = {"min": [-20, 71, 0], "max": [-16, 72, 4]}
+    preview = mcp.tool("worldedit_preview_plan", world_id=world_id, steps=[
+        {"type": "set", "bounds": region, "pattern": {"type": "block", "block": {"id": "minecraft:lime_wool"}}}])
+    start = mcp.tool("worldedit_execute_plan", plan_id=preview["plan_id"], idempotency_key=str(uuid4()))
+    operation = {"kind": "operation", "operation_id": start["operation_id"]}
+
+    def settled():
+        status = mcp.tool("worldedit_operation_status", operation_id=start["operation_id"])
+        return status if status["quiesced"] else None
+
+    assert wait_for(settled, "bounded view reference edit")["history_available"]
+    original = identity.read_bytes()
+    try:
+        identity.write_text(json.dumps({"seed": os.urandom(32).hex()}), encoding="utf-8")
+        mcp.tool("capture_world_view", error="bluemap_operation_unavailable", view=operation)
+    finally:
+        identity.write_bytes(original)
+    framed, _ = capture(operation, "retained-operation-view")
+    assert framed["coverage"]["framed_change_bounds"] == region, framed
+    print(f"Private BlueMap PNGs from distinct cameras passed ({first_image}, {second_image}); freshness remains unknown")
+    check_provider_abort(mcp.server, camera, work, env)
+
+
+def check_provider_abort(server_id, camera, work, env):
+    received, released = Queue(), Queue()
+
+    class StalledProvider(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.put(self.path)
+            self.connection.settimeout(22)
+            try:
+                if self.connection.recv(1) == b"":
+                    released.put(True)
+            except ConnectionResetError:
+                released.put(True)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), StalledProvider) as fixture, (work / "stalled-mcp.log").open("w") as log:
+        thread = Thread(target=fixture.serve_forever, daemon=True)
+        thread.start()
+        env = {**env, "MCCLAUDE_BLUEMAP_ORIGIN": f"http://127.0.0.1:{fixture.server_port}"}
+        process = subprocess.Popen(["node", str(ROOT / "mcp-server/dist/index.js")], cwd=work, env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, **WINDOWLESS)
+        try:
+            stalled = Mcp(process)
+            stalled.server = server_id
+            request = stalled.send_tool("capture_world_view", view=camera)
+            assert received.get(timeout=5) == "/settings.json"
+            stalled.send("notifications/cancelled", {"requestId": request, "reason": "disposable provider abort"},
+                         notification=True)
+            assert released.get(timeout=3)
+            stalled.tool("capture_world_view", error="bluemap_capture_timeout", view=camera)
+            assert received.get(timeout=1) == "/settings.json"
+            assert released.get(timeout=2)
+            stalled.send_tool("capture_world_view", view=camera)
+            assert received.get(timeout=5) == "/settings.json"
+            process.stdin.close()
+            assert released.get(timeout=3)
+            assert process.wait(timeout=5) == 0
+            print("Signed capture cancellation, timeout and MCP EOF closed stalled private provider connections")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            fixture.shutdown()
+            thread.join(timeout=3)
+
+
 def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False,
-             geometry=False, terrain=False, analysis_abort=False):
+             geometry=False, terrain=False, analysis_abort=False, capture=False, bluemap_client=None):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
     port, relay_port = free_port(), free_port()
     if name == "bluemap":
         web_port = free_port()
-        write(server / "plugins/BlueMap/webserver.conf", f'enabled: false\nip: "127.0.0.1"\nport: {web_port}\n')
+        write(server / "plugins/BlueMap/webserver.conf",
+              f'enabled: {str(capture).lower()}\nip: "127.0.0.1"\nport: {web_port}\n')
         write(server / "plugins/BlueMap/core.conf", "accept-download: true\nrender-thread-count: 1\n")
+        if bluemap_client:
+            cache = server / "bluemap/minecraft-client-26.3.jar"
+            cache.parent.mkdir()
+            shutil.copyfile(bluemap_client, cache)
     token = "disposable-" + os.urandom(24).hex()
     write(server / "eula.txt", "eula=true\n")
     write(server / "server.properties", f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\n"
@@ -632,6 +766,9 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
            "MCCLAUDE_TOKEN": token, "MCCLAUDE_OPERATION_IDENTITY_FILE": str(identity)}
     if analysis_abort:
         env["LOG_LEVEL"] = "2"
+    if capture:
+        env["MCCLAUDE_BLUEMAP_SERVER"] = str(uuid5(NAMESPACE_DNS, hashlib.sha256(token.encode()).hexdigest() + ":disposable-" + name))
+        env["MCCLAUDE_BLUEMAP_ORIGIN"] = f"http://127.0.0.1:{web_port}"
     with ((work / "relay.log").open("w") as relay_log,
           (work / "server.log").open("w") as server_log,
           (work / "mcp.log").open("w") as mcp_log):
@@ -664,6 +801,9 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                          bounds={"min": [0, 100, 0], "max": [1, 100, 1]}, spacing=1)
                 mcp.tool("worldedit_execute_plan", error="worldedit_capability_unavailable",
                          plan_id=f"{uuid4()}.{uuid4()}", idempotency_key=str(uuid4()))
+                mcp.tool("capture_world_view", error="bluemap_capture_unavailable",
+                         view={"kind": "camera", "world_id": str(uuid4()), "focus": [0, 70, 0],
+                               "distance": 32, "yaw": 0, "pitch": 65})
                 print("legacy plugin: existing capabilities work and operation tools report unavailable")
                 return
 
@@ -681,14 +821,14 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                         "fawe": (None, "fawe"), "worldedit": (None, "worldedit"),
                         "both": ("worldedit_conflicting_plugins", None),
                         "bluemap": ("worldedit_not_installed", None)}[name]
-            assert (we["unavailable_reason"], we["implementation"]) == expected, we
+            assert (we["unavailable_reason"], we["implementation"]) == ((None, "fawe") if capture else expected), we
             assert capabilities["schema_version"] == 2, capabilities
             assert we["operation_registry"]["identity_protocol"] == 1
             assert we["resource_limits"]["max_axis"] == 64
             assert we["history"]["max_records"] == 20
             assert we["history"]["retention_seconds"] == 1800
             assert we["operation_registry"]["retention_seconds"] == 900
-            assert we["operation_registry"]["start_available"] == (name in {"fawe", "worldedit"})
+            assert we["operation_registry"]["start_available"] == (name in {"fawe", "worldedit"} or capture)
             epoch = we["operation_registry"]["epoch"]
             unregistered = f"{epoch}.{uuid4()}"
             mcp.tool("worldedit_operation_status", error="worldedit_operation_not_found", operation_id=unregistered)
@@ -706,11 +846,30 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                 rendering = wait_for(rendering_ready, "BlueMap API readiness", timeout=130)
                 assert rendering["detected"] and rendering["api_available"], rendering
                 assert not rendering["private_renderer"]["available"], rendering
+                if capture:
+                    world = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
+                    check_private_capture(mcp, world, web_port, identity, work, env)
+                    minecraft.stdin.write("mcclaude reload\n")
+                    minecraft.stdin.flush()
+                    assert wait_for(lambda: read_inventory(we["inventory_refreshed_at"]),
+                                    "capture server reconnect and inventory refresh", timeout=30)["features"]["rendering"]["api_available"]
+                    after = mcp.tool("capture_world_view", view={"kind": "camera", "world_id": world,
+                                     "focus": [-16, 73, 0], "distance": 45, "yaw": 0, "pitch": 65},
+                                     width=320, height=256)
+                    assert after["freshness"]["status"] == "unknown"
+                    print("Private capture succeeded after McClaude reload")
+                    return
                 with socket.socket() as sock:
                     assert sock.connect_ex(("127.0.0.1", web_port)) != 0, "BlueMap webserver opened its test port"
+                mcp.tool("capture_world_view", error="bluemap_private_provider_not_configured",
+                         view={"kind": "camera", "world_id": next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world"),
+                               "focus": [0, 70, 0], "distance": 32, "yaw": 0, "pitch": 65})
                 print(f"BlueMap {rendering['version']}, API {rendering['api_version']} ready with webserver disabled")
             else:
                 assert capabilities["features"]["rendering"]["unavailable_reason"] == "bluemap_not_installed"
+                mcp.tool("capture_world_view", error="bluemap_not_installed",
+                         view={"kind": "camera", "world_id": next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world"),
+                               "focus": [0, 70, 0], "distance": 32, "yaw": 0, "pitch": 65})
             if name in {"fawe", "worldedit"}:
                 if darwin_quarantine:
                     for tool in ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic"):
@@ -817,6 +976,8 @@ def main():
     parser.add_argument("--fawe", type=Path, required=True)
     parser.add_argument("--worldedit", type=Path, required=True)
     parser.add_argument("--bluemap", type=Path, help="Also test BlueMap with its built-in webserver disabled")
+    parser.add_argument("--capture", action="store_true", help="Exercise a BlueMap and FAWE fixture with a disposable loopback webserver")
+    parser.add_argument("--bluemap-client", type=Path, help="Reuse a previously downloaded Minecraft 26.3 client jar in the disposable fixture")
     parser.add_argument("--legacy-plugin", type=Path, help="Also test a phase 1 McClaude jar")
     parser.add_argument("--case", choices=("none", "fawe", "worldedit", "both", "bluemap", "legacy"))
     darwin = parser.add_mutually_exclusive_group()
@@ -839,7 +1000,8 @@ def main():
                      darwin_schematics=args.darwin_schematics, geometry=args.geometry, terrain=args.terrain,
                      analysis_abort=args.analysis_abort)
     if args.bluemap and args.case in (None, "bluemap"):
-        run_case("bluemap", args.server, [args.bluemap])
+        run_case("bluemap", args.server, [args.bluemap, args.fawe] if args.capture else [args.bluemap],
+                 capture=args.capture, bluemap_client=args.bluemap_client)
     if args.legacy_plugin and args.case in (None, "legacy"):
         run_case("legacy", args.server, [], args.legacy_plugin)
 

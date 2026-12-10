@@ -29,6 +29,10 @@ import {
 } from "./api.js";
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
 import { worldEditAnalysis, worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
+import { captureInput, privateViewVerified, renderView, resolvedView, withPrivateRenderer } from "./bluemap-renderer.js";
+import { ViewError } from "./bluemap-provider.js";
+
+const viewLifetime = new AbortController();
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -152,13 +156,14 @@ async function handleApi(
   }
 }
 
-async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>, capabilities = false) {
+async function handleSkriptRuntime(fn: () => ReturnType<typeof skriptRuntime>, capabilityServer?: string) {
   try {
     const res = await fn();
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
       // Older McClaude plugins return the original Skript-only shape. Preserve it and
       // make the missing optional feature support explicit to new MCP clients.
-      const data = capabilities ? withOptionalFeatureCapabilities(res.data as Record<string, unknown>)
+      const data = capabilityServer !== undefined
+        ? withPrivateRenderer(withOptionalFeatureCapabilities(res.data as Record<string, unknown>), capabilityServer)
         : res.data as Record<string, unknown>;
       return {
         ...textResult(data),
@@ -550,10 +555,58 @@ server.tool(
 );
 
 server.tool(
+  "capture_world_view",
+  "Capture a PNG from the optional private BlueMap 5.31 webapp. Set a world and camera or frame retained changes you own. Map freshness is unknown.",
+  { server: editServer, ...captureInput },
+  async ({ server, ...input }, { signal }) => {
+    try {
+      const deadline = AbortSignal.any([signal, viewLifetime.signal, AbortSignal.timeout(24_000)]);
+      const id = server.toLowerCase();
+      const response = await worldEditOperation(id, "capture_world_view", input, deadline);
+      const data = typeof response.data === "object" && response.data !== null
+        ? response.data as Record<string, unknown> : null;
+      if (response.ok && data?.success === false) return structuredResult(data);
+      if (data?.error === "Unknown message type: capture_world_view") {
+        return featureError("bluemap_capture_unavailable", "This plugin does not support signed view resolution.");
+      }
+      const resolved = resolvedView.safeParse(response.ok ? response.data : null);
+      if (!resolved.success || resolved.data.width !== input.width || resolved.data.height !== input.height) {
+        return featureError("bluemap_view_unverified", "The server did not return a verified view.");
+      }
+      const { image, coverage, capturedAt } = await renderView(id, resolved.data, deadline);
+      // Recheck the authority after rendering. A reload, disabled API or consumed history can invalidate an in-flight view.
+      const confirmation = await worldEditOperation(id, "capture_world_view", input, deadline);
+      const confirmed = resolvedView.safeParse(confirmation.ok ? confirmation.data : null);
+      if (!confirmed.success || JSON.stringify(confirmed.data) !== JSON.stringify(resolved.data)) {
+        return featureError("bluemap_view_stale", "The server, map or retained view changed during capture.");
+      }
+      deadline.throwIfAborted();
+      privateViewVerified(id);
+      const meta = {
+        success: true, world_id: resolved.data.world_id, world_name: resolved.data.world_name,
+        map_id: resolved.data.map_id, camera: resolved.data.camera, coverage, captured_at: capturedAt,
+        width: resolved.data.width, height: resolved.data.height,
+        freshness: { status: "unknown", includes_referenced_edit: null,
+          detail: "BlueMap updates its tiles separately. This image does not verify the current world or a particular edit." },
+      };
+      return { content: [{ type: "image" as const, data: image, mimeType: "image/png" }, ...textResult(meta).content],
+        structuredContent: meta };
+    } catch (error) {
+      if (error instanceof ViewError) return featureError(error.code, error.message);
+      if (error instanceof Error && error.name === "TimeoutError") {
+        return featureError("bluemap_capture_timeout", "The private capture exceeded its deadline.");
+      }
+      return featureError(signal.aborted ? "bluemap_capture_cancelled" : "bluemap_capture_unavailable",
+        signal.aborted ? "The capture was cancelled." : "The private capture could not be completed.");
+    }
+  },
+);
+
+server.tool(
   "get_server_capabilities",
   "Check Skript, WorldEdit/FAWE plan editing and optional BlueMap detection.",
   { server: serverInput },
-  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities"), true),
+  async ({ server }) => handleSkriptRuntime(() => skriptRuntime(server, "get_server_capabilities"), server.toLowerCase()),
 );
 
 server.tool(
@@ -642,6 +695,7 @@ async function main() {
     closing = true;
     process.stdin.off("end", closeInput);
     process.stdin.off("close", closeInput);
+    viewLifetime.abort();
     const cleanupGui = closeGuiObservers();
     void Promise.all([server.close(), cleanupGui]).catch(error => {
       console.error("[mcclaude-mcp] Failed to close MCP transport:", error);

@@ -103,6 +103,7 @@ McClaude bridges Claude Code or Codex and a running Minecraft server so your age
 | `worldedit_cancel_operation` | Request stop for an operation owned by this McClaude installation |
 | `worldedit_preview_plan` | Validate bounded build steps and get an expiring plan ID |
 | `worldedit_analyze_region` | Sample loaded region surface heights and materials |
+| `capture_world_view` | Capture an optional private BlueMap view as a PNG |
 | `worldedit_execute_plan` | Admit a preview for execution and get an operation ID |
 | `worldedit_undo_operation` | Undo a retained edit or redo, with block state conflict checks |
 | `worldedit_redo_operation` | Reverse a retained undo by its operation ID |
@@ -174,11 +175,11 @@ Call `get_server_metrics` with a `server` ID. It returns a read-only snapshot wi
 The four script-management tools require Skript **2.17.2**. All five tools take a `server` ID from `list_servers`. The three mutation tools also take a `path` relative to the Skript scripts folder, including its `.sk` extension. Use the logical `path` from `list_skripts`, for example `quests/daily.sk` even when its physical filename is `quests/-daily.sk`.
 
 - `get_server_capabilities` returns the detected and supported Skript versions, availability and reason codes for each tool, and the active Skript operation while one is in progress.
-- Capability responses keep the original Skript fields and add `schema_version: 2` with `features.worldedit` and `features.rendering`. WorldEdit reports FAWE or standalone WorldEdit detection, tested version and linkage status, loaded worlds (up to 16), resource limits, and implemented tool and node availability. Geometry, terrain, and render capture are future features. Old plugins receive explicit `worldedit_capability_unavailable` and `rendering_capability_unavailable` sections through a new MCP server.
+- Capability responses keep the original Skript fields and add `schema_version: 2` with `features.worldedit` and `features.rendering`. WorldEdit reports FAWE or standalone WorldEdit detection, tested version and linkage status, loaded worlds (up to 16), resource limits, and implemented tool and node availability. Old plugins receive explicit `worldedit_capability_unavailable` and `rendering_capability_unavailable` sections through a new MCP server.
 - `worldedit.enabled` is the global backend toggle and defaults to `true`. Capability reporting and authenticated status/cancel remain callable so existing operations can be reconciled. `worldedit.version-policy` defaults to `tested-only` for FAWE 2.16.3 or standalone WorldEdit 7.4.6. `compatible-api` accepts a newer patch release on the same major/minor API line after linkage succeeds and reports `support_status: untested`; plan editing requires a tested editor release on Minecraft 26.3. The default world policy allows all loaded worlds. Explicit cuboids must fit within world height and border and their chunks must already be loaded.
 - The version policy accepts stable `major.minor.patch` versions and the metadata formats in the Bukkit releases: FAWE `+<7 lowercase hex digits>` and WorldEdit `+<build number>-<7 lowercase hex digits>`. Prereleases and extra version components are unsupported.
 - FAWE declares Bukkit `provides: [WorldEdit]`, so its alias resolves to the same plugin instance. Purpur can hide a distinct WorldEdit jar from the loaded plugin registry. McClaude scans top-level plugin jar descriptions on a worker during enable and `/mcclaude reload`. The capability reports `inventory_refreshed_at` in UTC, or `null` while the refresh is pending. A pending scan, unreadable jar or broken link returns `worldedit_jar_inventory_unavailable`. The scan inspects at most 4,096 directory entries and 512 jar candidates, with limits of 256 MiB per archive and 64 KiB per description. Restart the server after changing installed jars so the loaded registry and physical inventory agree.
-- BlueMap detection is independent of WorldEdit. An installed enabled BlueMap must expose its public API and render manager to be marked API ready; its renderer remains private and capture stays unavailable. Absence yields `bluemap_not_installed` and an optional recommendation, never automatic installation or public hosting.
+- BlueMap detection is independent of WorldEdit. Plugin presence and API readiness come from the server. The MCP process reports the status of its separately configured private browser renderer. Absence yields `bluemap_not_installed` and an optional recommendation. McClaude leaves installation and webserver settings to the operator.
 - The plugin compiles against pinned FAWE 2.16.3 Core/Bukkit artifacts from Maven Central, standalone WorldEdit 7.4.6 Core/Bukkit artifacts from EngineHub in a resolution-only compatibility configuration, and BlueMap API 2.7.8 from BlueColored. The BlueMap 2.8.x artifact requires Java 25; the 2.7.8 public probe API keeps the existing Java 21 build while Blogs runs Java 25. These are `compileOnly`/resolution-only: the McClaude production jar contains none of their classes. FAWE replaces WorldEdit and must be deployed alone. FAWE and WorldEdit are GPLv3; review obligations of linking and distributing McClaude with either API before distributing this integration. [FAWE releases](https://github.com/IntellectualSites/FastAsyncWorldEdit/releases/tag/2.16.3), [FAWE installation](https://github.com/IntellectualSites/documentation/blob/main/fastasyncworldedit/installation/installation.md), [WorldEdit 7.4.6](https://hangar.papermc.io/EngineHub/WorldEdit/versions/7.4.6), [BlueMap API](https://github.com/BlueMap-Minecraft/BlueMapAPI).
 
 #### WorldEdit operation identity and lifecycle
@@ -269,6 +270,31 @@ For a small ridge build, choose a loaded world and adjust this example to the in
 ```
 
 Review the read and write bounds, maximum candidate visits, snapshot reads and write attempts before executing. The preview does not sample the world. `undo_if_verified` indicates that the plan can retain history if it records verified changes and history is still retained. Poll the operation, then repeat the same analysis to inspect the surface. To refine the build, preview a new plan. To reverse verified changes, use the operation ID with `worldedit_undo_operation`.
+
+#### Private BlueMap view capture
+
+`capture_world_view` returns a PNG as MCP image content plus the resolved world, map, camera, coverage and capture time. Give it a loaded world UUID and a bounded camera, or use `view:{"kind":"operation","operation_id":"…"}` to frame retained, verified WorldEdit changes owned by this installation. The automatic camera uses the retained net change bounds and supports a span up to 160 blocks. For larger areas or unavailable history, give an explicit camera. If the world has several BlueMap maps, supply the intended `map_id`.
+
+The explicit focus is `[x,y,z]` in absolute block coordinates. `distance` ranges from 24 to 160 blocks, `yaw` from −179 to 179 degrees, and downward `pitch` from 25 to 85 degrees. The default resolution is 640×480, with a permitted width of 256–960 and height of 256–640. The renderer requests high-resolution tiles within a bounded radius derived from camera distance, verifies terrain at the image centre, and reports what it loaded. Coverage metadata describes the renderer's sample and the operation bounds when available. It cannot certify full visibility of those bounds.
+
+```json
+{
+  "server": "<server UUID>",
+  "view": {"kind":"camera","world_id":"<loaded world UUID>","focus":[32,72,48],"distance":48,"yaw":35,"pitch":60},
+  "width": 640,
+  "height": 480
+}
+```
+
+For before/after review, save the explicit camera parameters and use the same camera for both calls. **Map freshness is unknown.** BlueMap updates its tiles separately from screenshot creation. The image does not establish that it includes any completed edit. If capture is unavailable, or exact current terrain matters, use `worldedit_analyze_region` with the same bounded region before and after the edit. Capture has no world writes, forced rerender, or edit-and-capture action.
+
+The optional adapter is verified against the shipped BlueMap 5.31 Paper webapp with the default `maps` file-data layout and server-side HTTP decompression. On the machine running MCP, an operator supplies:
+
+- `MCCLAUDE_BLUEMAP_SERVER` with the exact server ID from `list_servers`.
+- `MCCLAUDE_BLUEMAP_ORIGIN` with an HTTP origin such as `http://127.0.0.1:8123` for the private BlueMap webapp of that same server. An operator can supply a private loopback tunnel if BlueMap and MCP run on different machines. The app associates the provider to the server ID and checks that it serves the map resolved by the authenticated server. That pairing must be configured correctly by the operator.
+- `MCCLAUDE_BLUEMAP_CHROMIUM` with a trusted, locally installed headless-capable Chromium executable. Provision Playwright Core 1.66.0 separately where the Node runtime can resolve it, for example through its `NODE_PATH`. The ordinary bundle does not require this optional module and McClaude never downloads a browser.
+
+The MCP tool accepts only structured camera inputs. It uses a fresh offline browser context, verifying the shipped webapp assets and allowing bounded static reads from the configured loopback origin. Redirects, arbitrary scripts, live markers, other maps, and external resource loads are excluded. Capture allows one request per MCP process. It caps the render at 16 seconds, 320 asset requests, 36 MiB of asset traffic and decoded data, and a 1.25 MB PNG. An installed and API-ready BlueMap can still lack a private provider or viewable tiles. `get_server_capabilities` identifies those conditions separately. Renderer readiness reflects a successful capture in that MCP process within 60 seconds. Each request validates its own map and image and rechecks the signed resolution before returning it. [BlueMap installation and webapp layout](https://github.com/BlueMap-Minecraft/BlueMapWiki/blob/master/wiki/getting-started/Installation.md), [BlueMap webapp settings](https://github.com/BlueMap-Minecraft/BlueMapWiki/blob/master/wiki/configs/Webapp.md), [BlueMap API](https://github.com/BlueMap-Minecraft/BlueMapAPI).
 
 #### WorldEdit clipboards and schematics
 
