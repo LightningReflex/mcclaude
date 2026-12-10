@@ -39,16 +39,49 @@ const pattern: z.ZodType = z.lazy(() => z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("surface_spread"), radius, seed, pattern }),
 ]));
 
+const geometryRadius = z.int().min(1).max(31);
+const height = z.int().min(1).max(64);
+const geometry = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("cuboid"), bounds }),
+  z.strictObject({ type: z.literal("walls"), bounds }),
+  z.strictObject({ type: z.literal("floor"), bounds }),
+  z.strictObject({ type: z.literal("sphere"), center: coordinate, radius: geometryRadius }),
+  z.strictObject({ type: z.literal("ellipsoid"), center: coordinate,
+    radii: z.tuple([geometryRadius, geometryRadius, geometryRadius]) }),
+  z.strictObject({ type: z.literal("cylinder"), base: coordinate, radius: geometryRadius, height }),
+  z.strictObject({ type: z.literal("cone"), base: coordinate, radius: geometryRadius, height: height.min(2) }),
+  z.strictObject({ type: z.literal("pyramid"), base: coordinate, radius: geometryRadius, height: height.min(2) }),
+  z.strictObject({ type: z.literal("polyline"), points: z.array(coordinate).min(2).max(16) }),
+  z.strictObject({ type: z.literal("spline"), points: z.tuple([coordinate, coordinate, coordinate]) }),
+  z.strictObject({ type: z.literal("polygon"), vertices: z.array(coordinate).min(3).max(16), height }),
+]);
+const strideAxis = z.int().min(-127).max(127);
+const mirror = z.enum(["none", "x", "z"]);
+const pasteFields = {
+  clipboard_id: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+  destination: coordinate,
+  rotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+  mirror,
+  ignore_air: z.boolean(),
+};
+
+export const worldEditSeed = seed.optional();
 export const worldEditSteps = z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("set"), bounds, pattern }),
   z.strictObject({ type: z.literal("replace"), bounds, mask, pattern }),
   z.strictObject({ type: z.literal("copy"), bounds }),
-  z.strictObject({
-    type: z.literal("paste"),
-    clipboard_id: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
-    destination: coordinate,
-    rotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
-    mirror: z.enum(["none", "x", "z"]),
-    ignore_air: z.boolean(),
-  }),
+  z.strictObject({ type: z.literal("paste"), ...pasteFields }),
+  z.strictObject({ type: z.literal("repeat"), ...pasteFields, count: z.int().min(2).max(8),
+    stride: z.tuple([strideAxis, strideAxis, strideAxis]), alternate_mirror: mirror }),
+  z.strictObject({ type: z.literal("shape"), shape: geometry, fill: z.enum(["solid", "shell"]), pattern, mask: mask.optional() }),
+  z.strictObject({ type: z.literal("connect"), bounds,
+    families: z.array(z.enum(["stairs", "fences", "panes", "walls", "gates"])).min(1).max(5) }),
+  z.strictObject({ type: z.literal("door"), base: coordinate, block: z.strictObject({
+    id: z.string().regex(/^minecraft:[a-z0-9_]{1,57}_door$/),
+    properties: z.strictObject({
+      facing: z.enum(["north", "east", "south", "west"]).optional(),
+      hinge: z.enum(["left", "right"]).optional(),
+      open: z.enum(["true", "false"]).optional(),
+    }).optional(),
+  }) }),
 ])).min(1).max(8);

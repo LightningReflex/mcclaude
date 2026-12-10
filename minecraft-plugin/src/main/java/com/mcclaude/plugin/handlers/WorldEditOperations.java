@@ -173,6 +173,10 @@ public final class WorldEditOperations {
         else response.addProperty("changed_blocks", operation.changed());
         response.addProperty("detail", operation.detail());
         response.addProperty("history_available", historyAvailable);
+        if (operation.stepsTotal() > 0) {
+            response.addProperty("steps_completed", operation.stepsCompleted());
+            response.addProperty("steps_total", operation.stepsTotal());
+        }
         if (operation.clipboardId() != null) response.addProperty("clipboard_id", operation.clipboardId());
         if (operation.schematicName() != null) response.addProperty("schematic", operation.schematicName());
         return response;
@@ -199,7 +203,7 @@ public final class WorldEditOperations {
         registry.addProperty("record_limit", WorldEditOperationRegistry.CAPACITY);
         registry.addProperty("start_available", canEdit);
         var stepTypes = new com.google.gson.JsonArray();
-        if (canEdit) for (String step : new String[]{"set", "replace", "copy", "paste"}) stepTypes.add(step);
+        if (canEdit) for (String step : new String[]{"set", "replace", "copy", "paste", "shape", "repeat", "connect", "door"}) stepTypes.add(step);
         registry.add("step_types", stepTypes);
         worldEdit.add("operation_registry", registry);
         var limits = worldEdit.getAsJsonObject("resource_limits");
@@ -207,6 +211,13 @@ public final class WorldEditOperations {
         limits.addProperty("max_axis", WorldEditPlan.MAX_AXIS);
         limits.addProperty("max_chunks", WorldEditPlan.MAX_CHUNKS);
         limits.addProperty("max_plan_steps", WorldEditPlan.MAX_STEPS);
+        limits.addProperty("max_expanded_steps", WorldEditPlan.MAX_TILES);
+        limits.addProperty("max_repeat_count", WorldEditPlan.MAX_REPEAT);
+        limits.addProperty("max_geometry_vertices", WorldEditGeometry.MAX_VERTICES);
+        limits.addProperty("max_tiled_envelope_axis", WorldEditPlan.MAX_TILED_AXIS);
+        limits.addProperty("max_tiled_envelope_volume", WorldEditPlan.MAX_TILED_ENVELOPE);
+        limits.addProperty("max_plan_work_units", WorldEditPlan.MAX_WORK);
+        limits.addProperty("max_geometry_raster_units", WorldEditGeometry.MAX_RASTER_WORK);
         limits.addProperty("max_timeout_ms", WorldEditPlanService.MAX_TIMEOUT);
         limits.addProperty("preview_seconds", WorldEditPlanService.PREVIEW_SECONDS);
         for (String type : PLAN_TOOLS) {
@@ -240,6 +251,15 @@ public final class WorldEditOperations {
                 "linear_2d", "linear_3d", "conditional", "offset", "spread", "surface_spread");
         describeGroup(worldEdit, "masks", canEdit, unavailableReason, "material", "air", "existing", "solid", "surface",
                 "y_range", "simplex_threshold", "not", "all", "any");
+        describeGroup(worldEdit, "shapes", canEdit, unavailableReason, WorldEditGeometry.TYPES.toArray(String[]::new));
+        var connectivity = new JsonObject();
+        worldEdit.add("connectivity", connectivity);
+        describeGroup(worldEdit, "connectivity", canEdit, unavailableReason, WorldEditConnectivity.FAMILIES.toArray(String[]::new));
+        connectivity.addProperty("neighbor_policy", "bounded_supported_neighborhoods");
+        connectivity.addProperty("wall_policy", "low_sides_when_air_above");
+        connectivity.addProperty("paired_doors", canEdit);
+        connectivity.addProperty("paired_beds_unavailable_reason", "bed_block_entities_are_protected");
+        connectivity.addProperty("general_physics_available", false);
         var unsupportedMasks = new com.google.gson.JsonArray();
         unsupportedMasks.add("block_state");
         unsupportedMasks.add("conditional");

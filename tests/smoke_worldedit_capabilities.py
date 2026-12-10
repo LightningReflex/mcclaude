@@ -20,7 +20,7 @@ from process_test_support import WINDOWLESS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics=False):
+def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics=False, geometry=False):
     preview_tool = "worldedit_preview_plan"
     status_tool = "worldedit_operation_status"
     start_tool = "worldedit_execute_plan"
@@ -363,10 +363,107 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematic
     assert {item["clipboard_id"] for item in mcp.tool("worldedit_get_context")["clipboards"]} == before_abort
     assert not list(schematic_root.glob("*.tmp"))
     print("disposable clipboard and configured Sponge v3 schematic round trip passed")
+    if geometry:
+        def place(a, b, material, **properties):
+            return {"type": "set", "bounds": bounds(a, b), "pattern": block(material, **properties)}
+
+        def shape(node, material, fill="solid"):
+            return {"type": "shape", "fill": fill, "shape": node, "pattern": block(material)}
+
+        def door(p):
+            return {"type": "door", "base": p, "block": block("oak_door", facing="east", hinge="right")["block"]}
+
+        command("setblock 16 202 8 gold_block")
+        base = [
+            shape({"type": "floor", "bounds": bounds([4, 199, 3], [9, 201, 7])}, "stone"),
+            shape({"type": "sphere", "center": [14, 202, 8], "radius": 1}, "orange_wool", "shell"),
+            door([5, 200, 4]),
+            {"type": "repeat", "clipboard_id": clip, "destination": [8, 205, 4], "rotation": 0, "mirror": "none",
+             "ignore_air": False, "count": 2, "stride": [0, 0, 2], "alternate_mirror": "x"},
+        ]
+        drafted = mcp.tool(preview_tool, world_id=world_id, seed=37, steps=base)
+        assert drafted["bounds"] == bounds([4, 199, 3], [15, 205, 9]), drafted
+        assert drafted["chunk_count"] == 1 and drafted["max_write_attempts"] == 50, drafted
+        assert len(drafted["steps"]) == 5 and not drafted["world_snapshot"], drafted
+        check_block(5, 199, 4, "air")
+        key = str(uuid4())
+        first = mcp.tool(start_tool, plan_id=drafted["plan_id"], idempotency_key=key)
+        assert first["operation_id"] == mcp.tool(start_tool, plan_id=drafted["plan_id"], idempotency_key=key)["operation_id"]
+        build = finished(first)
+        assert build["state"] == "completed" and build["steps_completed"] == build["steps_total"] == 5, build
+        for x, y, z, state in (
+            (5, 199, 4, "stone"), (5, 200, 4, "oak_door[facing=east,half=lower,hinge=right]"),
+            (5, 201, 4, "oak_door[facing=east,half=upper,hinge=right]"),
+            (14, 202, 8, "air"), (14, 203, 8, "orange_wool"), (16, 202, 8, "gold_block"),
+            (8, 205, 4, "oak_stairs[facing=east]"), (9, 205, 6, "oak_stairs[facing=west]"),
+            (8, 205, 6, "air"), (9, 205, 8, "orange_wool"), (9, 205, 9, "air"),
+        ):
+            check_block(x, y, z, state)
+        undo = inverse("worldedit_undo_operation", build)
+        assert undo["state"] == "completed" and undo["changed_blocks"] == build["changed_blocks"], undo
+        check_block(5, 201, 4, "air")
+        check_block(9, 205, 6, "air")
+        redo = inverse("worldedit_redo_operation", undo)
+        assert redo["state"] == "completed" and redo["changed_blocks"] == build["changed_blocks"], redo
+        check_block(5, 200, 4, "oak_door[facing=east,half=lower]")
+
+        command("setblock 4 210 5 oak_fence")
+        network = [
+            place([5, 210, 5], [7, 210, 5], "oak_fence"),
+            place([6, 210, 4], [6, 210, 6], "oak_fence"),
+            place([10, 210, 5], [12, 210, 5], "glass_pane"),
+            place([5, 210, 9], [7, 210, 9], "cobblestone_wall"),
+            place([8, 210, 9], [8, 210, 9], "oak_fence_gate", facing="north"),
+            place([10, 210, 9], [10, 210, 9], "oak_stairs", facing="north"),
+            place([10, 210, 8], [10, 210, 8], "oak_stairs", facing="west"),
+            {"type": "connect", "bounds": bounds([5, 210, 4], [13, 210, 10]),
+             "families": ["stairs", "fences", "panes", "walls", "gates"]},
+        ]
+        draft_network = preview(network)
+        assert draft_network["bounds"] == bounds([4, 210, 3], [14, 210, 11]), draft_network
+        assert draft_network["read_bounds"] == bounds([3, 210, 2], [15, 211, 12]), draft_network
+        check_block(4, 210, 5, "oak_fence[east=false]")
+        connected = finished(execute(draft_network))
+        assert connected["state"] == "completed" and connected["steps_completed"] == 8, connected
+        check_block(6, 210, 5, "oak_fence[north=true,east=true,south=true,west=true]")
+        check_block(4, 210, 5, "oak_fence[east=true]")
+        check_block(11, 210, 5, "glass_pane[east=true,west=true,north=false,south=false]")
+        check_block(6, 210, 9, "cobblestone_wall[east=low,west=low,up=false]")
+        check_block(8, 210, 9, "oak_fence_gate[in_wall=true,facing=north]")
+        check_block(10, 210, 9, "oak_stairs[facing=north,shape=outer_left]")
+        check_block(3, 210, 5, "air")
+        disconnected = inverse("worldedit_undo_operation", connected)
+        assert disconnected["state"] == "completed" and disconnected["changed_blocks"] == connected["changed_blocks"], disconnected
+        check_block(4, 210, 5, "oak_fence[east=false]")
+        reconnected = inverse("worldedit_redo_operation", disconnected)
+        check_block(4, 210, 5, "oak_fence[east=true]")
+        command("setblock 4 210 5 red_wool")
+        disputed = inverse("worldedit_undo_operation", reconnected)
+        assert disputed["detail"] == "history_conflict" and disputed["changed_blocks"] == 0, disputed
+        check_block(6, 210, 5, "oak_fence[north=true]")
+
+        command("setblock 5 216 4 gold_block")
+        partial_plan = preview([place([5, 214, 4], [5, 214, 4], "stone"), door([5, 215, 4])])
+        partial = finished(execute(partial_plan))
+        assert partial["state"] == "failed" and partial["detail"] == "door_precondition_failed", partial
+        assert partial["steps_completed"] == 1 and partial["changed_blocks"] == 1 and partial["history_available"], partial
+        check_block(5, 215, 4, "air")
+        check_block(5, 216, 4, "gold_block")
+        assert inverse("worldedit_undo_operation", partial)["changed_blocks"] == 1
+        check_block(5, 214, 4, "air")
+        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[
+            shape({"type": "sphere", "center": [12, 200, 8], "radius": 30}, "stone")])
+        envelope = mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[
+            {**base[-1], "count": 3, "stride": [127, 0, 0]}])
+        assert "at most 128 blocks per axis" in envelope["error"]["message"], envelope
+        tile = shape({"type": "cuboid", "bounds": bounds([0, 228, 0], [31, 259, 15])}, "stone")
+        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[
+            tile, tile, shape({"type": "cuboid", "bounds": bounds([0, 228, 0], [0, 228, 0])}, "stone")])
+        print("bounded geometry, mirrored overlap, connectivity halo, paired doors and scoped history passed")
     return preview(too_big_copy)["plan_id"]
 
 
-def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False):
+def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine=False, darwin_schematics=False, geometry=False):
     work = Path(tempfile.mkdtemp(prefix=f"mcclaude-we-{name}-"))
     server = work / "server"
     server.mkdir()
@@ -487,7 +584,7 @@ def run_case(name, server_jar, extra_jars, legacy_plugin=None, darwin_quarantine
                     print(f"{name}: production Darwin schematic quarantine verified")
                     return
                 world_id = next(item["id"] for item in we["loaded_worlds"] if item["name"] == "world")
-                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics)
+                previous_plan = check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematics, geometry)
                 if name == "worldedit" or darwin_schematics:
                     names = ("worldedit_list_schematics", "worldedit_load_schematic", "worldedit_save_schematic")
 
@@ -587,6 +684,7 @@ def main():
     darwin = parser.add_mutually_exclusive_group()
     darwin.add_argument("--darwin-quarantine", action="store_true", help="Check production schematic denial on an unsupported Mac JVM")
     darwin.add_argument("--darwin-schematics", action="store_true", help="Require native Apple Silicon schematic I/O and editor interchange")
+    parser.add_argument("--geometry", action="store_true", help="Also test phase-5 geometry and multipart builds")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     if args.darwin_quarantine and (sys.platform != "darwin" or args.case not in {"fawe", "worldedit"}):
@@ -597,7 +695,8 @@ def main():
     for name, jars in (("none", []), ("fawe", [args.fawe]),
                        ("worldedit", [args.worldedit]), ("both", [args.fawe, args.worldedit])):
         if args.case is None or name == args.case:
-            run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine, darwin_schematics=args.darwin_schematics)
+            run_case(name, args.server, jars, darwin_quarantine=args.darwin_quarantine,
+                     darwin_schematics=args.darwin_schematics, geometry=args.geometry)
     if args.bluemap and args.case in (None, "bluemap"):
         run_case("bluemap", args.server, [args.bluemap])
     if args.legacy_plugin and args.case in (None, "legacy"):

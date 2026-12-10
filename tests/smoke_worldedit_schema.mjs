@@ -16,12 +16,14 @@ try {
   }
   collect(schema);
   const typeNames = new Set(nodes.map(node => node.properties.type.const ?? node.properties.type.enum?.[0]));
-  for (const name of ["set", "replace", "copy", "paste", "conditional", "simplex", "block", "material", "simplex_threshold", "y_range", "existing"]) {
+  for (const name of ["set", "replace", "copy", "paste", "conditional", "simplex", "block", "material", "simplex_threshold",
+    "y_range", "existing", "shape", "repeat", "connect", "door", "cuboid", "walls", "floor", "sphere", "ellipsoid",
+    "cylinder", "cone", "pyramid", "polyline", "spline", "polygon"]) {
     assert(typeNames.has(name), name);
   }
   assert(nodes.every(node => node.additionalProperties === false));
   assert.match(JSON.stringify(schema), /"\$ref":/);
-  assert(JSON.stringify(schema).length < 20_000, "Published recursion must be compact");
+  assert(JSON.stringify(schema).length < 32_000, "Published recursion must be compact");
 
   const step = {
     type: "replace", bounds: { min: [0, 100, 0], max: [1, 101, 1] },
@@ -38,6 +40,14 @@ try {
   assert(worldEditSteps.safeParse([paste]).success);
   assert(!worldEditSteps.safeParse([{ ...paste, rotation: 45 }]).success);
   assert(!worldEditSteps.safeParse([{ ...paste, ignore_air: "false" }]).success);
+  const repeat = { ...paste, type: "repeat", count: 2, stride: [1, 0, 0], alternate_mirror: "z" };
+  assert(worldEditSteps.safeParse([repeat]).success);
+  assert(!worldEditSteps.safeParse([{ ...repeat, count: 9 }]).success);
+  const sphere = { type: "shape", fill: "shell", shape: { type: "sphere", center: [2, 100, 4], radius: 5 }, pattern: step.pattern };
+  assert(worldEditSteps.safeParse([sphere]).success);
+  assert(!worldEditSteps.safeParse([{ ...sphere, shape: { ...sphere.shape, radius: 32 } }]).success);
+  assert(!worldEditSteps.safeParse([{ type: "door", base: [3, 100, 4],
+    block: { id: "minecraft:oak_door", properties: { half: "top" } } }]).success);
   console.log("Published strict recursive WorldEdit plan schema passed");
 } finally {
   await client.close();

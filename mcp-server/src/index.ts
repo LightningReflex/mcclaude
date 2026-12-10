@@ -28,7 +28,7 @@ import {
   worldEditOperation,
 } from "./api.js";
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
-import { worldEditSteps } from "./worldedit-schemas.js";
+import { worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
 import {
   guiAcknowledgeInput, guiAcknowledgeOutput, guiDiffInput, guiDiffOutput, metricsInput, metricsOutput,
   withOptionalFeatureCapabilities,
@@ -472,10 +472,11 @@ const editStart = {
 
 server.tool(
   "worldedit_preview_plan",
-  "Validate explicit cuboid set, replace, copy or paste steps and get an expiring plan ID. Copy must be the only step. Paste uses an existing clipboard and does not change it.",
-  { server: editServer, world_id: z.uuid().describe("Loaded World UUID from get_server_capabilities"), steps: worldEditSteps },
-  async ({ server, world_id, steps }, { signal }) => handleWorldEditOperation(
-    server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps }, signal),
+  "Preview bounded ordered edits, shapes, clipboard placements, paired doors, or an optional final connectivity pass. Preview does not sample the world. Copy must be the only step.",
+  { server: editServer, world_id: z.uuid().describe("Loaded world UUID from get_server_capabilities"),
+    steps: worldEditSteps, seed: worldEditSeed },
+  async ({ server, world_id, steps, seed }, { signal }) => handleWorldEditOperation(
+    server.toLowerCase(), "worldedit_preview_plan", { world_id: world_id.toLowerCase(), steps, ...(seed === undefined ? {} : { seed }) }, signal),
 );
 
 server.tool(

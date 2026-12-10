@@ -24,7 +24,7 @@ final class WorldEditOperationRegistry {
 
     record Snapshot(String operationId, State state, boolean started, boolean stopRequested,
                     boolean timedOut, boolean quiesced, int changed, String detail, String clipboardId,
-                    String schematicName, boolean publicationAdmitted) {}
+                    String schematicName, boolean publicationAdmitted, int stepsCompleted, int stepsTotal) {}
     record Lookup(Snapshot operation, String error) {}
     record Admission(Snapshot operation, Lease lease, String error) {}
     private record RequestKey(String owner, String idempotencyKey) {}
@@ -42,6 +42,8 @@ final class WorldEditOperationRegistry {
         boolean timedOut;
         boolean quiesced;
         boolean publicationAdmitted;
+        int stepsCompleted;
+        int stepsTotal;
         long finishedAt;
         int changed;
         String detail;
@@ -59,7 +61,7 @@ final class WorldEditOperationRegistry {
 
         Snapshot snapshot() {
             return new Snapshot(id, state, started, stopRequested, timedOut, quiesced, changed, detail, clipboardId,
-                    schematicName, publicationAdmitted);
+                    schematicName, publicationAdmitted, stepsCompleted, stepsTotal);
         }
     }
 
@@ -67,6 +69,15 @@ final class WorldEditOperationRegistry {
         private final Entry entry;
 
         private Lease(Entry entry) { this.entry = entry; }
+
+        void progress(int completed, int total) {
+            synchronized (WorldEditOperationRegistry.this) {
+                if (entry.started && !entry.quiesced) {
+                    entry.stepsCompleted = completed;
+                    entry.stepsTotal = total;
+                }
+            }
+        }
 
         /** The executor must claim before doing work. A false result means it must never start. */
         boolean claim() {

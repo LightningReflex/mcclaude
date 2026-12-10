@@ -139,9 +139,11 @@ final class WorldEditPlanService {
         int pasteSteps = 0;
         if (input.has("steps") && input.get("steps").isJsonArray()) {
             for (var entry : input.getAsJsonArray("steps")) {
-                if (entry.isJsonObject() && "paste".equals(WorldEditOperationAuth.string(entry.getAsJsonObject(), "type"))) {
-                    pasteSteps++;
-                }
+                if (!entry.isJsonObject()) continue;
+                var step = entry.getAsJsonObject();
+                String type = WorldEditOperationAuth.string(step, "type");
+                if ("paste".equals(type)) pasteSteps++;
+                if ("repeat".equals(type)) pasteSteps += integer(step.get("count"), 2, MAX_REPEAT);
             }
         }
         var transformBudget = clipboards.reserve(0, pasteSteps * WorldEditClipboards.PALETTE_LIMIT);
@@ -162,6 +164,19 @@ final class WorldEditPlanService {
             result.addProperty("world_id", plan.world().id().toString());
             result.add("bounds", plan.bounds().json());
             result.addProperty("max_block_visits", plan.visits());
+            result.add("read_bounds", plan.readBounds().json());
+            result.addProperty("chunk_count", plan.chunkCount());
+            result.addProperty("max_work_units", plan.work());
+            result.addProperty("max_write_attempts", plan.steps().stream().mapToInt(Step::maxWrites).sum());
+            var stages = new com.google.gson.JsonArray();
+            for (var step : plan.steps()) {
+                var stage = new JsonObject();
+                stage.addProperty("type", step.type());
+                stage.add("bounds", step.bounds().json());
+                stage.addProperty("max_write_attempts", step.maxWrites());
+                stages.add(stage);
+            }
+            result.add("steps", stages);
             result.addProperty("world_snapshot", false);
             result.addProperty("expires_in_seconds", PREVIEW_SECONDS);
             result.addProperty("history_available", false);
@@ -232,6 +247,14 @@ final class WorldEditPlanService {
             if (!world.loaded()) throw invalid("History world was unloaded or replaced.");
             digest = prior.digest;
         }
+        int historyCapacity = plan == null ? prior.changes.size() : plan.steps().stream().mapToInt(Step::maxWrites).sum();
+        boolean advanced = plan != null && plan.steps().stream().anyMatch(step -> switch (step.type()) {
+            case "shape", "repeat", "connect", "door" -> true;
+            default -> false;
+        });
+        if (advanced && historyCapacity + jobs.values().stream().mapToInt(job -> job.historyCapacity).sum() > HISTORY_BLOCKS) {
+            return ToolResponse.error("worldedit_history_capacity", "Active plans have reserved the change evidence budget.");
+        }
         UUID worldId = world.id();
         if (jobs.containsKey(worldId)) return busy();
         WorldEditProcessInterlock.Reservation reservation;
@@ -254,7 +277,8 @@ final class WorldEditPlanService {
             if (admitted.lease() != null) {
                 if (resources != null) resources.retain();
                 try {
-                    jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity, policy, plan, prior, resources));
+                    jobs.put(worldId, new Job(owner, type, ref, admitted, reservation, world, access.identity,
+                            policy, plan, prior, resources, historyCapacity));
                     transferred = true;
                 } finally {
                     if (!transferred) {
@@ -471,6 +495,7 @@ final class WorldEditPlanService {
         final WorldEditPlan plan;
         final History inverse;
         final PlanResources resources;
+        final int historyCapacity;
         final MessageDigest historyDigest = WorldEditOperationAuth.newDigest();
         final Map<Point, Change> changes = new LinkedHashMap<>();
         int step;
@@ -485,7 +510,7 @@ final class WorldEditPlanService {
 
         Job(String owner, String action, String referenceId, WorldEditOperationRegistry.Admission admission,
             WorldEditProcessInterlock.Reservation reservation, Target world, Object backend,
-            long policy, WorldEditPlan plan, History inverse, PlanResources resources) {
+            long policy, WorldEditPlan plan, History inverse, PlanResources resources, int historyCapacity) {
             this.owner = owner;
             this.action = action;
             this.referenceId = referenceId;
@@ -498,6 +523,7 @@ final class WorldEditPlanService {
             this.plan = plan;
             this.inverse = inverse;
             this.resources = resources;
+            this.historyCapacity = historyCapacity;
         }
 
         void releaseResources() {
@@ -513,6 +539,7 @@ final class WorldEditPlanService {
                     return true;
                 }
                 claimed = true;
+                if (plan != null) lease.progress(0, plan.steps().size());
             }
             if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
             try {
@@ -532,9 +559,12 @@ final class WorldEditPlanService {
                 if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
                 if (!candidates.isEmpty() && !apply(access.editor, candidates)) return true;
                 if (stopping) return finish(STOPPED, "plugin_disabled");
+                if (plan != null) lease.progress(step, plan.steps().size());
                 return done && finish(COMPLETED, null);
             } catch (HistoryConflict ex) {
                 return finish(FAILED, "history_conflict");
+            } catch (DoorConflict ex) {
+                return finish(FAILED, "door_precondition_failed");
             } catch (RuntimeException | LinkageError ex) {
                 return finish(FAILED, "world_or_backend_unavailable");
             }
@@ -562,6 +592,7 @@ final class WorldEditPlanService {
             var published = clipboards.publish(owner, blocks, null, copyBudget);
             if (published == null) return finish(FAILED, "clipboard_capacity");
             copiedId = published.id();
+            lease.progress(1, 1);
             return finish(COMPLETED, null);
         }
 
@@ -569,12 +600,24 @@ final class WorldEditPlanService {
             plan.checkLoaded();
             var current = plan.steps().get(step);
             var bounds = current.bounds();
-            var sample = new Sample(world, bounds);
+            var sample = new Sample(world, current.readBounds());
+            if (!current.door().isEmpty()) {
+                var base = current.door().getFirst();
+                if (!WorldEditConnectivity.full(sample.read(base.offset(0, -1, 0)))) throw new DoorConflict();
+                for (var point : current.door()) {
+                    var state = sample.read(point);
+                    if (!WorldEditConnectivity.air(state)) throw new DoorConflict();
+                    candidates.add(new Candidate(point, state.getAsString(), current.pattern().get(sample, point)));
+                }
+                return ++step >= plan.steps().size();
+            }
             int end = (int) Math.min(cursor + BATCH, bounds.volume());
             while (cursor < end) {
-                var point = bounds.at(cursor++);
+                int index = cursor++;
+                if (!current.selected(index)) continue;
+                var point = bounds.at(index);
                 var before = sample.read(point);
-                if (before == null || !current.mask().test(sample, point)) continue;
+                if (before == null || WorldEditConnectivity.multipart(before) || !current.mask().test(sample, point)) continue;
                 var target = current.pattern().get(sample, point);
                 if (target != null && !before.equals(target)) {
                     candidates.add(new Candidate(point, before.getAsString(), target));
@@ -702,4 +745,5 @@ final class WorldEditPlanService {
     }
 
     private static final class HistoryConflict extends RuntimeException {}
+    private static final class DoorConflict extends RuntimeException {}
 }

@@ -93,6 +93,8 @@ class WorldEditPlanServiceTest {
         assertSame(AIR, fixture.world.blocks.getOrDefault(LAST, AIR));
         var partial = fixture.status(id);
         assertEquals("failed", partial.get("state").getAsString());
+        assertEquals(1, partial.get("steps_completed").getAsInt());
+        assertEquals(2, partial.get("steps_total").getAsInt());
         assertEquals("prerequisites_changed", partial.get("detail").getAsString());
         assertTrue(partial.get("quiesced").getAsBoolean());
         assertTrue(partial.get("history_available").getAsBoolean());
@@ -104,6 +106,40 @@ class WorldEditPlanServiceTest {
         fixture.complete();
         assertEquals(64, fixture.status(inverse).get("changed_blocks").getAsInt());
         assertSame(AIR, fixture.world.read(FIRST));
+        assertEquals(0, fixture.registry.activeCount());
+    }
+
+    @Test void stopBetweenStagesRetainsOnlyTheCompletedStageChanges() {
+        var fixture = new Fixture();
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick();
+        assertEquals(1, fixture.status(id).get("steps_completed").getAsInt());
+        fixture.registry.lookup(OWNER, id, true);
+        fixture.service.tick();
+        var stopped = fixture.status(id);
+        assertEquals("cancelled", stopped.get("state").getAsString());
+        assertTrue(stopped.get("quiesced").getAsBoolean());
+        assertTrue(stopped.get("history_available").getAsBoolean());
+        assertEquals(64, stopped.get("changed_blocks").getAsInt());
+        assertEquals(1, stopped.get("steps_completed").getAsInt());
+        assertSame(AIR, fixture.world.read(LAST));
+        String inverse = fixture.undo(id).get("operation_id").getAsString();
+        fixture.complete();
+        assertEquals(64, fixture.status(inverse).get("changed_blocks").getAsInt());
+        assertEquals(0, fixture.registry.activeCount());
+    }
+
+    @Test void placementFailureInLaterStageReportsOnlyVerifiedEarlierChanges() {
+        var fixture = new Fixture();
+        fixture.refusedPoint = LAST;
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.complete();
+        var failed = fixture.status(id);
+        assertEquals("placement_failed", failed.get("detail").getAsString());
+        assertEquals(1, failed.get("steps_completed").getAsInt());
+        assertEquals(64, failed.get("changed_blocks").getAsInt());
+        assertTrue(failed.get("history_available").getAsBoolean());
+        assertSame(AIR, fixture.world.read(LAST));
         assertEquals(0, fixture.registry.activeCount());
     }
 
@@ -251,6 +287,7 @@ class WorldEditPlanServiceTest {
         final WorldEditOperationRegistry registry;
         final WorldEditPlanService service;
         Runnable onClose = () -> {};
+        Point refusedPoint;
         long policy;
         String rejectClipboard;
         String pasteClipboard;
@@ -267,6 +304,7 @@ class WorldEditPlanServiceTest {
         @Override public WorldEditPlanService.Backend backend() {
             return new WorldEditPlanService.Backend(backendIdentity, (target, maxBlocks) -> new WorldEditPlanService.Session() {
                 @Override public boolean set(Point point, BlockData value) {
+                    if (point.equals(refusedPoint)) return false;
                     world.writes++;
                     world.blocks.put(point, value);
                     return true;
