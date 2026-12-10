@@ -1,0 +1,11 @@
+Kotlin 1.9.10 standard library attributions for the bundled JVM and common paths:
+https://github.com/JetBrains/kotlin/blob/v1.9.10/license/README.md
+
+libraries/stdlib/src/kotlin/collections
+Origin: Derived from GWT, (C) 2007-08 Google Inc.
+
+libraries/stdlib/unsigned/src/kotlin/UnsignedUtils.kt
+Origin: Derived from Guava's UnsignedLongs, (C) 2011 The Guava Authors
+
+libraries/stdlib/jvm/src/kotlin/util/MathJVM.kt
+Origin: Derived from boost special math functions, Copyright Eric Ford & Hubert Holin 2001.

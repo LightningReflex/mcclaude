@@ -1,1 +1,6 @@
 tests/run_wsl_isolated.sh text eol=lf
+notices/**/*.txt -text
+# Preserve whitespace in these verbatim upstream notices.
+notices/java/jna-5.15.0/LGPL2.1.txt whitespace=-blank-at-eol
+notices/java/okhttp-4.12.0/public-suffix/MPL-2.0.txt whitespace=-blank-at-eol
+notices/portable-js/ajv-8.18.0.txt whitespace=-blank-at-eof

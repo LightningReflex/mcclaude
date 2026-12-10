@@ -75,6 +75,12 @@ tasks {
     }
     shadowJar {
         archiveFileName.set("McClaude.jar")
+        from(rootProject.file("../LICENSE")) {
+            into("META-INF/licenses/mcclaude")
+        }
+        from(rootProject.file("../notices/java")) {
+            into("META-INF/licenses")
+        }
         relocate("okhttp3", "com.mcclaude.libs.okhttp3")
         relocate("okio", "com.mcclaude.libs.okio")
     }

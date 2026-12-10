@@ -4,18 +4,31 @@ Build script for McClaude.
 Bundles the MCP server JS and all Python modules into a single mcclaude.py.
 
 Usage: python build.py
-Output: dist/mcclaude.py + dist/requirements.txt
+Output: dist/mcclaude.py with license notices + dist/requirements.txt + dist/locks/
 """
 
+import json
+import shutil
 import subprocess
 import sys
-import shutil
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 MCP_DIR = ROOT / "mcp-server"
 CLIENT_DIR = ROOT / "user-client"
 DIST_DIR = ROOT / "dist"
+
+PORTABLE_JS_LICENSES = {
+    "@modelcontextprotocol/sdk": ("1.29.0", "modelcontextprotocol-sdk-1.29.0.txt"),
+    "ajv": ("8.18.0", "ajv-8.18.0.txt"),
+    "ajv-formats": ("3.0.1", "ajv-formats-3.0.1.txt"),
+    "fast-deep-equal": ("3.1.3", "fast-deep-equal-3.1.3.txt"),
+    "fast-uri": ("3.1.0", "fast-uri-3.1.0.txt"),
+    "json-schema-traverse": ("1.0.0", "json-schema-traverse-1.0.0.txt"),
+    "zod": ("4.3.6", "zod-4.3.6.txt"),
+    "zod-to-json-schema": ("3.25.2", "zod-to-json-schema-3.25.2.txt"),
+}
 
 MODULES = ["crypto", "config", "installer", "api", "drive", "mount_service", "daemon", "windows_install", "tui", "cli"]
 
@@ -29,24 +42,72 @@ Requirements: pip install -r requirements.txt
 from __future__ import annotations
 '''
 
+def check_bundle_notices(metafile: Path):
+    """Verify coverage against esbuild's nonempty inputs, rather than the npm manifest."""
+    outputs = json.loads(metafile.read_text(encoding="utf-8"))["outputs"]
+    inputs = outputs["dist/bundle-full.js"]["inputs"]
+    bundled = set()
+    checked_packages = set()
+    for source, stats in inputs.items():
+        parts = (MCP_DIR / source).parts
+        if not stats["bytesInOutput"] or "node_modules" not in parts:
+            continue
+        start = len(parts) - parts[::-1].index("node_modules")
+        end = start + (2 if parts[start].startswith("@") else 1)
+        package_dir = Path(*parts[:end])
+        if package_dir in checked_packages:
+            continue
+        checked_packages.add(package_dir)
+        package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        name, version = package["name"], package["version"]
+        notice = PORTABLE_JS_LICENSES.get(name)
+        if notice is None or notice[0] != version:
+            raise ValueError(f"No reviewed portable notice for {name}@{version}")
+        license_path = ROOT / "notices" / "portable-js" / notice[1]
+        if license_path.read_bytes() != (package_dir / "LICENSE").read_bytes():
+            raise ValueError(f"Portable notice differs from the bundled {name}@{version} license")
+        bundled.add(name)
+    if extra := sorted(PORTABLE_JS_LICENSES.keys() - bundled):
+        raise ValueError(f"Portable notices include packages outside the bundle: {', '.join(extra)}")
+
+
 def build_mcp_bundle() -> str:
     """Bundle MCP server TypeScript into a single JS file."""
     print("[1/4] Bundling MCP server JS...")
     npx = "npx.cmd" if sys.platform == "win32" else "npx"
-    result = subprocess.run(
-        [npx, "esbuild", "src/index.ts", "--bundle", "--platform=node",
-         "--target=node18", "--format=esm", "--external:dotenv",
-         "--outfile=dist/bundle-full.js"],
-        cwd=str(MCP_DIR), capture_output=True, text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if result.returncode != 0:
-        print(f"  esbuild failed: {result.stderr}")
-        sys.exit(1)
+    with tempfile.TemporaryDirectory(prefix="mcclaude-bundle-") as directory:
+        metafile = Path(directory) / "bundle.json"
+        result = subprocess.run(
+            [npx, "esbuild", "src/index.ts", "--bundle", "--platform=node",
+             "--target=node18", "--format=esm", "--external:dotenv",
+             "--outfile=dist/bundle-full.js", f"--metafile={metafile}"],
+            cwd=str(MCP_DIR), capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            print(f"  esbuild failed: {result.stderr}")
+            sys.exit(1)
+        check_bundle_notices(metafile)
 
     js = (MCP_DIR / "dist" / "bundle-full.js").read_text(encoding="utf-8")
     print(f"  Bundled: {len(js) // 1024}KB")
     return js
+
+
+def portable_notices() -> str:
+    """Carry the licenses in the single-file runner as readable Python comments."""
+    licenses = [("McClaude", ROOT / "LICENSE")]
+    licenses.extend(
+        (f"{name}@{version}", ROOT / "notices" / "portable-js" / filename)
+        for name, (version, filename) in PORTABLE_JS_LICENSES.items()
+    )
+    lines = ["# BEGIN PORTABLE LICENSE NOTICES"]
+    for label, path in licenses:
+        lines.append(f"# --- {label} ---")
+        lines.extend(f"# {line}" if line else "#" for line in path.read_text(encoding="utf-8").splitlines())
+        lines.append("#")
+    lines.append("# END PORTABLE LICENSE NOTICES")
+    return "\n".join(lines)
 
 
 def read_module(name: str) -> str:
@@ -106,7 +167,7 @@ def build():
     print("[3/4] Assembling mcclaude.py...")
 
     # Collect all unique stdlib/3rd-party imports from all modules
-    parts = [HEADER]
+    parts = [HEADER, portable_notices(), ""]
 
     # Embed the MCP JS
     # Use triple-quoted raw string to avoid escaping issues

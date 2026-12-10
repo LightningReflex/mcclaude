@@ -4,7 +4,7 @@ Let Claude Code or Codex develop on a live Minecraft server.
 
 ## Install for one Windows user
 
-From a portable release (`dist/mcclaude.py` with `dist/requirements.txt`) or
+From a portable release (`dist/mcclaude.py` with `dist/requirements.txt` and `dist/locks/`) or
 the source checkout, run `python dist/mcclaude.py install` or
 `python user-client/cli.py install`. The source command builds the portable bundle first. Installation
 places an independent Python environment, release bundle, and `mcclaude.cmd`
@@ -368,7 +368,8 @@ The mounted drive hides McClaude's own `config.yml` and blocks reads, writes, re
 
 ### 3. Run the user client
 
-End users only need `dist/mcclaude.py` and `dist/requirements.txt`:
+Keep `dist/mcclaude.py`, `dist/requirements.txt`, and `dist/locks/` together.
+The portable runner includes the notices for its bundled JavaScript dependencies:
 
 ```bash
 pip install -r requirements.txt
@@ -518,4 +519,6 @@ PRs are welcome. Whether it's bug fixes, new MCP tools, plugin compatibility not
 
 ## License
 
-MIT, see `LICENSE`.
+MIT, see `LICENSE`. Third-party notices ship in the shaded JAR under
+`META-INF/licenses/` and in the Windows portable runner. The JAR's notice
+inventory records the source for its embedded Public Suffix List data.
