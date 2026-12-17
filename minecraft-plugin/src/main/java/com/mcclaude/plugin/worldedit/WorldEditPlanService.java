@@ -713,12 +713,15 @@ final class WorldEditPlanService {
                 }
                 return ++step >= plan.steps().size();
             }
-            int end = (int) Math.min(cursor + batch, bounds.volume());
+            boolean columns = batch != BATCH && current.terrain() != null;
+            int height = columns ? bounds.max().y() - bounds.min().y() + 1 : 1;
+            int end = (int) Math.min(cursor + batch / height * height, bounds.volume());
+            int start = cursor;
             while (cursor < end) {
-                if (yieldTick(cursor)) return false;
+                if (cursor > start && cursor % height == 0 && yieldTick(0)) return false;
                 int index = cursor++;
                 if (!current.selected(index)) continue;
-                var point = bounds.at(index);
+                var point = columns ? WorldEditTerrain.columnPoint(bounds, index) : bounds.at(index);
                 var before = sample.read(point);
                 if (before == null || WorldEditConnectivity.multipart(before) || !current.mask().test(sample, point)) continue;
                 var target = current.pattern().get(sample, point);

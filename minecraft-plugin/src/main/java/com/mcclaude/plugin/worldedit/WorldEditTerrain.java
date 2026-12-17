@@ -189,6 +189,14 @@ final class WorldEditTerrain {
         return Math.clamp(z, 0, length - 1) * width + Math.clamp(x, 0, width - 1);
     }
 
+    /** Complete each column from its surface down before exposing adjacent soil to random ticks. */
+    static Point columnPoint(Bounds bounds, int index) {
+        int height = bounds.max().y() - bounds.min().y() + 1;
+        int width = bounds.max().x() - bounds.min().x() + 1;
+        int column = index / height;
+        return bounds.min().offset(column % width, height - 1 - index % height, column / width);
+    }
+
     static List<Bounds> tiles(Bounds bounds) {
         var tiles = new ArrayList<Bounds>();
         for (int z = bounds.min().z(); z <= bounds.max().z(); z += TILE) {

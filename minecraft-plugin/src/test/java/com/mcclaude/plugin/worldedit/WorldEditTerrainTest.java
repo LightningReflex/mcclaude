@@ -82,6 +82,21 @@ class WorldEditTerrainTest {
         }
     }
 
+    @Test void queuedTerrainVisitsEachColumnTopDownIncludingPartialEdgeTiles() {
+        for (var tile : WorldEditTerrain.tiles(AREA)) {
+            var seen = new HashSet<Point>();
+            for (int i = 0; i < tile.volume(); i++) {
+                var point = WorldEditTerrain.columnPoint(tile, i);
+                assertTrue(tile.contains(point));
+                assertTrue(seen.add(point));
+                if (point.y() != tile.max().y()) {
+                    assertEquals(point.offset(0, 1, 0), WorldEditTerrain.columnPoint(tile, i - 1));
+                }
+            }
+            assertEquals(tile.volume(), seen.size());
+        }
+    }
+
     @Test void coordinateAndSmoothingCapsRejectBeforeFieldAllocation() {
         assertThrows(IllegalArgumentException.class, () -> settings(AREA, "plain", 6, 0, 4));
         assertThrows(IllegalArgumentException.class, () -> settings(
