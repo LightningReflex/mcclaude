@@ -92,9 +92,9 @@ function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 // No cookies, markers, add-on scripts, external endpoints or live updates in this context.
-function viewSettings(map: string, radius: number) {
+function viewSettings(map: string) {
   return { version: BLUE_MAP_VERSION, maps: [map], mapDataRoot: "maps", liveDataRoot: "maps", useCookies: false,
-    clientDecompression: true, resolutionDefault: 1, hiresSliderDefault: radius, lowresSliderDefault: 0,
+    clientDecompression: true, resolutionDefault: 1, hiresSliderDefault: 0, lowresSliderDefault: 0,
     minZoomDistance: 24, maxZoomDistance: 160, scripts: [], styles: [] };
 }
 const mapSettings = z.object({
@@ -112,6 +112,58 @@ const siteSettings = z.object({
   version: z.literal(BLUE_MAP_VERSION), maps: z.array(mapId).max(64), mapDataRoot: z.literal("maps"),
   clientDecompression: z.literal(false),
 });
+
+// Project a grid of rays through 5.31's 75-degree vertical field of view.
+// Sampling several elevations prioritizes visible valleys as well as the focus
+// plane. This is a fetch heuristic only. The viewer owns projection and drawing.
+export function planTerrain({ camera, width, height }: Pick<View, "camera" | "width" | "height">,
+  grid: z.infer<typeof mapSettings>["hires"], hasDistant: boolean) {
+  const { focus: [x, , z], distance, yaw, pitch } = camera;
+  const [sx, sz] = grid.tileSize, [dx, dz] = grid.translate;
+  const tileX = (v: number) => Math.floor((v - dx) / sx);
+  const tileZ = (v: number) => Math.floor((v - dz) / sz);
+  const tx = tileX(x), tz = tileZ(z);
+  const base = distance + 64;
+  const count = (2 * Math.floor(base / sx) + 1) * (2 * Math.floor(base / sz) + 1);
+  // Keep the original rectangle for small views and maps without a fallback.
+  const prioritize = hasDistant && count > 25;
+  const radius = prioritize ? Math.min(224, base + 64) : base;
+  const rx = Math.floor(radius / sx), rz = Math.floor(radius / sz);
+  const scores = new Map<string, number>();
+  const rad = Math.PI / 180;
+  const sin = Math.sin(pitch * rad), cos = Math.cos(pitch * rad);
+  const fx = Math.sin(yaw * rad), fz = -Math.cos(yaw * rad);
+  const half = Math.tan(37.5 * rad);
+  if (prioritize) {
+    for (const drop of [0, 24, 48]) {
+      for (let row = -24; row <= 24; row++) {
+        const up = row * half / 24;
+        const down = sin - up * cos;
+        if (down <= 0) continue;
+        const depth = (distance * sin + drop) / down;
+        const forward = depth * (cos + up * sin) - distance * cos;
+        for (let col = -32; col <= 32; col++) {
+          const side = col * half * width / (32 * height) * depth;
+          const a = tileX(x + forward * fx - side * fz);
+          const b = tileZ(z + forward * fz + side * fx);
+          const key = `x${a}z${b}`;
+          scores.set(key, (scores.get(key) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  const candidates = [];
+  for (let a = tx - rx; a <= tx + rx; a++) {
+    for (let b = tz - rz; b <= tz + rz; b++) {
+      const ring = Math.max(Math.abs(a - tx), Math.abs(b - tz));
+      const key = `x${a}z${b}`;
+      const score = scores.get(key) ?? 0;
+      if (!prioritize || ring <= 2 || score) candidates.push({ a, b, key, ring, score });
+    }
+  }
+  candidates.sort((a, b) => Number(b.ring <= 2) - Number(a.ring <= 2) || b.score - a.score || a.ring - b.ring);
+  return { tx, tz, rx, rz, radius, selected: candidates.slice(0, prioritize ? Math.min(count, 56) : count) };
+}
 
 interface Vector { x: number; y: number; z: number; set(x: number, y: number, z: number): void }
 interface Tile { model?: { geometry?: { attributes?: { position?: { count: number } } } } }
@@ -154,6 +206,53 @@ export function terrainReady({ tx, tz, rx, rz, distant }: { distant?: boolean; t
     && map.loadedTextures.every(texture => texture.image.complete && texture.image.naturalWidth > 0);
 }
 
+// Keep both browser callbacks self-contained for Playwright serialization.
+export function startTerrain({ x, y, z, yaw, angle, distance, radius, keys }: {
+  x: number; y: number; z: number; yaw: number; angle: number; distance: number; radius: number; keys: string[];
+}) {
+  const globals = globalThis as BrowserGlobals;
+  const viewer = globals.bluemap!.mapViewer;
+  // Start with both sliders at zero. Filter the viewer spiral before its
+  // first load, and independently enforce the same paths in the route.
+  const manager = viewer.map!.hiresTileManager!;
+  const load = manager.tryLoadTile.bind(manager);
+  const allowed = new Set(keys);
+  manager.tryLoadTile = (a, b) => allowed.has(`x${a}z${b}`) && load(a, b);
+  globals.pinCaptureCamera = () => {
+    const control = viewer.controlsManager;
+    control.controls = null;
+    control.position.set(x, y, z);
+    control.rotation = yaw;
+    control.angle = angle;
+    control.distance = distance;
+    control.tilt = control.ortho = 0;
+    control.updateCamera();
+  };
+  globals.pinCaptureCamera();
+  viewer.loadMapArea(x, z, radius, 0);
+}
+
+export function readTerrain() {
+  const globals = globalThis as BrowserGlobals;
+  const viewer = globals.bluemap!.mapViewer;
+  // Startup can adjust focus height after the first pin. Draw and read back in
+  // one browser task so neither interactive controls nor a stale frame can win.
+  globals.pinCaptureCamera!();
+  viewer.render(0);
+  const manager = viewer.map!.hiresTileManager!;
+  const meshes = [...manager.tiles.values()].map(tile => tile.model).filter(Boolean);
+  const canvas = viewer.renderer.domElement;
+  // The pinned viewer raycaster verifies rendered terrain at the image centre, rather than a sky-only PNG.
+  viewer.camera.updateMatrixWorld();
+  manager.scene.position.set(0, 0, 0);
+  manager.scene.updateMatrixWorld();
+  viewer.raycaster.setFromCamera({ x: 0, y: 0 }, viewer.camera);
+  const hit = viewer.raycaster.intersectObjects(meshes)[0]?.point;
+  return { data: hit ? canvas.toDataURL("image/png") : "", tiles: meshes.length,
+    distant: [...(viewer.map!.lowresTileManager[0]?.tiles.values() ?? [])].filter(tile => tile.model).length,
+    hit: hit ? [hit.x, hit.y, hit.z] : null };
+}
+
 let busy = false;
 let last: { server: string; origin: string; at: number; code: string | null } | undefined;
 
@@ -190,7 +289,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
   const rendering = AbortSignal.any([lifetime, assets.stop.signal]);
   const within = <T>(work: Promise<T>) => untilStopped(work, rendering);
   const mapRoot = `/maps/${view.map_id}`;
-  const radius = view.camera.distance + 64;
+
   let browser: Browser | undefined;
   const close = () => { if (browser) void browser.close().catch(() => undefined); };
   busy = true;
@@ -205,11 +304,9 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     if (settings.status === 404) throw new ViewError("bluemap_map_unavailable", "The private provider has no settings for this map.");
     const checkedMap = mapSettings.safeParse(JSON.parse(settings.body.toString("utf8")));
     if (!checkedMap.success) throw new ViewError("bluemap_map_unsupported", "The map does not offer a supported high-resolution perspective view.");
-    const [sx, sz] = checkedMap.data.hires.tileSize;
-    const [dx, dz] = checkedMap.data.hires.translate;
     const [x, y, z] = view.camera.focus;
-    const tx = Math.floor((x - dx) / sx), tz = Math.floor((z - dz) / sz);
     const distant = checkedMap.data.lowres;
+    const { tx, tz, rx, rz, radius, selected } = planTerrain(view, checkedMap.data.hires, !!distant);
     const lx = Math.floor(x / 500), lz = Math.floor(z / 500);
     const tilePath = (a: number, b: number, level = 0) => `${mapRoot}/tiles/${level}/x${String(a).replaceAll(/([0-9])/g, "$1/")}z${String(b).replaceAll(/([0-9])(?!$)/g, "$1/")}.${level ? "png" : "prbm"}`;
     const central = await assets.load(tilePath(tx, tz));
@@ -236,10 +333,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     const context = await within(browser.newContext({ viewport: { width: view.width, height: view.height }, deviceScaleFactor: 1,
       offline: true, locale: "en-US", serviceWorkers: "block", acceptDownloads: false }));
     await within(context.routeWebSocket("**/*", route => { void route.close().catch(() => undefined); }));
-    const tiles = new Set<string>();
-    for (let a = tx - Math.ceil(radius / sx); a <= tx + Math.ceil(radius / sx); a++) {
-      for (let b = tz - Math.ceil(radius / sz); b <= tz + Math.ceil(radius / sz); b++) tiles.add(tilePath(a, b));
-    }
+    const tiles = new Set(selected.map(({ a, b }) => tilePath(a, b)));
     if (distant) {
       for (let a = lx - 1; a <= lx + 1; a++) {
         for (let b = lz - 1; b <= lz + 1; b++) tiles.add(tilePath(a, b, 1));
@@ -257,7 +351,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
         const path = request.method() === "GET" ? allowedResource(url.href, config, view.map_id) : null;
         if (!path || path.startsWith(`${mapRoot}/tiles/`) && !tiles.has(path)) return await route.abort();
         if (path === "/settings.json") {
-          return await route.fulfill({ contentType: "application/json", body: JSON.stringify(viewSettings(view.map_id, radius)) });
+          return await route.fulfill({ contentType: "application/json", body: JSON.stringify(viewSettings(view.map_id)) });
         }
         if (path === `${mapRoot}/settings.json`) {
           return await route.fulfill({ contentType: "application/json", body: JSON.stringify({
@@ -288,24 +382,10 @@ export async function renderView(server: string, view: View, signal: AbortSignal
       const viewer = (globalThis as BrowserGlobals).bluemap?.mapViewer;
       return viewer?.map?.data.id === map && viewer.data.mapState === "loaded";
     }, view.map_id, { timeout: 6000 }));
-    await within(page.evaluate(({ x, y, z, yaw, angle, distance, radius }) => {
-      const globals = globalThis as BrowserGlobals;
-      const viewer = globals.bluemap!.mapViewer;
-      globals.pinCaptureCamera = () => {
-        const control = viewer.controlsManager;
-        control.controls = null;
-        control.position.set(x, y, z);
-        control.rotation = yaw;
-        control.angle = angle;
-        control.distance = distance;
-        control.tilt = control.ortho = 0;
-        control.updateCamera();
-      };
-      globals.pinCaptureCamera();
-      viewer.loadMapArea(x, z, radius, 0);
-    }, { x, y, z, yaw, angle, distance: view.camera.distance, radius }));
+    await within(page.evaluate(startTerrain, { x, y, z, yaw, angle, distance: view.camera.distance,
+      radius, keys: selected.map(tile => tile.key) }));
     await within(page.waitForFunction(terrainReady, {
-      tx, tz, rx: Math.floor(radius / sx), rz: Math.floor(radius / sz),
+      tx, tz, rx, rz,
     }, { timeout: MAX_TIME }));
     if (distant) {
       // Start the second queue after the first to preserve the eight-load bound.
@@ -315,26 +395,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
       await within(page.waitForFunction(terrainReady, { tx: lx, tz: lz, rx: 1, rz: 1, distant: true },
         { timeout: MAX_TIME }));
     }
-    const captured = await within(page.evaluate(() => {
-      const globals = globalThis as BrowserGlobals;
-      const viewer = globals.bluemap!.mapViewer;
-      // Startup can adjust focus height after the first pin. Draw and read back in
-      // one browser task so neither interactive controls nor a stale frame can win.
-      globals.pinCaptureCamera!();
-      viewer.render(0);
-      const manager = viewer.map!.hiresTileManager!;
-      const meshes = [...manager.tiles.values()].map(tile => tile.model).filter(Boolean);
-      const canvas = viewer.renderer.domElement;
-      // The pinned viewer raycaster verifies rendered terrain at the image centre, rather than a sky-only PNG.
-      viewer.camera.updateMatrixWorld();
-      manager.scene.position.set(0, 0, 0);
-      manager.scene.updateMatrixWorld();
-      viewer.raycaster.setFromCamera({ x: 0, y: 0 }, viewer.camera);
-      const hit = viewer.raycaster.intersectObjects(meshes)[0]?.point;
-      return { data: hit ? canvas.toDataURL("image/png") : "", tiles: meshes.length,
-        distant: [...(viewer.map!.lowresTileManager[0]?.tiles.values() ?? [])].filter(tile => tile.model).length,
-        hit: hit ? [hit.x, hit.y, hit.z] : null };
-    }, undefined));
+    const captured = await within(page.evaluate(readTerrain, undefined));
     if (routeFailure) throw routeFailure;
     lifetime.throwIfAborted();
     if (!captured.hit) throw new ViewError("bluemap_view_no_terrain", "No rendered terrain is visible at the centre of this camera.");
