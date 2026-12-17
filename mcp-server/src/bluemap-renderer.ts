@@ -117,6 +117,7 @@ interface Viewer {
     tilt: number; ortho: number; updateCamera(): void };
   map?: { data: { id: string }; loadedTextures: { image: { complete: boolean; naturalWidth: number } }[];
     hiresTileManager?: { currentlyLoading: number; loadTimeout: number | null; tiles: Map<string, Tile>;
+    tryLoadTile(x: number, z: number): boolean;
     scene: { position: Vector; updateMatrixWorld(): void } } };
   camera: { updateMatrixWorld(): void };
   raycaster: { setFromCamera(point: { x: number; y: number }, camera: Viewer["camera"]): void;
@@ -129,6 +130,22 @@ type BrowserGlobals = typeof globalThis & {
   bluemap?: { mapViewer: Viewer };
   pinCaptureCamera?: () => void;
 };
+
+// Playwright serializes this function into the pinned 5.31 viewer.
+export function terrainReady({ tx, tz, rx, rz }: { tx: number; tz: number; rx: number; rz: number }) {
+  const map = (globalThis as BrowserGlobals).bluemap?.mapViewer.map;
+  const tiles = map?.hiresTileManager;
+  // The last request in a batch can finish before the next batch starts.
+  if (!map || !tiles || tiles.currentlyLoading || tiles.loadTimeout !== null) return false;
+  // BlueMap's spiral stops before the last negative-Z row. Use its deduplicating
+  // loader within the same tile bounds and eight-request concurrency limit.
+  for (let x = tx - rx; x <= tx + rx && tiles.currentlyLoading < 8; x++) {
+    tiles.tryLoadTile(x, tz - rz);
+  }
+  return tiles.currentlyLoading === 0
+    && (tiles.tiles.get(`x${tx}z${tz}`)?.model?.geometry?.attributes?.position?.count ?? 0) > 0
+    && map.loadedTextures.every(texture => texture.image.complete && texture.image.naturalWidth > 0);
+}
 
 let busy = false;
 let last: { server: string; origin: string; at: number; code: string | null } | undefined;
@@ -262,14 +279,9 @@ export async function renderView(server: string, view: View, signal: AbortSignal
       globals.pinCaptureCamera();
       viewer.loadMapArea(x, z, radius, 0);
     }, { x, y, z, yaw, angle, distance: view.camera.distance, radius }));
-    await within(page.waitForFunction(key => {
-      const map = (globalThis as BrowserGlobals).bluemap?.mapViewer.map;
-      const tiles = map?.hiresTileManager;
-      // In 5.31 the last request in a batch can finish before the next batch starts.
-      return tiles?.currentlyLoading === 0 && tiles.loadTimeout === null
-        && (tiles.tiles.get(key)?.model?.geometry?.attributes?.position?.count ?? 0) > 0
-        && map!.loadedTextures.every(texture => texture.image.complete && texture.image.naturalWidth > 0);
-    }, `x${tx}z${tz}`, { timeout: MAX_TIME }));
+    await within(page.waitForFunction(terrainReady, {
+      tx, tz, rx: Math.floor(radius / sx), rz: Math.floor(radius / sz),
+    }, { timeout: MAX_TIME }));
     const captured = await within(page.evaluate(() => {
       const globals = globalThis as BrowserGlobals;
       const viewer = globals.bluemap!.mapViewer;
