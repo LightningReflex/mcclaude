@@ -116,17 +116,18 @@ interface Viewer {
   controlsManager: { controls: null; position: Vector; distance: number; rotation: number; angle: number;
     tilt: number; ortho: number; updateCamera(): void };
   map?: { data: { id: string }; loadedTextures: { image: { complete: boolean; naturalWidth: number } }[];
-    hiresTileManager?: { currentlyLoading: number; tiles: Map<string, Tile>;
+    hiresTileManager?: { currentlyLoading: number; loadTimeout: number | null; tiles: Map<string, Tile>;
     scene: { position: Vector; updateMatrixWorld(): void } } };
   camera: { updateMatrixWorld(): void };
   raycaster: { setFromCamera(point: { x: number; y: number }, camera: Viewer["camera"]): void;
     intersectObjects(objects: unknown[]): { point: Vector }[] };
   renderer: { domElement: { width: number; height: number; toDataURL(type: string): string } };
+  render(delta: number): void;
   loadMapArea(x: number, z: number, hi: number, lo: number): void;
 }
 type BrowserGlobals = typeof globalThis & {
   bluemap?: { mapViewer: Viewer };
-  requestAnimationFrame: (callback: () => void) => number;
+  pinCaptureCamera?: () => void;
 };
 
 let busy = false;
@@ -246,29 +247,36 @@ export async function renderView(server: string, view: View, signal: AbortSignal
       return viewer?.map?.data.id === map && viewer.data.mapState === "loaded";
     }, view.map_id, { timeout: 6000 }));
     await within(page.evaluate(({ x, y, z, yaw, angle, distance, radius }) => {
-      const viewer = (globalThis as BrowserGlobals).bluemap!.mapViewer;
-      const control = viewer.controlsManager;
-      // Pin the resolved focus instead of letting the interactive height controls move it.
-      control.controls = null;
-      control.position.set(x, y, z);
-      control.rotation = yaw;
-      control.angle = angle;
-      control.distance = distance;
-      control.tilt = control.ortho = 0;
-      control.updateCamera();
+      const globals = globalThis as BrowserGlobals;
+      const viewer = globals.bluemap!.mapViewer;
+      globals.pinCaptureCamera = () => {
+        const control = viewer.controlsManager;
+        control.controls = null;
+        control.position.set(x, y, z);
+        control.rotation = yaw;
+        control.angle = angle;
+        control.distance = distance;
+        control.tilt = control.ortho = 0;
+        control.updateCamera();
+      };
+      globals.pinCaptureCamera();
       viewer.loadMapArea(x, z, radius, 0);
     }, { x, y, z, yaw, angle, distance: view.camera.distance, radius }));
     await within(page.waitForFunction(key => {
       const map = (globalThis as BrowserGlobals).bluemap?.mapViewer.map;
       const tiles = map?.hiresTileManager;
-      return tiles?.currentlyLoading === 0 && (tiles.tiles.get(key)?.model?.geometry?.attributes?.position?.count ?? 0) > 0
+      // In 5.31 the last request in a batch can finish before the next batch starts.
+      return tiles?.currentlyLoading === 0 && tiles.loadTimeout === null
+        && (tiles.tiles.get(key)?.model?.geometry?.attributes?.position?.count ?? 0) > 0
         && map!.loadedTextures.every(texture => texture.image.complete && texture.image.naturalWidth > 0);
-    }, `x${tx}z${tz}`, { timeout: 6000 }));
-    const captured = await within(page.evaluate(async () => {
+    }, `x${tx}z${tz}`, { timeout: MAX_TIME }));
+    const captured = await within(page.evaluate(() => {
       const globals = globalThis as BrowserGlobals;
-      await new Promise<void>(resolve => globals.requestAnimationFrame(resolve));
-      await new Promise<void>(resolve => globals.requestAnimationFrame(resolve));
       const viewer = globals.bluemap!.mapViewer;
+      // Startup can adjust focus height after the first pin. Draw and read back in
+      // one browser task so neither interactive controls nor a stale frame can win.
+      globals.pinCaptureCamera!();
+      viewer.render(0);
       const manager = viewer.map!.hiresTileManager!;
       const meshes = [...manager.tiles.values()].map(tile => tile.model).filter(Boolean);
       const canvas = viewer.renderer.domElement;
