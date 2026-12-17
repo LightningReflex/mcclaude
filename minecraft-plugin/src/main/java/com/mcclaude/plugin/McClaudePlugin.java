@@ -1,8 +1,10 @@
 package com.mcclaude.plugin;
 
-import com.mcclaude.plugin.handlers.ConsoleHandler;
-import com.mcclaude.plugin.handlers.SkriptTools;
-import com.mcclaude.plugin.handlers.WorldEditOperations;
+import com.mcclaude.plugin.console.ConsoleHandler;
+import com.mcclaude.plugin.console.McClaudeCommand;
+import com.mcclaude.plugin.rpc.WebSocketClient;
+import com.mcclaude.plugin.skript.SkriptTools;
+import com.mcclaude.plugin.worldedit.WorldEditOperations;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -85,7 +87,7 @@ public class McClaudePlugin extends JavaPlugin {
         consoleHandler.start();
         getServer().getScheduler().runTaskTimerAsynchronously(this, worldEditOperations::tick, 20L, 20L);
         getServer().getScheduler().runTaskTimer(this, worldEditOperations::runBatches, 1L, 1L);
-        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
+        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler, connectionOwnerId);
         webSocketClient.connect();
 
         McClaudeCommand cmd = new McClaudeCommand(this);
@@ -307,7 +309,7 @@ public class McClaudePlugin extends JavaPlugin {
             restartRequired = "McClaude is offline because the old relay dispatcher did not stop. Restart the server to reconnect.";
             return false;
         }
-        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler);
+        webSocketClient = new WebSocketClient(this, skriptTools, consoleHandler, connectionOwnerId);
         webSocketClient.connect();
         return true;
     }
@@ -316,12 +318,8 @@ public class McClaudePlugin extends JavaPlugin {
         return webSocketClient;
     }
 
-    String restartRequired() {
+    public String restartRequired() {
         return restartRequired;
-    }
-
-    String getConnectionOwnerId() {
-        return connectionOwnerId;
     }
 
     public String getServerUrl() {
