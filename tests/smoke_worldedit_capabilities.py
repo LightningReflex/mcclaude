@@ -563,9 +563,14 @@ def check_plans(mcp, world_id, identity, schematic_root, epoch, darwin_schematic
         mcp.tool("worldedit_cancel_operation", operation_id=cancelled["operation_id"])
         stopped = finished(cancelled)
         assert stopped["state"] == "cancelled" and stopped["changed_blocks"] == 0, stopped
-        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id,
-                 steps=[{**large, "bounds": bounds([0, 210, 0], [47, 252, 31])}])
-        mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[large, large])
+        queued = mcp.tool("get_server_capabilities")["features"]["worldedit"]["terrain"]["async_queue"]
+        wider = {**large, "bounds": bounds([0, 210, 0], [47, 252, 31])}
+        if queued:
+            assert preview([wider])["max_block_visits"] == 66048
+            assert preview([large, large])["max_block_visits"] == 67584
+        else:
+            mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[wider])
+            mcp.tool(preview_tool, error="worldedit_plan_invalid", world_id=world_id, steps=[large, large])
         print("signed analysis, tiled terrain, protected tiles, layer priority, grouped undo/redo and explicit carve passed")
     return preview(too_big_copy)["plan_id"]
 

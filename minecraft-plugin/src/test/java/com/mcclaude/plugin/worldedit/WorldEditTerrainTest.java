@@ -77,5 +77,15 @@ class WorldEditTerrainTest {
         assertThrows(IllegalArgumentException.class, () -> WorldEditTerrain.settings(noise, far, 0));
         assertEquals(65_536, WorldEditTerrain.visitLimit(MAX_VOLUME));
         assertEquals(2048, WorldEditTerrain.visitLimit(1024));
+        assertEquals(2048, WorldEditTerrain.visitLimit(1024, true));
+        assertEquals(262_144, WorldEditTerrain.visitLimit(MAX_VOLUME, true));
+        var bulk = new Bounds(new Point(0, 50, 0), new Point(127, 65, 127));
+        var profile = parsePayload("""
+                {"seed":1,"scale":32,"base_height":57,"amplitude":7,"octaves":4,
+                 "persistence_milli":500,"lacunarity_milli":2000,"falloff":0,"smooth":0,"profile":"plain"}
+                """);
+        assertEquals(16384, WorldEditTerrain.settings(profile, bulk, 0, true).columns());
+        assertEquals(16, WorldEditTerrain.tiles(bulk).size());
+        assertThrows(IllegalArgumentException.class, () -> WorldEditTerrain.settings(profile, bulk, 0));
     }
 }

@@ -33,7 +33,7 @@ final class WorldEditPlanService {
     static final int PREVIEW_LIMIT = 32;
     static final int PREVIEW_SECONDS = 120;
     static final int HISTORY_LIMIT = 20;
-    static final int HISTORY_BLOCKS = 65_536;
+    static final int HISTORY_BLOCKS = WorldEditTerrain.BULK_VISITS;
     static final Duration HISTORY_RETENTION = Duration.ofMinutes(30);
     static final int BATCH = 64;
     static final int DEFAULT_TIMEOUT = 30_000;
@@ -115,7 +115,7 @@ final class WorldEditPlanService {
         @Override public int maxVolume() { return plugin.getWorldEditMaxOperationVolume(); }
         @Override public int maxConcurrent() { return plugin.getWorldEditMaxConcurrentOperations(); }
         @Override public WorldEditPlan prepare(JsonObject input, int maxVolume, Function<String, WorldEditClipboards.Clip> clips) {
-            return parse(input, maxVolume, clips);
+            return parse(input, maxVolume, clips, backend().queue != null);
         }
         @Override public BlockData blockData(String canonical) { return Bukkit.createBlockData(canonical); }
     }
@@ -274,7 +274,7 @@ final class WorldEditPlanService {
                 return ToolResponse.error("worldedit_history_unavailable", "No eligible retained history exists for this installation.");
             }
             world = prior.world;
-            int limit = prior.terrain ? WorldEditTerrain.visitLimit(maxVolume()) : maxVolume();
+            int limit = prior.terrain ? WorldEditTerrain.visitLimit(maxVolume(), access.queue != null) : maxVolume();
             if (prior.changes.size() > limit) throw invalid("History exceeds the current block visit limit.");
             if (!world.loaded()) throw invalid("History world was unloaded or replaced.");
             digest = prior.digest;
@@ -289,7 +289,7 @@ final class WorldEditPlanService {
         }
         int snapshotCells = plan == null ? 0 : plan.terrainSnapshotCells();
         if (snapshotCells > 0 && snapshotCells + jobs.values().stream().mapToInt(job -> job.snapshotCells).sum()
-                > WorldEditTerrain.MAX_VISITS) {
+                > WorldEditTerrain.BULK_VISITS) {
             return ToolResponse.error("worldedit_terrain_snapshot_capacity", "Active terrain jobs have reserved the snapshot budget.");
         }
         UUID worldId = world.id();
@@ -448,7 +448,7 @@ final class WorldEditPlanService {
     private String staleReason(Preview preview, Backend access, long policy, long now) {
         if (access == null || access.editor == null || preview.backend != access.identity || preview.policy != policy
                 || preview.plan.visits() > (preview.plan.terrainSnapshotCells() == 0 ? maxVolume()
-                    : WorldEditTerrain.visitLimit(maxVolume()))) return "worldedit_preview_stale";
+                    : WorldEditTerrain.visitLimit(maxVolume(), access.queue != null))) return "worldedit_preview_stale";
         try {
             if (!preview.plan.world().loaded()) return "worldedit_preview_stale";
         } catch (RuntimeException | LinkageError ex) {

@@ -200,7 +200,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
         }
     }
 
-    static WorldEditPlan parse(JsonObject input, int maxVolume, Function<String, WorldEditClipboards.Clip> lookup) {
+    static WorldEditPlan parse(JsonObject input, int maxVolume, Function<String, WorldEditClipboards.Clip> lookup, boolean queued) {
         if (input.has("seed")) fields(input, "world_id", "steps", "seed");
         else fields(input, "world_id", "steps");
         int seed = input.has("seed") ? integer(input.get("seed"), Integer.MIN_VALUE, Integer.MAX_VALUE) : 0;
@@ -228,11 +228,11 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
                 if (item.has("mask")) fields(item, "type", "bounds", "noise", "mode", "foundation", "layers", "mask");
                 else fields(item, "type", "bounds", "noise", "mode", "foundation", "layers");
                 var area = rawBounds(item.get("bounds"));
-                var settings = WorldEditTerrain.settings(object(item.get("noise")), area, seed);
+                var settings = WorldEditTerrain.settings(object(item.get("noise")), area, seed, queued);
                 terrainColumns += settings.columns();
                 terrainVisits += area.volume();
-                if (terrainColumns > WorldEditTerrain.MAX_PLAN_COLUMNS
-                        || terrainVisits + visits > WorldEditTerrain.visitLimit(maxVolume)) {
+                if (terrainColumns > (queued ? WorldEditTerrain.BULK_COLUMNS : WorldEditTerrain.MAX_PLAN_COLUMNS)
+                        || terrainVisits + visits > WorldEditTerrain.visitLimit(maxVolume, queued)) {
                     throw invalid("Terrain exceeds the aggregate column or visit limit.");
                 }
                 String mode = string(item, "mode");
@@ -262,7 +262,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
                 }
                 // Pay for snapshot reads, candidate scan, and the worst-case mask/layer chain before generating.
                 terrainWork += settings.fieldWork() + area.volume() * (2L + maskBudget.cost + layers.size() + patternCost);
-                if (terrainWork + work + 3L * terrainVisits > WorldEditTerrain.MAX_WORK) {
+                if (terrainWork + work + 3L * terrainVisits > (queued ? WorldEditTerrain.BULK_WORK : WorldEditTerrain.MAX_WORK)) {
                     throw invalid("Terrain exceeds the aggregate work limit.");
                 }
                 target.check(area, new HashSet<>());
@@ -311,7 +311,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
                 var bounds = bounds(item.get("bounds"));
                 if (bounds.volume() > maxVolume) throw invalid("Copy exceeds the block visit limit.");
                 return verifyPlan(target, List.of(new Step(bounds, null, null, true)), (int) bounds.volume(),
-                        bounds.volume(), input, List.of(), false);
+                        bounds.volume(), input, List.of(), false, queued);
             }
             if (type.equals("connect")) {
                 fields(item, "type", "bounds", "families");
@@ -377,14 +377,14 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             steps.add(new Step(box, mask, pattern, false, box, type, geometry == null ? null : geometry.selected(), List.of()));
         }
         if (visits > maxVolume || work > MAX_WORK) throw invalid("Plan exceeds the aggregate visit or work limit.");
-        if (terrainVisits > 0 && visits + terrainVisits > WorldEditTerrain.visitLimit(maxVolume)) {
+        if (terrainVisits > 0 && visits + terrainVisits > WorldEditTerrain.visitLimit(maxVolume, queued)) {
             throw invalid("Plan exceeds the aggregate terrain visit limit.");
         }
-        return verifyPlan(target, steps, Math.toIntExact(visits + terrainVisits), work + terrainWork, input, clips, advanced);
+        return verifyPlan(target, steps, Math.toIntExact(visits + terrainVisits), work + terrainWork, input, clips, advanced, queued);
     }
 
     private static WorldEditPlan verifyPlan(Target world, List<Step> steps, int visits, long work, JsonObject input,
-                                            List<WorldEditClipboards.Clip> clips, boolean advanced) {
+                                            List<WorldEditClipboards.Clip> clips, boolean advanced, boolean queued) {
         if (steps.size() > MAX_TILES) throw invalid("Plan has too many expanded steps.");
         Bounds affected = steps.getFirst().bounds, read = steps.getFirst().readBounds;
         var chunks = new HashSet<Long>();
@@ -397,7 +397,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
             if (read.volume() > MAX_TILED_ENVELOPE) throw invalid("Plan exceeds the aggregate bounding envelope.");
             // Charge the candidate read and both placement verification reads for new mixed plans.
             work += 3L * steps.stream().mapToInt(Step::maxWrites).sum();
-            int limit = steps.stream().anyMatch(step -> step.terrain != null) ? WorldEditTerrain.MAX_WORK : MAX_WORK;
+            int limit = steps.stream().anyMatch(step -> step.terrain != null) ? (queued ? WorldEditTerrain.BULK_WORK : WorldEditTerrain.MAX_WORK) : MAX_WORK;
             if (work > limit) throw invalid("Plan exceeds the aggregate work limit.");
         }
         for (var step : steps) world.check(step.readBounds, chunks);

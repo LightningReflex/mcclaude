@@ -242,9 +242,10 @@ public final class WorldEditOperations {
         limits.addProperty("max_tiled_envelope_volume", WorldEditPlan.MAX_TILED_ENVELOPE);
         limits.addProperty("max_plan_work_units", WorldEditPlan.MAX_WORK);
         limits.addProperty("max_geometry_raster_units", WorldEditGeometry.MAX_RASTER_WORK);
-        limits.addProperty("max_terrain_plan_volume", WorldEditTerrain.visitLimit(plans.maxVolume()));
-        limits.addProperty("max_terrain_work_units", WorldEditTerrain.MAX_WORK);
-        limits.addProperty("max_terrain_snapshot_cells", WorldEditTerrain.MAX_VISITS);
+        boolean queued = canEdit && new com.google.gson.JsonPrimitive("fawe").equals(worldEdit.get("implementation"));
+        limits.addProperty("max_terrain_plan_volume", WorldEditTerrain.visitLimit(plans.maxVolume(), queued));
+        limits.addProperty("max_terrain_work_units", queued ? WorldEditTerrain.BULK_WORK : WorldEditTerrain.MAX_WORK);
+        limits.addProperty("max_terrain_snapshot_cells", queued ? WorldEditTerrain.BULK_VISITS : WorldEditTerrain.MAX_VISITS);
         limits.addProperty("max_timeout_ms", WorldEditPlanService.MAX_TIMEOUT);
         limits.addProperty("preview_seconds", WorldEditPlanService.PREVIEW_SECONDS);
         for (String type : PLAN_TOOLS) {
@@ -290,8 +291,9 @@ public final class WorldEditOperations {
         }
         terrain.add("profiles", profiles);
         terrain.add("modes", modes);
-        terrain.addProperty("max_columns_per_stage", WorldEditTerrain.MAX_COLUMNS);
-        terrain.addProperty("max_columns_per_plan", WorldEditTerrain.MAX_PLAN_COLUMNS);
+        terrain.addProperty("async_queue", queued);
+        terrain.addProperty("max_columns_per_stage", queued ? WorldEditTerrain.BULK_COLUMNS : WorldEditTerrain.MAX_COLUMNS);
+        terrain.addProperty("max_columns_per_plan", queued ? WorldEditTerrain.BULK_COLUMNS : WorldEditTerrain.MAX_PLAN_COLUMNS);
         terrain.addProperty("max_height", WorldEditTerrain.MAX_HEIGHT);
         terrain.addProperty("max_smoothing_passes", WorldEditTerrain.MAX_SMOOTH);
         terrain.addProperty("max_layers", WorldEditTerrain.MAX_LAYERS);

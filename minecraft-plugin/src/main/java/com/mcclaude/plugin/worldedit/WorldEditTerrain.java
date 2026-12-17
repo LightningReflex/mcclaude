@@ -15,7 +15,10 @@ final class WorldEditTerrain {
     static final int MAX_HEIGHT = 64;
     static final int MAX_COLUMNS = 4096;
     static final int MAX_PLAN_COLUMNS = 8192;
-    static final int MAX_VISITS = WorldEditPlanService.HISTORY_BLOCKS;
+    static final int MAX_VISITS = 65_536;
+    static final int BULK_COLUMNS = 16_384;
+    static final int BULK_VISITS = 262_144;
+    static final int BULK_WORK = 8_388_608;
     static final int MAX_WORK = 2_097_152;
     static final int MAX_SMOOTH = 3;
     static final int MAX_LAYERS = 8;
@@ -64,9 +67,16 @@ final class WorldEditTerrain {
 
     private WorldEditTerrain() {}
 
-    static int visitLimit(int ordinary) { return Math.min(MAX_VISITS, 2 * ordinary); }
+    static int visitLimit(int ordinary) { return visitLimit(ordinary, false); }
+    static int visitLimit(int ordinary, boolean queued) {
+        return queued && ordinary == WorldEditPlan.MAX_VOLUME ? BULK_VISITS : Math.min(MAX_VISITS, 2 * ordinary);
+    }
 
     static Settings settings(JsonObject terrain, Bounds bounds, int planSeed) {
+        return settings(terrain, bounds, planSeed, false);
+    }
+
+    static Settings settings(JsonObject terrain, Bounds bounds, int planSeed, boolean queued) {
         fields(terrain, "seed", "scale", "base_height", "amplitude", "octaves", "persistence_milli",
                 "lacunarity_milli", "falloff", "smooth", "profile");
         validateBounds(bounds, MAX_AXIS);
@@ -82,7 +92,7 @@ final class WorldEditTerrain {
                 integer(terrain.get("falloff"), 0, 32),
                 integer(terrain.get("smooth"), 0, MAX_SMOOTH), string(terrain, "profile"));
         if (!PROFILES.contains(result.profile)) throw invalid("Unsupported terrain profile.");
-        if (result.columns() > MAX_COLUMNS) throw invalid("Terrain stage exceeds the column limit.");
+        if (result.columns() > (queued ? BULK_COLUMNS : MAX_COLUMNS)) throw invalid("Terrain stage exceeds the column limit.");
         double highFrequency = 1.0 / result.scale;
         for (int octave = 1; octave < result.octaves; octave++) highFrequency *= result.lacunarity / 1000.0;
         double farthest = Math.max(Math.max(Math.abs(bounds.min().x()), Math.abs(bounds.max().x())),
@@ -199,7 +209,7 @@ final class WorldEditTerrain {
         private int captured;
 
         Snapshot(Target world, Bounds bounds) {
-            if (bounds.volume() > MAX_VISITS) throw invalid("Terrain snapshot exceeds its cell budget.");
+            if (bounds.volume() > BULK_VISITS) throw invalid("Terrain snapshot exceeds its cell budget.");
             this.world = world;
             this.bounds = bounds;
             blocks = new BlockData[Math.toIntExact(bounds.volume())];
