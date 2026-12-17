@@ -26,6 +26,42 @@ class WorldEditPlanServiceTest {
     private static final Point FIRST = new Point(0, 100, 0);
     private static final Point LAST = new Point(64, 100, 0);
 
+    @Test void queuedTerrainCancellationWaitsForCloseAndVerifiesPartialWrites() {
+        var fixture = new Fixture();
+        fixture.terrain = true;
+        var future = new java.util.concurrent.CompletableFuture<WorldEditPlanService.Receipt>();
+        fixture.queue = (world, rows, cancelled) -> {
+            assertEquals(128, rows.size());
+            assertFalse(cancelled.getAsBoolean());
+            fixture.world.blocks.put(FIRST, STONE);
+            return future;
+        };
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.service.tick();
+        fixture.registry.lookup(OWNER, id, true);
+        fixture.service.tick();
+        assertFalse(fixture.status(id).get("quiesced").getAsBoolean());
+        assertEquals(1, fixture.registry.activeCount());
+        future.complete(new WorldEditPlanService.Receipt(1, false));
+        fixture.service.tick();
+        var status = fixture.status(id);
+        assertEquals("cancelled", status.get("state").getAsString());
+        assertEquals(1, status.get("changed_blocks").getAsInt());
+        assertTrue(status.get("history_available").getAsBoolean());
+        assertEquals(0, fixture.registry.activeCount());
+    }
+
+    @Test void queuedSuccessRequiresReadback() {
+        var fixture = new Fixture();
+        fixture.terrain = true;
+        fixture.queue = (world, rows, cancelled) -> java.util.concurrent.CompletableFuture.completedFuture(
+                new WorldEditPlanService.Receipt(rows.size(), false));
+        String id = fixture.start().get("operation_id").getAsString();
+        fixture.complete();
+        assertEquals("failed", fixture.status(id).get("state").getAsString());
+        assertFalse(fixture.service.historyAvailable(id));
+    }
+
     @Test void cancellingOrInvalidatingDuringTerrainCaptureLeavesNoWrites() {
         for (boolean invalidated : new boolean[]{true, false}) {
             var fixture = new Fixture();
@@ -358,6 +394,7 @@ class WorldEditPlanServiceTest {
         long policy;
         String rejectClipboard;
         String pasteClipboard;
+        WorldEditPlanService.Queue queue;
         boolean terrain;
         Brush terrainBrush = (sample, point) -> STONE;
         Object backendIdentity = this;
@@ -379,7 +416,7 @@ class WorldEditPlanServiceTest {
                     return true;
                 }
                 @Override public void close() { onClose.run(); }
-            }, null);
+            }, null, queue);
         }
         @Override public long policy() { return policy; }
         @Override public int maxVolume() { return MAX_VOLUME; }

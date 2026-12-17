@@ -18,6 +18,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Function;
 
@@ -51,7 +55,7 @@ final class WorldEditPlanService {
         }
     }
     private record Change(Point point, String before, String after) {}
-    private record Candidate(Point point, String before, BlockData target) {}
+    record Candidate(Point point, String before, BlockData target) {}
     private record History(String owner, Target world, String action, String digest,
                            List<Change> changes, long captured, boolean terrain, Bounds bounds) {}
     record ViewFrame(Target world, Bounds bounds) {}
@@ -68,9 +72,18 @@ final class WorldEditPlanService {
     }
 
     @FunctionalInterface interface Editor { Session begin(Target world, int maxBlocks); }
-    record Backend(Object identity, Editor editor, String unavailableReason) {}
+    record Receipt(int attempted, boolean failed) {}
+    @FunctionalInterface interface Queue {
+        CompletableFuture<Receipt> submit(Target world, List<Candidate> rows, BooleanSupplier cancelled);
+    }
+    record Backend(Object identity, Editor editor, String unavailableReason, Queue queue) {
+        Backend(Object identity, Editor editor, String unavailableReason) {
+            this(identity, editor, unavailableReason, null);
+        }
+    }
     interface Environment {
         Backend backend();
+        default void stopQueue() {}
         long policy();
         int maxVolume();
         int maxConcurrent();
@@ -78,7 +91,12 @@ final class WorldEditPlanService {
         BlockData blockData(String canonical);
     }
 
-    private record BukkitEnvironment(McClaudePlugin plugin) implements Environment {
+    private record BukkitEnvironment(McClaudePlugin plugin, ExecutorService worker) implements Environment {
+        BukkitEnvironment(McClaudePlugin plugin) {
+            this(plugin, Executors.newSingleThreadExecutor(
+                    Thread.ofPlatform().daemon().name("McClaude-FAWE").factory()));
+        }
+        @Override public void stopQueue() { worker.shutdown(); }
         @Override public Backend backend() {
             var access = WorldEditAccess.inspect(plugin, plugin.getWorldEditInventory());
             return new Backend(access.backend(), access.canEdit() ? (world, maxBlocks) -> {
@@ -89,7 +107,9 @@ final class WorldEditPlanService {
                     }
                     @Override public void close() { session.close(); }
                 };
-            } : null, access.editUnavailableReason());
+            } : null, access.editUnavailableReason(),
+                    access.adapter() instanceof FaweAdapter
+                            ? (target, rows, cancel) -> FaweQueue.submit(worker, target, rows, cancel) : null);
         }
         @Override public long policy() { return plugin.getWorldEditPolicyRevision(); }
         @Override public int maxVolume() { return plugin.getWorldEditMaxOperationVolume(); }
@@ -346,6 +366,7 @@ final class WorldEditPlanService {
     void shutdown() {
         stopping = true;
         registry.close();
+        environment.stopQueue();
         // A backend hook may disable this plugin on the same thread while a session is open.
         // The current tick owns closure and settlement until that stack unwinds.
         if (!ticking) drain();
@@ -523,6 +544,16 @@ final class WorldEditPlanService {
         boolean claimed;
         boolean historyVerified = true;
         String unconfirmed;
+        CompletableFuture<Receipt> pending;
+        List<Candidate> submitted;
+        boolean lastBatch;
+        int batch = BATCH;
+        static final int BULK_BATCH = 2048;
+        long sliceStart;
+
+        boolean yieldTick(int index) {
+            return batch != BATCH && (index & 63) == 0 && clock.getAsLong() - sliceStart >= 4_000_000;
+        }
         WorldEditClipboards.Builder copy;
         WorldEditClipboards.Budget copyBudget;
         String copiedId;
@@ -554,6 +585,7 @@ final class WorldEditPlanService {
         }
 
         boolean advance() {
+            if (pending != null) return pollQueue();
             if (unconfirmed != null) return true;
             if (!claimed) {
                 if (!lease.claim()) {
@@ -570,9 +602,16 @@ final class WorldEditPlanService {
                         || !world.loaded()) {
                     return finish(FAILED, "prerequisites_changed");
                 }
+                sliceStart = clock.getAsLong();
+                boolean bulk = access.queue != null && (inverse != null ? inverse.terrain
+                        : plan.steps().get(step).terrain() != null);
+                batch = bulk ? BULK_BATCH : BATCH;
                 if (inverse != null && preflight < inverse.changes.size()) {
-                    int end = Math.min(preflight + BATCH, inverse.changes.size());
-                    while (preflight < end) verifyExpected(inverse.changes.get(preflight++));
+                    int end = Math.min(preflight + batch, inverse.changes.size());
+                    while (preflight < end) {
+                        verifyExpected(inverse.changes.get(preflight++));
+                        if (yieldTick(preflight)) break;
+                    }
                     return false;
                 }
                 if (plan != null && plan.copyOnly()) return copyBatch();
@@ -583,11 +622,25 @@ final class WorldEditPlanService {
                         activeTerrain = terrain;
                         snapshot = terrain == null ? null : new WorldEditTerrain.Snapshot(world, terrain.bounds());
                     }
-                    if (snapshot != null && !snapshot.capture(2 * BATCH)) return false;
+                    if (snapshot != null) {
+                        int remaining = 2 * batch;
+                        while (!snapshot.capture(128)) {
+                            remaining -= 128;
+                            if (remaining <= 0 || yieldTick(0)) return false;
+                        }
+                        if (yieldTick(0)) return false;
+                    }
                 }
-                var candidates = new ArrayList<Candidate>(BATCH);
+                var candidates = new ArrayList<Candidate>(batch);
                 boolean done = plan != null ? collectPlan(candidates) : collectInverse(candidates);
                 if (lease.stopRequested()) return finish(STOPPED, "stop_requested");
+                if (bulk && !candidates.isEmpty()) {
+                    submitted = List.copyOf(candidates);
+                    lastBatch = done;
+                    pending = access.queue.submit(world, submitted, lease::stopRequested);
+                    unconfirmed = "fawe_queue_unconfirmed";
+                    return false;
+                }
                 if (!candidates.isEmpty() && !apply(access.editor, candidates)) return true;
                 if (stopping) return finish(STOPPED, "plugin_disabled");
                 if (plan != null) lease.progress(step, plan.steps().size());
@@ -599,6 +652,25 @@ final class WorldEditPlanService {
             } catch (RuntimeException | LinkageError ex) {
                 return finish(FAILED, "world_or_backend_unavailable");
             }
+        }
+
+        private boolean pollQueue() {
+            if (!pending.isDone()) return false;
+            Receipt receipt;
+            try {
+                receipt = pending.join(); // Already complete, never block the tick thread.
+            } catch (RuntimeException failure) {
+                lease.markUncertain(unconfirmed);
+                return true; // Keep the process reservation when close cannot be proven.
+            }
+            pending = null;
+            unconfirmed = null;
+            var rows = submitted;
+            submitted = null;
+            if (!verify(rows, receipt.attempted, receipt.failed)) return true;
+            if (plan != null) lease.progress(step, plan.steps().size());
+            if (stopping || lease.stopRequested()) return finish(STOPPED, "stop_requested");
+            return lastBatch && finish(COMPLETED, null);
         }
 
         private boolean copyBatch() {
@@ -641,8 +713,9 @@ final class WorldEditPlanService {
                 }
                 return ++step >= plan.steps().size();
             }
-            int end = (int) Math.min(cursor + BATCH, bounds.volume());
+            int end = (int) Math.min(cursor + batch, bounds.volume());
             while (cursor < end) {
+                if (yieldTick(cursor)) return false;
                 int index = cursor++;
                 if (!current.selected(index)) continue;
                 var point = bounds.at(index);
@@ -661,8 +734,9 @@ final class WorldEditPlanService {
         }
 
         private boolean collectInverse(List<Candidate> candidates) {
-            int end = Math.min(cursor + BATCH, inverse.changes.size());
+            int end = Math.min(cursor + batch, inverse.changes.size());
             while (cursor < end) {
+                if (yieldTick(cursor)) return false;
                 var change = inverse.changes.get(cursor++);
                 verifyExpected(change);
                 candidates.add(new Candidate(change.point, change.after, environment.blockData(change.before)));
@@ -719,6 +793,10 @@ final class WorldEditPlanService {
                 }
             }
             if (unconfirmed != null) return false;
+            return verify(candidates, attempted, placementFailed);
+        }
+
+        private boolean verify(List<Candidate> candidates, int attempted, boolean placementFailed) {
             try {
                 for (int i = 0; i < attempted; i++) {
                     var row = candidates.get(i);
