@@ -43,7 +43,7 @@ final class FaweQueue {
                     for (var write : writes) {
                         if ((attempted & 31) == 0 && cancelled.getAsBoolean()) break;
                         var current = session.getFullBlock(write.position);
-                        if (current.getNbtReference() != null || !current.toImmutableState().equals(write.before)) {
+                        if (current.hasNbtData() || !current.toImmutableState().equals(write.before)) {
                             failed = true;
                             break;
                         }
