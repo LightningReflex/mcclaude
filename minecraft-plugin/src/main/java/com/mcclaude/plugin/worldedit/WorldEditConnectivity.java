@@ -22,7 +22,7 @@ final class WorldEditConnectivity {
     static final int READS_PER_CELL = 10;
     private static final List<BlockFace> HORIZONTAL = List.of(NORTH, EAST, SOUTH, WEST);
     private static final Pattern FULL = Pattern.compile("stone|cobblestone|deepslate|bricks|dirt|bedrock|obsidian|"
-            + "[a-z_]+_(?:concrete|planks|wool|terracotta)");
+            + "[a-z_]+_(?:concrete|planks|wool|terracotta|log|wood|bricks)|snow_block");
 
     private WorldEditConnectivity() {}
 
@@ -116,7 +116,8 @@ final class WorldEditConnectivity {
     }
 
     static boolean air(BlockData state) { return state != null && state.getMaterial().isAir(); }
-    static boolean full(BlockData state) { return state != null && FULL.matcher(state.getMaterial().getKey().getKey()).matches(); }
+    static boolean full(BlockData state) { return state != null && fullPath(state.getMaterial().getKey().getKey()); }
+    static boolean fullPath(String path) { return FULL.matcher(path).matches(); }
 
     static Point offset(Point p, BlockFace face) { return p.offset(face.getModX(), face.getModY(), face.getModZ()); }
 

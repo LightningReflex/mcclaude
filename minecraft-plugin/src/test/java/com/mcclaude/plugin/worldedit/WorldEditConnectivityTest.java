@@ -19,6 +19,16 @@ import static org.bukkit.block.data.type.Stairs.Shape.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorldEditConnectivityTest {
+    @Test void recognizeSolidPostsWithoutTreatingPartialBlocksAsFullFaces() {
+        for (String id : List.of("spruce_log", "stripped_oak_wood", "stone_bricks", "snow_block")) {
+            assertTrue(WorldEditConnectivity.fullPath(id), id);
+        }
+        for (String id : List.of("snow", "spruce_fence_gate", "stone_brick_wall", "oak_slab", "oak_stairs")) {
+            assertFalse(WorldEditConnectivity.fullPath(id), id);
+        }
+    }
+
+
     private static final Point CENTER = new Point(2, 100, 2);
     private static final BlockData OTHER = (BlockData) Proxy.newProxyInstance(BlockData.class.getClassLoader(),
             new Class<?>[]{BlockData.class}, (proxy, method, args) -> { throw new UnsupportedOperationException(); });
