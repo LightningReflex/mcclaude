@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -93,7 +94,7 @@ function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 // No cookies, markers, add-on scripts, low-resolution data, external endpoints or live updates in this context.
 function viewSettings(map: string, radius: number) {
   return { version: BLUE_MAP_VERSION, maps: [map], mapDataRoot: "maps", liveDataRoot: "maps", useCookies: false,
-    clientDecompression: false, resolutionDefault: 1, hiresSliderDefault: radius, lowresSliderDefault: 0,
+    clientDecompression: true, resolutionDefault: 1, hiresSliderDefault: radius, lowresSliderDefault: 0,
     minZoomDistance: 24, maxZoomDistance: 160, scripts: [], styles: [] };
 }
 const mapSettings = z.object({
@@ -204,12 +205,13 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     const tx = Math.floor((x - dx) / sx), tz = Math.floor((z - dz) / sz);
     const tilePath = (a: number, b: number) => `${mapRoot}/tiles/0/x${String(a).replaceAll(/([0-9])/g, "$1/")}z${String(b).replaceAll(/([0-9])(?!$)/g, "$1/")}.prbm`;
     const central = await assets.load(tilePath(tx, tz));
-    if (central.status !== 200 || central.body.length === 0) {
+    if (central.status !== 200 || central.decodedLength === 0) {
       throw new ViewError("bluemap_map_data_unavailable", "BlueMap has no high-resolution tile at the focus.");
     }
     const textures = await assets.load(`${mapRoot}/textures.json`);
     if (textures.status !== 200) throw new ViewError("bluemap_map_data_unavailable", "BlueMap has no usable map textures.");
     validateTexturePack(textures.body);
+    const packedTextures = gzipSync(textures.body);
     // Validate the actual executable page before it can enter the browser.
     const webapp = await Promise.all([assets.load(WEBAPP_ENTRY), assets.load("/assets/index-C9G9M4iE.js"),
       assets.load("/assets/index-C6zAnFcX.css")]);
@@ -234,7 +236,12 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     await within(context.route("**/*", async route => {
       try {
         const request = route.request();
-        const path = request.method() === "GET" ? allowedResource(request.url(), config, view.map_id) : null;
+        // Only the offline viewer sees .gz aliases. Never forward them to the provider.
+        const url = new URL(request.url());
+        if (url.pathname.endsWith(".prbm.gz") || url.pathname === `${mapRoot}/textures.json.gz`) {
+          url.pathname = url.pathname.slice(0, -3);
+        }
+        const path = request.method() === "GET" ? allowedResource(url.href, config, view.map_id) : null;
         if (!path || path.endsWith(".prbm") && !tiles.has(path)) return await route.abort();
         if (path === "/settings.json") {
           return await route.fulfill({ contentType: "application/json", body: JSON.stringify(viewSettings(view.map_id, radius)) });
@@ -243,6 +250,9 @@ export async function renderView(server: string, view: View, signal: AbortSignal
           return await route.fulfill({ contentType: "application/json", body: JSON.stringify({
             ...checkedMap.data, name: view.map_id, startPos: [x, z], lowres: { lodCount: 0 },
           }) });
+        }
+        if (path === `${mapRoot}/textures.json`) {
+          return await route.fulfill({ body: packedTextures, contentType: "application/octet-stream" });
         }
         const { status, body, type } = await assets.load(path);
         const headers = path === WEBAPP_ENTRY ? { "Content-Security-Policy":

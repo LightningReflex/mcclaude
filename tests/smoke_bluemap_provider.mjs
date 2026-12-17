@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { once } from "node:events";
 import { allowedResource, Assets, provider, validatePng, validateTexturePack } from "../mcp-server/dist/bluemap-provider.js";
 
@@ -74,10 +74,19 @@ try {
   const compressed = size => ({ encoding: "gzip", body: gzipSync(Buffer.alloc(size)) });
   payload = compressed(12 * MiB);
   const dense = fresh();
-  for (let i = 0; i < 13; i++) assert.equal((await dense.load(tile(i))).body.length, 12 * MiB);
+  const pending = dense.load(tile(0));
+  assert.equal(dense.load(tile(0)), pending);
+  const packed = await pending;
+  assert.ok(packed.body.length < MiB);
+  assert.equal(gunzipSync(packed.body).length, 12 * MiB);
+  for (let i = 1; i < 13; i++) assert.equal((await dense.load(tile(i))).decodedLength, 12 * MiB);
+  const parallel = fresh();
+  const results = await Promise.allSettled(Array.from({ length: 16 }, (_, i) => parallel.load(tile(i))));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 13);
+  assert.match(parallel.stop.signal.reason.message, /total decoded bytes/);
   await assert.rejects(fresh().load("/settings.json"), limit(/single asset decoded bytes/));
   payload = { encoding: "identity", body: Buffer.alloc(2 * MiB) };
-  await dense.load(tile(13));
+  assert.deepEqual(gunzipSync((await dense.load(tile(13))).body), payload.body);
   payload = compressed(2 * MiB);
   await dense.load(tile(14));
   await assert.rejects(dense.load(tile(15)), limit(/total decoded bytes/));

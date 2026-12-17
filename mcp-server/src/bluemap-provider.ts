@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { get } from "node:http";
-import { gunzipSync, inflateSync } from "node:zlib";
+import { gunzipSync, gzipSync, inflateSync } from "node:zlib";
 
 export class ViewError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
@@ -70,7 +70,7 @@ export function allowedResource(raw: string, configured: Provider, map: string):
   return verified.has(path) || extras.has(path) || path === "/settings.json" || mapResource(path, map) ? path : null;
 }
 
-export interface Resource { status: number; body: Buffer; type: string }
+export interface Resource { status: number; body: Buffer; type: string; decodedLength: number }
 
 // BlueMap textures arrive as inline PNGs. Bound browser decode work and reject URL-backed textures.
 export function validateTexturePack(body: Buffer) {
@@ -136,7 +136,7 @@ export class Assets {
         if (status !== 200) {
           response.destroy();
           // BlueMap's file provider returns 204 for tiles that have never been rendered.
-          if (status === 404 || status === 204) resolve({ status: 404, body: Buffer.alloc(0), type });
+          if (status === 404 || status === 204) resolve({ status: 404, body: Buffer.alloc(0), decodedLength: 0, type });
           else reject(new ViewError("bluemap_provider_unavailable", `The private provider did not return a usable resource (HTTP ${status}).`));
           return;
         }
@@ -176,7 +176,9 @@ export class Assets {
             if (digest && createHash("sha256").update(body).digest("hex") !== digest) {
               throw new ViewError("bluemap_webapp_unverified", "The private webapp does not match the supported BlueMap 5.31 assets.");
             }
-            resolve({ status, body, type });
+            // Cache and transport terrain in the viewer's native gzip format. Repack
+            // exactly the bytes checked above, including for identity responses.
+            resolve({ status, body: tile ? gzipSync(body, { level: 1 }) : body, decodedLength: body.length, type });
           } catch (error) {
             const code = error instanceof Error && "code" in error ? error.code : null;
             reject(code === "ERR_BUFFER_TOO_LARGE" ? tooLarge() : error);
