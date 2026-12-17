@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const coordinateLimit = z.int().min(-30_000_000).max(30_000_000);
-const coordinate = z.tuple([coordinateLimit, coordinateLimit, coordinateLimit]).describe("Absolute [x, y, z] block coordinates");
+const coordinate = z.array(coordinateLimit).length(3).describe("Absolute [x, y, z] block coordinates");
 const bounds = z.strictObject({ min: coordinate, max: coordinate });
 const blockId = z.string().regex(/^minecraft:[a-z0-9_]{1,63}$/);
 const property = z.string().regex(/^[a-z0-9_]{1,32}$/);
@@ -34,7 +34,7 @@ const pattern: z.ZodType = z.lazy(() => z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("linear_2d"), entries }),
   z.strictObject({ type: z.literal("linear_3d"), entries }),
   z.strictObject({ type: z.literal("conditional"), mask, then: pattern, else: pattern }),
-  z.strictObject({ type: z.literal("offset"), offset: z.tuple([offset, offset, offset]), pattern }),
+  z.strictObject({ type: z.literal("offset"), offset: z.array(offset).length(3), pattern }),
   z.strictObject({ type: z.literal("spread"), radius, seed, pattern }),
   z.strictObject({ type: z.literal("surface_spread"), radius, seed, pattern }),
 ]));
@@ -47,12 +47,12 @@ const geometry = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("floor"), bounds }),
   z.strictObject({ type: z.literal("sphere"), center: coordinate, radius: geometryRadius }),
   z.strictObject({ type: z.literal("ellipsoid"), center: coordinate,
-    radii: z.tuple([geometryRadius, geometryRadius, geometryRadius]) }),
+    radii: z.array(geometryRadius).length(3) }),
   z.strictObject({ type: z.literal("cylinder"), base: coordinate, radius: geometryRadius, height }),
   z.strictObject({ type: z.literal("cone"), base: coordinate, radius: geometryRadius, height: height.min(2) }),
   z.strictObject({ type: z.literal("pyramid"), base: coordinate, radius: geometryRadius, height: height.min(2) }),
   z.strictObject({ type: z.literal("polyline"), points: z.array(coordinate).min(2).max(16) }),
-  z.strictObject({ type: z.literal("spline"), points: z.tuple([coordinate, coordinate, coordinate]) }),
+  z.strictObject({ type: z.literal("spline"), points: z.array(coordinate).length(3) }),
   z.strictObject({ type: z.literal("polygon"), vertices: z.array(coordinate).min(3).max(16), height }),
 ]);
 const strideAxis = z.int().min(-127).max(127);
@@ -72,8 +72,8 @@ const terrainNoise = z.strictObject({
 });
 const layerCoordinate = z.int().min(0).max(63);
 const terrainLayer = z.strictObject({
-  depth: z.tuple([layerCoordinate, layerCoordinate]), height: z.tuple([coordinateLimit, coordinateLimit]),
-  slope: z.tuple([layerCoordinate, layerCoordinate]), pattern,
+  depth: z.array(layerCoordinate).length(2), height: z.array(coordinateLimit).length(2),
+  slope: z.array(layerCoordinate).length(2), pattern,
 });
 export const worldEditAnalysis = { bounds, spacing: z.int().min(1).max(32) };
 
@@ -84,7 +84,7 @@ export const worldEditSteps = z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("copy"), bounds }),
   z.strictObject({ type: z.literal("paste"), ...pasteFields }),
   z.strictObject({ type: z.literal("repeat"), ...pasteFields, count: z.int().min(2).max(8),
-    stride: z.tuple([strideAxis, strideAxis, strideAxis]), alternate_mirror: mirror }),
+    stride: z.array(strideAxis).length(3), alternate_mirror: mirror }),
   z.strictObject({ type: z.literal("shape"), shape: geometry, fill: z.enum(["solid", "shell"]), pattern, mask: mask.optional() }),
   z.strictObject({ type: z.literal("connect"), bounds,
     families: z.array(z.enum(["stairs", "fences", "panes", "walls", "gates"])).min(1).max(5) }),

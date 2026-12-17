@@ -15,7 +15,7 @@ const VIEW_SCOPED_ERRORS = new Set([
 ]);
 const PAIR = z.tuple([z.int().min(-30_000_000).max(30_000_000), z.int().min(-30_000_000).max(30_000_000)]);
 const coordinate = z.int().min(-30_000_000).max(30_000_000);
-const focus = z.tuple([coordinate, coordinate, coordinate]);
+const focus = z.array(coordinate).length(3);
 const mapId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
 const cameraFields = {
   focus, distance: z.int().min(24).max(160), yaw: z.int().min(-179).max(179), pitch: z.int().min(25).max(85),

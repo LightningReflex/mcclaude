@@ -1,12 +1,42 @@
 import assert from "node:assert/strict";
 import { Client } from "../mcp-server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { StdioClientTransport } from "../mcp-server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js";
-import { worldEditSteps } from "../mcp-server/dist/worldedit-schemas.js";
+import Ajv from "../mcp-server/node_modules/ajv/dist/ajv.js";
+import addFormats from "../mcp-server/node_modules/ajv-formats/dist/index.js";
+import { worldEditAnalysis, worldEditSteps } from "../mcp-server/dist/worldedit-schemas.js";
+import { captureInput } from "../mcp-server/dist/bluemap-renderer.js";
 
 const client = new Client({ name: "worldedit-schema-smoke", version: "1" });
 try {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: ["mcp-server/dist/index.js"], stderr: "pipe" }));
   const { tools } = await client.listTools();
+  const ajv = addFormats(new Ajv());
+  const validators = new Map();
+  // Draft-07 allows tuple items, but Codex skips the entire tool if items is an array.
+  function checkDiscovery(node, name) {
+    if (!node || typeof node !== "object") return;
+    assert(!Array.isArray(node.items), name + " publishes tuple items");
+    for (const child of Object.values(node)) checkDiscovery(child, name);
+  }
+  for (const { name, inputSchema } of tools) {
+    checkDiscovery(inputSchema, name);
+    validators.set(name, ajv.compile(inputSchema));
+  }
+  const server = "12345678-1234-4234-8234-123456789abc";
+  for (const [focus, valid] of [
+    [[1, 2, 3], true], [[1, 2], false], [[1, 2, 3, 4], false],
+    [[1, 2.5, 3], false], [[1, 2, 30_000_001], false],
+  ]) {
+    const view = { kind: "camera", world_id: server, focus, distance: 28, yaw: 35, pitch: 85 };
+    const bounds = { min: focus, max: [4, 5, 6] };
+    const steps = [{ type: "copy", bounds }];
+    assert.equal(captureInput.view.safeParse(view).success, valid);
+    assert.equal(worldEditAnalysis.bounds.safeParse(bounds).success, valid);
+    assert.equal(worldEditSteps.safeParse(steps).success, valid);
+    assert.equal(validators.get("capture_world_view")({ server, view }), valid);
+    assert.equal(validators.get("worldedit_analyze_region")({ server, world_id: server, bounds, spacing: 1 }), valid);
+    assert.equal(validators.get("worldedit_preview_plan")({ server, world_id: server, steps }), valid);
+  }
   const schema = tools.find(tool => tool.name === "worldedit_preview_plan").inputSchema;
   const nodes = [];
   function collect(value) {
@@ -54,6 +84,11 @@ try {
     noise: { seed: 1, scale: 13, base_height: 101, amplitude: 10, octaves: 3, persistence_milli: 500,
       lacunarity_milli: 2000, falloff: 2, smooth: 1, profile: "ridge" }, layers: [] };
   assert(worldEditSteps.safeParse([terrain]).success);
+  const layer = { depth: [0, 1], height: [50, 100], slope: [0, 10], pattern: terrain.foundation };
+  assert(worldEditSteps.safeParse([{ ...terrain, layers: [layer] }]).success);
+  for (const depth of [[0], [0, 1, 2], [0, 64]]) {
+    assert(!worldEditSteps.safeParse([{ ...terrain, layers: [{ ...layer, depth }] }]).success);
+  }
   assert(!worldEditSteps.safeParse([{ ...terrain, noise: { ...terrain.noise, smooth: 4 } }]).success);
   assert(!worldEditSteps.safeParse([{ ...terrain, mode: "implicit_carve" }]).success);
   console.log("Published strict recursive WorldEdit plan schema passed");
