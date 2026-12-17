@@ -65,6 +65,23 @@ class WorldEditTerrainTest {
         assertEquals(58, ridge.height(new Point(4, 57, 5)));
     }
 
+    @Test void adjacentQueuedWindowsMatchContinuousHeightAndSlopeAcrossBothAxes() {
+        var noise = parsePayload("""
+                {"seed":12,"scale":13,"base_height":57,"amplitude":24,"octaves":4,
+                 "persistence_milli":500,"lacunarity_milli":2000,"falloff":0,"smooth":3,"profile":"ridge"}
+                """);
+        var whole = new Bounds(new Point(-32, 32, -32), new Point(31, 82, 31));
+        var reference = WorldEditTerrain.generate(WorldEditTerrain.settings(noise, whole, 77, true));
+        for (var tile : WorldEditTerrain.tiles(whole)) {
+            var field = WorldEditTerrain.generate(WorldEditTerrain.settings(noise, tile, 77, true));
+            for (int i = 0; i < 1024; i++) {
+                var point = tile.at(i);
+                assertEquals(reference.height(point), field.height(point));
+                assertEquals(reference.slope(point), field.slope(point));
+            }
+        }
+    }
+
     @Test void coordinateAndSmoothingCapsRejectBeforeFieldAllocation() {
         assertThrows(IllegalArgumentException.class, () -> settings(AREA, "plain", 6, 0, 4));
         assertThrows(IllegalArgumentException.class, () -> settings(

@@ -27,11 +27,12 @@ final class WorldEditTerrain {
     static final List<String> MODES = List.of("raise", "carve", "cut_and_fill");
 
     record Settings(Bounds bounds, int seed, int scale, int base, int amplitude, int octaves,
-                    int persistence, int lacunarity, int falloff, int smooth, String profile) {
+                    int persistence, int lacunarity, int falloff, int smooth, String profile, boolean queued) {
         int width() { return bounds.max().x() - bounds.min().x() + 1; }
         int length() { return bounds.max().z() - bounds.min().z() + 1; }
         int columns() { return width() * length(); }
-        int fieldWork() { return columns() * (16 * octaves + 6 * smooth + 6); }
+        int margin() { return queued && falloff == 0 ? smooth + 1 : 0; }
+        int fieldWork() { return (width() + 2 * margin()) * (length() + 2 * margin()) * (16 * octaves + 6 * smooth + 6); }
     }
 
     static final class Surface {
@@ -90,7 +91,7 @@ final class WorldEditTerrain {
                 integer(terrain.get("persistence_milli"), 0, 1000),
                 integer(terrain.get("lacunarity_milli"), 1000, 3000),
                 integer(terrain.get("falloff"), 0, 32),
-                integer(terrain.get("smooth"), 0, MAX_SMOOTH), string(terrain, "profile"));
+                integer(terrain.get("smooth"), 0, MAX_SMOOTH), string(terrain, "profile"), queued);
         if (!PROFILES.contains(result.profile)) throw invalid("Unsupported terrain profile.");
         if (result.columns() > (queued ? BULK_COLUMNS : MAX_COLUMNS)) throw invalid("Terrain stage exceeds the column limit.");
         double highFrequency = 1.0 / result.scale;
@@ -103,11 +104,13 @@ final class WorldEditTerrain {
     }
 
     static Surface generate(Settings settings) {
-        int width = settings.width(), length = settings.length();
-        double[] elevation = new double[settings.columns()];
+        // The extra ring is synthetic noise only. Never read or edit beyond the signed world bounds.
+        int margin = settings.margin();
+        int width = settings.width() + 2 * margin, length = settings.length() + 2 * margin;
+        double[] elevation = new double[width * length];
         for (int z = 0; z < length; z++) {
             for (int x = 0; x < width; x++) {
-                var p = settings.bounds.min().offset(x, 0, z);
+                var p = settings.bounds.min().offset(x - margin, 0, z - margin);
                 double signal = fractal(settings, p.x(), p.z());
                 elevation[z * width + x] = switch (settings.profile) {
                     case "ridge" -> 1 - Math.abs(signal);
@@ -138,7 +141,17 @@ final class WorldEditTerrain {
                         Math.max(Math.abs(h - north), Math.abs(h - south)));
             }
         }
-        return new Surface(settings, heights, slopes);
+        if (margin == 0) return new Surface(settings, heights, slopes);
+        return new Surface(settings, crop(heights, settings, width), crop(slopes, settings, width));
+    }
+
+    private static int[] crop(int[] padded, Settings settings, int stride) {
+        var result = new int[settings.columns()];
+        for (int z = 0; z < settings.length(); z++) {
+            System.arraycopy(padded, (z + settings.margin()) * stride + settings.margin(),
+                    result, z * settings.width(), settings.width());
+        }
+        return result;
     }
 
     private static double fractal(Settings settings, int x, int z) {
