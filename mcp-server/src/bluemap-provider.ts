@@ -59,6 +59,7 @@ export function mapResource(path: string, map: string): boolean {
   if (!path.startsWith(root)) return false;
   const relative = path.slice(root.length);
   return relative === "settings.json" || relative === "textures.json"
+    || /^tiles\/1\/x-?(?:[0-9]\/){1,7}z-?(?:[0-9]\/){0,6}[0-9]\.png$/.test(relative)
     || /^tiles\/0\/x-?(?:[0-9]\/){1,7}z-?(?:[0-9]\/){0,6}[0-9]\.prbm$/.test(relative);
 }
 
@@ -203,7 +204,13 @@ export function validatePng(image: string, width: number, height: number): strin
   if (png.length > MAX_IMAGE_BYTES) {
     throw new ViewError("bluemap_resource_limit", `The private view exceeded its PNG byte limit (${MAX_IMAGE_BYTES}).`);
   }
-  if (png.length < 45 || png.toString("base64") !== data
+  if (png.toString("base64") !== data) throw new ViewError("bluemap_png_invalid", "Invalid PNG encoding.");
+  validatePixels(png, width, height);
+  return data;
+}
+
+export function validatePixels(png: Buffer, width: number, height: number) {
+  if (png.length < 45
       || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a"
       || png.readUInt32BE(8) !== 13 || png.toString("ascii", 12, 16) !== "IHDR"
       || png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height
@@ -234,5 +241,4 @@ export function validatePng(image: string, width: number, height: number): strin
   } catch {
     throw new ViewError("bluemap_png_invalid", "The browser PNG has invalid compressed pixels.");
   }
-  return data;
 }

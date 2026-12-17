@@ -34,6 +34,15 @@ try {
   image.complete = true;
   assert.equal(terrainReady(area), true);
   assert.equal(requests.length, 9);
+  const low = { ...manager, tiles: new Map(), loadTimeout: 1 };
+  globalThis.bluemap.mapViewer.map.lowresTileManager = [low];
+  const distant = { ...area, rx: 1, rz: 1, distant: true };
+  assert.equal(terrainReady(distant), false);
+  low.loadTimeout = null;
+  assert.equal(terrainReady(distant), false);
+  assert.deepEqual(requests.slice(9), [[-2, 0], [-1, 0], [0, 0]]);
+  low.currentlyLoading = 0;
+  assert.equal(terrainReady(distant), true, "Missing distant terrain is optional");
   manager.tiles.delete(key);
   assert.equal(terrainReady(area), false, "The central mesh is required");
 } finally {

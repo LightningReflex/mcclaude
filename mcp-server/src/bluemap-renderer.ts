@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
-import { allowedResource, Assets, BLUE_MAP_VERSION, provider, validatePng, validateTexturePack, ViewError,
+import { allowedResource, Assets, BLUE_MAP_VERSION, provider, validatePixels, validatePng, validateTexturePack, ViewError,
   WEBAPP_ENTRY } from "./bluemap-provider.js";
 
 const require = createRequire(import.meta.url);
@@ -91,7 +91,7 @@ function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return Promise.race([work, interrupted]).finally(() => signal.removeEventListener("abort", stop));
 }
 
-// No cookies, markers, add-on scripts, low-resolution data, external endpoints or live updates in this context.
+// No cookies, markers, add-on scripts, external endpoints or live updates in this context.
 function viewSettings(map: string, radius: number) {
   return { version: BLUE_MAP_VERSION, maps: [map], mapDataRoot: "maps", liveDataRoot: "maps", useCookies: false,
     clientDecompression: true, resolutionDefault: 1, hiresSliderDefault: radius, lowresSliderDefault: 0,
@@ -101,6 +101,9 @@ const mapSettings = z.object({
   perspectiveView: z.literal(true),
   hires: z.object({ tileSize: z.tuple([z.int().min(32).max(128), z.int().min(32).max(128)]),
     scale: z.tuple([z.literal(1), z.literal(1)]), translate: PAIR }),
+  // Accept only the standard 5.31 grid. Ignore other layouts and higher levels.
+  lowres: z.object({ tileSize: z.tuple([z.literal(500), z.literal(500)]),
+    lodFactor: z.literal(5), lodCount: z.int().positive() }).optional().catch(undefined),
   skyColor: z.array(z.number().min(0).max(1)).min(3).max(4).optional(),
   ambientLight: z.number().min(0).max(1).optional(),
   skyLight: z.number().min(0).max(1).optional(),
@@ -112,14 +115,17 @@ const siteSettings = z.object({
 
 interface Vector { x: number; y: number; z: number; set(x: number, y: number, z: number): void }
 interface Tile { model?: { geometry?: { attributes?: { position?: { count: number } } } } }
+interface TileManager {
+  currentlyLoading: number; loadTimeout: number | null; tiles: Map<string, Tile>;
+  tryLoadTile(x: number, z: number): boolean;
+  scene: { position: Vector; updateMatrixWorld(): void };
+}
 interface Viewer {
   data: { mapState: string };
   controlsManager: { controls: null; position: Vector; distance: number; rotation: number; angle: number;
     tilt: number; ortho: number; updateCamera(): void };
   map?: { data: { id: string }; loadedTextures: { image: { complete: boolean; naturalWidth: number } }[];
-    hiresTileManager?: { currentlyLoading: number; loadTimeout: number | null; tiles: Map<string, Tile>;
-    tryLoadTile(x: number, z: number): boolean;
-    scene: { position: Vector; updateMatrixWorld(): void } } };
+    hiresTileManager?: TileManager; lowresTileManager: TileManager[] };
   camera: { updateMatrixWorld(): void };
   raycaster: { setFromCamera(point: { x: number; y: number }, camera: Viewer["camera"]): void;
     intersectObjects(objects: unknown[]): { point: Vector }[] };
@@ -133,9 +139,9 @@ type BrowserGlobals = typeof globalThis & {
 };
 
 // Playwright serializes this function into the pinned 5.31 viewer.
-export function terrainReady({ tx, tz, rx, rz }: { tx: number; tz: number; rx: number; rz: number }) {
+export function terrainReady({ tx, tz, rx, rz, distant }: { distant?: boolean; tx: number; tz: number; rx: number; rz: number }) {
   const map = (globalThis as BrowserGlobals).bluemap?.mapViewer.map;
-  const tiles = map?.hiresTileManager;
+  const tiles = distant ? map?.lowresTileManager[0] : map?.hiresTileManager;
   // The last request in a batch can finish before the next batch starts.
   if (!map || !tiles || tiles.currentlyLoading || tiles.loadTimeout !== null) return false;
   // BlueMap's spiral stops before the last negative-Z row. Use its deduplicating
@@ -144,7 +150,7 @@ export function terrainReady({ tx, tz, rx, rz }: { tx: number; tz: number; rx: n
     tiles.tryLoadTile(x, tz - rz);
   }
   return tiles.currentlyLoading === 0
-    && (tiles.tiles.get(`x${tx}z${tz}`)?.model?.geometry?.attributes?.position?.count ?? 0) > 0
+    && (distant || (tiles.tiles.get(`x${tx}z${tz}`)?.model?.geometry?.attributes?.position?.count ?? 0) > 0)
     && map.loadedTextures.every(texture => texture.image.complete && texture.image.naturalWidth > 0);
 }
 
@@ -203,7 +209,9 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     const [dx, dz] = checkedMap.data.hires.translate;
     const [x, y, z] = view.camera.focus;
     const tx = Math.floor((x - dx) / sx), tz = Math.floor((z - dz) / sz);
-    const tilePath = (a: number, b: number) => `${mapRoot}/tiles/0/x${String(a).replaceAll(/([0-9])/g, "$1/")}z${String(b).replaceAll(/([0-9])(?!$)/g, "$1/")}.prbm`;
+    const distant = checkedMap.data.lowres;
+    const lx = Math.floor(x / 500), lz = Math.floor(z / 500);
+    const tilePath = (a: number, b: number, level = 0) => `${mapRoot}/tiles/${level}/x${String(a).replaceAll(/([0-9])/g, "$1/")}z${String(b).replaceAll(/([0-9])(?!$)/g, "$1/")}.${level ? "png" : "prbm"}`;
     const central = await assets.load(tilePath(tx, tz));
     if (central.status !== 200 || central.decodedLength === 0) {
       throw new ViewError("bluemap_map_data_unavailable", "BlueMap has no high-resolution tile at the focus.");
@@ -232,6 +240,11 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     for (let a = tx - Math.ceil(radius / sx); a <= tx + Math.ceil(radius / sx); a++) {
       for (let b = tz - Math.ceil(radius / sz); b <= tz + Math.ceil(radius / sz); b++) tiles.add(tilePath(a, b));
     }
+    if (distant) {
+      for (let a = lx - 1; a <= lx + 1; a++) {
+        for (let b = lz - 1; b <= lz + 1; b++) tiles.add(tilePath(a, b, 1));
+      }
+    }
     let routeFailure: unknown;
     await within(context.route("**/*", async route => {
       try {
@@ -242,19 +255,21 @@ export async function renderView(server: string, view: View, signal: AbortSignal
           url.pathname = url.pathname.slice(0, -3);
         }
         const path = request.method() === "GET" ? allowedResource(url.href, config, view.map_id) : null;
-        if (!path || path.endsWith(".prbm") && !tiles.has(path)) return await route.abort();
+        if (!path || path.startsWith(`${mapRoot}/tiles/`) && !tiles.has(path)) return await route.abort();
         if (path === "/settings.json") {
           return await route.fulfill({ contentType: "application/json", body: JSON.stringify(viewSettings(view.map_id, radius)) });
         }
         if (path === `${mapRoot}/settings.json`) {
           return await route.fulfill({ contentType: "application/json", body: JSON.stringify({
-            ...checkedMap.data, name: view.map_id, startPos: [x, z], lowres: { lodCount: 0 },
+            ...checkedMap.data, name: view.map_id, startPos: [x, z], lowres: distant ? { ...distant, lodCount: 1 } : { lodCount: 0 },
           }) });
         }
         if (path === `${mapRoot}/textures.json`) {
           return await route.fulfill({ body: packedTextures, contentType: "application/octet-stream" });
         }
         const { status, body, type } = await assets.load(path);
+        // The level-one PNG stacks colour and height data, including a one-pixel border.
+        if (status === 200 && path.startsWith(`${mapRoot}/tiles/1/`)) validatePixels(body, 501, 1002);
         const headers = path === WEBAPP_ENTRY ? { "Content-Security-Policy":
           "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'" } : undefined;
         await route.fulfill({ status, body, contentType: type, headers });
@@ -292,6 +307,14 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     await within(page.waitForFunction(terrainReady, {
       tx, tz, rx: Math.floor(radius / sx), rz: Math.floor(radius / sz),
     }, { timeout: MAX_TIME }));
+    if (distant) {
+      // Start the second queue after the first to preserve the eight-load bound.
+      await within(page.evaluate(({ x, z, radius }) => {
+        (globalThis as BrowserGlobals).bluemap!.mapViewer.loadMapArea(x, z, radius, 500);
+      }, { x, z, radius }));
+      await within(page.waitForFunction(terrainReady, { tx: lx, tz: lz, rx: 1, rz: 1, distant: true },
+        { timeout: MAX_TIME }));
+    }
     const captured = await within(page.evaluate(() => {
       const globals = globalThis as BrowserGlobals;
       const viewer = globals.bluemap!.mapViewer;
@@ -309,6 +332,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
       viewer.raycaster.setFromCamera({ x: 0, y: 0 }, viewer.camera);
       const hit = viewer.raycaster.intersectObjects(meshes)[0]?.point;
       return { data: hit ? canvas.toDataURL("image/png") : "", tiles: meshes.length,
+        distant: [...(viewer.map!.lowresTileManager[0]?.tiles.values() ?? [])].filter(tile => tile.model).length,
         hit: hit ? [hit.x, hit.y, hit.z] : null };
     }, undefined));
     if (routeFailure) throw routeFailure;
@@ -317,7 +341,7 @@ export async function renderView(server: string, view: View, signal: AbortSignal
     const image = validatePng(captured.data, view.width, view.height);
     return { image, capturedAt: new Date().toISOString(), coverage: {
       requested_tile_radius_blocks: radius, loaded_high_resolution_tiles: captured.tiles,
-      center_hit: captured.hit, framed_change_bounds: view.framed_change_bounds ?? null } };
+      loaded_low_resolution_tiles: captured.distant, center_hit: captured.hit, framed_change_bounds: view.framed_change_bounds ?? null } };
   } catch (error) {
     const viewError = assets.stop.signal.reason instanceof ViewError ? assets.stop.signal.reason
       : timeout.aborted || signal.reason?.name === "TimeoutError"

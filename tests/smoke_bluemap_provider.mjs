@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { once } from "node:events";
-import { allowedResource, Assets, provider, validatePng, validateTexturePack } from "../mcp-server/dist/bluemap-provider.js";
+import { allowedResource, Assets, provider, validatePng, validatePixels, validateTexturePack } from "../mcp-server/dist/bluemap-provider.js";
 
 const serverId = "12345678-1234-1234-1234-123456789abc";
 const env = { MCCLAUDE_BLUEMAP_SERVER: serverId, MCCLAUDE_BLUEMAP_ORIGIN: "http://127.0.0.1:8123",
@@ -16,7 +16,11 @@ assert.throws(() => provider("other", env), { code: "bluemap_private_provider_no
 assert.equal(allowedResource(`${configured.origin}/index.html`, configured, "world"), "/index.html");
 assert.equal(allowedResource(`${configured.origin}/maps/world/tiles/0/x-1/z0.prbm?reload=1`, configured, "world"),
   "/maps/world/tiles/0/x-1/z0.prbm");
-for (const target of ["/maps/other/settings.json", "/maps/world/live/players.json", "/maps/world/tiles/1/x0/z0.png",
+assert.equal(allowedResource(`${configured.origin}/maps/world/tiles/1/x-1/z0.png`, configured, "world"),
+  "/maps/world/tiles/1/x-1/z0.png");
+assert.throws(() => validatePixels(Buffer.alloc(100), 501, 1002), { code: "bluemap_png_invalid" });
+for (const target of ["/maps/other/settings.json", "/maps/world/live/players.json", "/maps/world/tiles/2/x0/z0.png",
+  "/maps/world/tiles/1/x0/z0.prbm", "/maps/world/tiles/0/x0/z0.png", "/maps/world/tiles/1/x0/z0.png.gz",
   "/assets/custom.js", "/maps/world/%2e%2e/settings.json", "file:///test", "http://127.0.0.1:8124/index.html"]) {
   assert.equal(allowedResource(new URL(target, configured.origin).href, configured, "world"), null, target);
 }
