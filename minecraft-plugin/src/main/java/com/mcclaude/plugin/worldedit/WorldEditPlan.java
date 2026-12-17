@@ -62,7 +62,7 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     // Doors are admitted only through the paired door step. Tile entities, including beds, stay protected.
     private static final Pattern BUILDING = Pattern.compile(
             "(?:[a-z_]+_(?:concrete(?:_powder)?|wool|terracotta|stained_glass|planks|log|wood|slab|stairs|bricks)"
-            + "|air|cave_air|void_air|stone|granite|diorite|andesite|dirt|grass_block|cobblestone|sand|gravel|glass|bricks|terracotta"
+            + "|air|cave_air|void_air|snow_block|snow|stone|granite|diorite|andesite|dirt|grass_block|cobblestone|sand|gravel|glass|bricks|terracotta"
             + "|[a-z_]+_(?:fence|fence_gate|wall|stained_glass_pane)|glass_pane"
             + "|obsidian|bedrock|red_sand|sandstone|deepslate|netherrack|end_stone|basalt)");
 
@@ -666,7 +666,10 @@ record WorldEditPlan(WorldEditPlan.Target world, List<WorldEditPlan.Step> steps,
     }
 
     static boolean building(Material material) {
-        String id = material.getKey().getKey();
+        return buildingPath(material.getKey().getKey());
+    }
+
+    static boolean buildingPath(String id) {
         return BUILDING.matcher(id).matches();
     }
 

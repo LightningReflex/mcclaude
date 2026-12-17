@@ -7,6 +7,13 @@ import java.util.HashSet;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorldEditPlanTest {
+    @Test void snowAllowsFullBlocksAndLayersOnly() {
+        assertTrue(WorldEditPlan.buildingPath("snow_block"));
+        assertTrue(WorldEditPlan.buildingPath("snow"));
+        assertFalse(WorldEditPlan.buildingPath("powder_snow"));
+        assertFalse(WorldEditPlan.buildingPath("snowball"));
+    }
+
     @Test void payloadRejectsAmbiguousIntegersDuplicateNamesAndOversizedJson() {
         assertEquals(-10, WorldEditPlan.parsePayload("{\"coordinate\":-10}").get("coordinate").getAsInt());
         for (String invalid : new String[] {
