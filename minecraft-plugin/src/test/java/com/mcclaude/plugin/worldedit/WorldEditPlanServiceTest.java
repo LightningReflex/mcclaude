@@ -51,6 +51,45 @@ class WorldEditPlanServiceTest {
         assertEquals(0, fixture.registry.activeCount());
     }
 
+    @Test void largeDisjointTerrainRetainsExactHistoryAndBounds() {
+        var fixture = new Fixture();
+        fixture.terrain = true;
+        fixture.terrainHeight = 40;
+        fixture.queue = (world, rows, cancelled) -> {
+            for (var row : rows) fixture.world.blocks.put(row.point(), row.target());
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                    new WorldEditPlanService.Receipt(rows.size(), false));
+        };
+        String id = fixture.start().get("operation_id").getAsString();
+        for (int i = 0; i < 32; i++) fixture.service.tick();
+        assertEquals(10240, fixture.status(id).get("changed_blocks").getAsInt());
+        assertEquals(new Bounds(FIRST, FIRST.offset(63, 39, 3)), fixture.service.viewFrame(OWNER, id).bounds());
+        String undo = fixture.undo(id).get("operation_id").getAsString();
+        for (int i = 0; i < 32; i++) fixture.service.tick();
+        assertEquals(10240, fixture.status(undo).get("changed_blocks").getAsInt());
+        assertSame(AIR, fixture.world.read(FIRST));
+        assertSame(AIR, fixture.world.read(FIRST.offset(63, 39, 3)));
+    }
+
+    @Test void unsettledQueueKeepsWorldInterlockedOnFailureOrDisable() {
+        for (boolean disable : new boolean[]{true, false}) {
+            var fixture = new Fixture();
+            fixture.terrain = true;
+            var future = new java.util.concurrent.CompletableFuture<WorldEditPlanService.Receipt>();
+            fixture.queue = (world, rows, cancelled) -> future;
+            String id = fixture.start().get("operation_id").getAsString();
+            fixture.service.tick();
+            if (disable) fixture.service.shutdown();
+            else {
+                future.completeExceptionally(new IllegalStateException("unknown close"));
+                fixture.service.tick();
+            }
+            assertEquals("outcome_uncertain", fixture.status(id).get("state").getAsString());
+            assertFalse(fixture.status(id).get("quiesced").getAsBoolean());
+            assertEquals("worldedit_quiescence_unknown", error(new Fixture(fixture.world, fixture.clock).start()));
+        }
+    }
+
     @Test void queuedSuccessRequiresReadback() {
         var fixture = new Fixture();
         fixture.terrain = true;
@@ -396,6 +435,7 @@ class WorldEditPlanServiceTest {
         String pasteClipboard;
         WorldEditPlanService.Queue queue;
         boolean terrain;
+        int terrainHeight = 1;
         Brush terrainBrush = (sample, point) -> STONE;
         Object backendIdentity = this;
 
@@ -424,7 +464,7 @@ class WorldEditPlanServiceTest {
         @Override public WorldEditPlan prepare(JsonObject input, int maxVolume,
                 java.util.function.Function<String, WorldEditClipboards.Clip> clips) {
             if (terrain) {
-                var area = new Bounds(FIRST, FIRST.offset(63, 0, 3));
+                var area = new Bounds(FIRST, FIRST.offset(63, terrainHeight - 1, 3));
                 var stage = new WorldEditTerrain.Stage(area);
                 var tiles = WorldEditTerrain.tiles(area).stream().map(tile ->
                         new Step(tile, (s, p) -> true, terrainBrush, false, area, "terrain", null, List.of(), stage)).toList();

@@ -538,6 +538,10 @@ final class WorldEditPlanService {
         final int snapshotCells;
         final MessageDigest historyDigest = WorldEditOperationAuth.newDigest();
         final Map<Point, Change> changes = new LinkedHashMap<>();
+        // A single frozen stage consists of disjoint tiles. Inverse history is already unique.
+        // Build their history in verification order so settlement needs no final full-volume scan.
+        final List<Change> unique;
+        Bounds uniqueBounds;
         int step;
         int cursor;
         int preflight;
@@ -577,6 +581,9 @@ final class WorldEditPlanService {
             this.resources = resources;
             this.historyCapacity = historyCapacity;
             this.snapshotCells = snapshotCells;
+            boolean distinct = inverse != null || (snapshotCells > 0 && plan.steps().stream()
+                    .allMatch(s -> s.terrain() == plan.steps().getFirst().terrain()));
+            unique = distinct && historyCapacity > 8192 ? new ArrayList<>(historyCapacity) : null;
         }
 
         void releaseResources() {
@@ -828,14 +835,30 @@ final class WorldEditPlanService {
         }
 
         private void remember(Candidate row, String actual) {
-            var first = changes.get(row.point);
-            String before = first == null ? row.before : first.before;
-            if (first != null && !first.after.equals(row.before)) historyVerified = false;
-            if (before.equals(actual)) changes.remove(row.point);
-            else changes.put(row.point, new Change(row.point, before, actual));
+            if (unique != null) {
+                unique.add(new Change(row.point, row.before, actual));
+                var cell = new Bounds(row.point, row.point);
+                uniqueBounds = uniqueBounds == null ? cell : uniqueBounds.merge(cell);
+            } else {
+                var first = changes.get(row.point);
+                String before = first == null ? row.before : first.before;
+                if (first != null && !first.after.equals(row.before)) historyVerified = false;
+                if (before.equals(actual)) changes.remove(row.point);
+                else changes.put(row.point, new Change(row.point, before, actual));
+            }
             String evidence = row.point.x() + "," + row.point.y() + "," + row.point.z()
                     + "\n" + row.before + "\n" + actual + "\n";
             historyDigest.update(evidence.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private Bounds netBounds() {
+            var first = changes.keySet().iterator().next();
+            int minX = first.x(), minY = first.y(), minZ = first.z(), maxX = minX, maxY = minY, maxZ = minZ;
+            for (var point : changes.keySet()) {
+                minX = Math.min(minX, point.x()); minY = Math.min(minY, point.y()); minZ = Math.min(minZ, point.z());
+                maxX = Math.max(maxX, point.x()); maxY = Math.max(maxY, point.y()); maxZ = Math.max(maxZ, point.z());
+            }
+            return new Bounds(new Point(minX, minY, minZ), new Point(maxX, maxY, maxZ));
         }
 
         boolean finish(WorldEditOperationRegistry.Evidence evidence, String detail) {
@@ -843,22 +866,16 @@ final class WorldEditPlanService {
                 lease.markUncertain(unconfirmed);
                 return true;
             }
-            if (inverse != null && (!changes.isEmpty() || !historyVerified)) {
-                discardHistory(referenceId);
-            }
-            if (historyVerified && !changes.isEmpty()) {
+            int count = unique == null ? changes.size() : unique.size();
+            if (inverse != null && (count > 0 || !historyVerified)) discardHistory(referenceId);
+            if (historyVerified && count > 0) {
                 String digest = HexFormat.of().formatHex(historyDigest.digest());
                 boolean terrain = plan == null ? inverse.terrain : snapshotCells > 0;
-                var first = changes.keySet().iterator().next();
-                int minX = first.x(), minY = first.y(), minZ = first.z(), maxX = minX, maxY = minY, maxZ = minZ;
-                for (var point : changes.keySet()) {
-                    minX = Math.min(minX, point.x()); minY = Math.min(minY, point.y()); minZ = Math.min(minZ, point.z());
-                    maxX = Math.max(maxX, point.x()); maxY = Math.max(maxY, point.y()); maxZ = Math.max(maxZ, point.z());
-                }
-                var bounds = new Bounds(new Point(minX, minY, minZ), new Point(maxX, maxY, maxZ));
-                retain(id, new History(owner, world, action, digest, List.copyOf(changes.values()), clock.getAsLong(), terrain, bounds));
+                var records = unique == null ? List.copyOf(changes.values()) : java.util.Collections.unmodifiableList(unique);
+                var bounds = unique == null ? netBounds() : uniqueBounds;
+                retain(id, new History(owner, world, action, digest, records, clock.getAsLong(), terrain, bounds));
             }
-            if (lease.settle(evidence, historyVerified ? changes.size() : -1, detail, copiedId, null)) reservation.release();
+            if (lease.settle(evidence, historyVerified ? count : -1, detail, copiedId, null)) reservation.release();
             return true;
         }
     }
