@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import { once } from "node:events";
 import { allowedResource, Assets, provider, validatePng, validateTexturePack } from "../mcp-server/dist/bluemap-provider.js";
 
@@ -26,10 +27,18 @@ const oversized = Buffer.from("89504e470d0a1a0a0000000d4948445200001000000010000
 assert.throws(() => validateTexturePack(Buffer.from(JSON.stringify([{ texture: `data:image/png;base64,${oversized.toString("base64")}` }]))),
   { code: "bluemap_resource_limit" });
 
+const MiB = 1024 * 1024;
+const limit = message => ({ code: "bluemap_resource_limit", message });
+assert.throws(() => validatePng("data:image/png;base64," + Buffer.alloc(2_000_001).toString("base64"), 960, 640),
+  limit(/PNG byte limit/));
+
+let payload;
 let requests = 0;
 const http = createServer((request, response) => {
   requests++;
-  if (request.url === "/index.html") {
+  if (payload) {
+    response.writeHead(200, { "Content-Encoding": payload.encoding }).end(payload.body);
+  } else if (request.url === "/index.html") {
     response.writeHead(302, { Location: "/arbitrary" }).end();
   } else if (request.url === "/assets/index-C9G9M4iE.js") {
     response.end("unknown script");
@@ -59,7 +68,34 @@ try {
   assert.equal(requests - beforeCapture, 320);
   assert.throws(() => capture.load("/maps/world/settings.json"), { code: "bluemap_resource_limit" });
   assert.equal(requests - beforeCapture, 320, "The 321st distinct path must not reach the provider");
+
+  const fresh = (signal = AbortSignal.timeout(10000)) => new Assets({ ...configured, port: http.address().port }, signal);
+  const tile = i => `/maps/world/tiles/0/x${String(i).split("").join("/")}/z0.prbm`;
+  const compressed = size => ({ encoding: "gzip", body: gzipSync(Buffer.alloc(size)) });
+  payload = compressed(12 * MiB);
+  const dense = fresh();
+  for (let i = 0; i < 13; i++) assert.equal((await dense.load(tile(i))).body.length, 12 * MiB);
+  await assert.rejects(fresh().load("/settings.json"), limit(/single asset decoded bytes/));
+  payload = { encoding: "identity", body: Buffer.alloc(2 * MiB) };
+  await dense.load(tile(13));
+  payload = compressed(2 * MiB);
+  await dense.load(tile(14));
+  await assert.rejects(dense.load(tile(15)), limit(/total decoded bytes/));
+  assert.equal(dense.stop.signal.aborted, true);
+
+  payload = compressed(12 * MiB + 1);
+  await assert.rejects(fresh().load(tile(0)), limit(/single terrain tile decoded bytes/));
+  payload = { encoding: "identity", body: Buffer.alloc(2 * MiB + 1) };
+  await assert.rejects(fresh().load(tile(0)), limit(/single asset wire bytes/));
+  payload = { encoding: "identity", body: Buffer.alloc(2 * MiB) };
+  const wire = fresh();
+  for (let i = 0; i < 18; i++) await wire.load(tile(i));
+  await assert.rejects(wire.load(tile(18)), limit(/total wire bytes/));
+  const cancelled = new AbortController();
+  const loading = fresh(cancelled.signal).load(tile(0));
+  cancelled.abort();
+  await assert.rejects(loading, { name: "AbortError" });
 } finally {
   http.close();
 }
-console.log("Private provider origin, path, redirect, asset pin, PNG bounds and distinct asset budget passed");
+console.log("Private provider origin, path, redirect, asset pin, PNG bounds and asset budgets and cancellation passed");

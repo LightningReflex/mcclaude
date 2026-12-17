@@ -8,11 +8,15 @@ export class ViewError extends Error {
 
 export const BLUE_MAP_VERSION = "5.31";
 export const WEBAPP_ENTRY = "/index.html";
-export const MAX_IMAGE_BYTES = 1_250_000;
+export const MAX_IMAGE_BYTES = 2_000_000;
 const MAX_ASSETS = 320;
 const MAX_ASSET_BYTES = 2 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 8 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 36 * 1024 * 1024;
+// Dense 5.31 terrain can exceed 8 MiB per tile and 140 MiB across a single view.
+// Keep the larger allowance specific to terrain and cap all response bodies together.
+const MAX_TILE_BYTES = 12 * 1024 * 1024;
+const MAX_WIRE_BYTES = 36 * 1024 * 1024;
+const MAX_BODY_BYTES = 160 * 1024 * 1024;
 
 // Exact shipped HTML and executable assets from the BlueMap 5.31 Paper webapp.zip.
 const verified = new Map([
@@ -99,14 +103,15 @@ export function validateTexturePack(body: Buffer) {
 
 export class Assets {
   private count = 0;
-  private bytes = 0;
+  private wireBytes = 0;
+  private bodyBytes = 0;
   private readonly cache = new Map<string, Promise<Resource>>();
   readonly stop = new AbortController();
 
   constructor(private readonly configured: Provider, private readonly signal: AbortSignal) {}
 
-  private stopForLimit(): ViewError {
-    const error = new ViewError("bluemap_resource_limit", "The private view exceeded its asset budget.");
+  private stopForLimit(budget: string, limit: number): ViewError {
+    const error = new ViewError("bluemap_resource_limit", `The private view exceeded its ${budget} limit (${limit}).`);
     this.stop.abort(error);
     return error;
   }
@@ -114,7 +119,7 @@ export class Assets {
   load(path: string): Promise<Resource> {
     const existing = this.cache.get(path);
     if (existing) return existing;
-    if (++this.count > MAX_ASSETS) throw this.stopForLimit();
+    if (++this.count > MAX_ASSETS) throw this.stopForLimit("distinct asset path", MAX_ASSETS);
     const promise = this.fetch(path);
     this.cache.set(path, promise);
     return promise;
@@ -140,25 +145,33 @@ export class Assets {
         response.on("error", reject);
         response.on("data", (chunk: Buffer) => {
           length += chunk.length;
-          this.bytes += chunk.length;
-          if (length > MAX_ASSET_BYTES || this.bytes > MAX_TOTAL_BYTES) {
-            reject(this.stopForLimit());
+          this.wireBytes += chunk.length;
+          if (length > MAX_ASSET_BYTES || this.wireBytes > MAX_WIRE_BYTES) {
+            reject(length > MAX_ASSET_BYTES ? this.stopForLimit("single asset wire bytes", MAX_ASSET_BYTES)
+              : this.stopForLimit("total wire bytes", MAX_WIRE_BYTES));
             response.destroy();
           } else {
             buffers.push(chunk);
           }
         });
         response.on("end", () => {
+          const tile = path.endsWith(".prbm");
+          const maximum = tile ? MAX_TILE_BYTES : MAX_EXPANDED_BYTES;
+          const remaining = MAX_BODY_BYTES - this.bodyBytes;
+          const limit = Math.min(maximum, remaining);
+          const tooLarge = () => remaining < maximum ? this.stopForLimit("total decoded bytes", MAX_BODY_BYTES)
+            : this.stopForLimit(tile ? "single terrain tile decoded bytes" : "single asset decoded bytes", maximum);
           try {
             let body = Buffer.concat(buffers, length);
             const encoding = response.headers["content-encoding"];
             if (encoding === "gzip") {
-              body = gunzipSync(body, { maxOutputLength: MAX_EXPANDED_BYTES });
-              this.bytes += body.length;
-              if (this.bytes > MAX_TOTAL_BYTES) throw this.stopForLimit();
+              // Synchronous decode reserves the remaining allowance across concurrent responses.
+              body = gunzipSync(body, { maxOutputLength: Math.max(1, limit) });
             } else if (encoding && encoding !== "identity") {
               throw new ViewError("bluemap_provider_unavailable", "The private provider returned an unsupported encoding.");
             }
+            if (body.length > limit) throw tooLarge();
+            this.bodyBytes += body.length;
             const digest = verified.get(path);
             if (digest && createHash("sha256").update(body).digest("hex") !== digest) {
               throw new ViewError("bluemap_webapp_unverified", "The private webapp does not match the supported BlueMap 5.31 assets.");
@@ -166,7 +179,7 @@ export class Assets {
             resolve({ status, body, type });
           } catch (error) {
             const code = error instanceof Error && "code" in error ? error.code : null;
-            reject(code === "ERR_BUFFER_TOO_LARGE" ? this.stopForLimit() : error);
+            reject(code === "ERR_BUFFER_TOO_LARGE" ? tooLarge() : error);
           }
         });
       });
@@ -177,12 +190,18 @@ export class Assets {
 
 export function validatePng(image: string, width: number, height: number): string {
   const prefix = "data:image/png;base64,";
-  if (!image.startsWith(prefix) || image.length > prefix.length + Math.ceil(MAX_IMAGE_BYTES / 3) * 4) {
+  if (image.startsWith(prefix) && image.length > prefix.length + Math.ceil(MAX_IMAGE_BYTES / 3) * 4) {
+    throw new ViewError("bluemap_resource_limit", `The private view exceeded its PNG byte limit (${MAX_IMAGE_BYTES}).`);
+  }
+  if (!image.startsWith(prefix)) {
     throw new ViewError("bluemap_png_invalid", "The browser did not produce a bounded PNG.");
   }
   const data = image.slice(prefix.length);
   const png = Buffer.from(data, "base64");
-  if (png.length < 45 || png.length > MAX_IMAGE_BYTES || png.toString("base64") !== data
+  if (png.length > MAX_IMAGE_BYTES) {
+    throw new ViewError("bluemap_resource_limit", `The private view exceeded its PNG byte limit (${MAX_IMAGE_BYTES}).`);
+  }
+  if (png.length < 45 || png.toString("base64") !== data
       || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a"
       || png.readUInt32BE(8) !== 13 || png.toString("ascii", 12, 16) !== "IHDR"
       || png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height
