@@ -10,6 +10,7 @@ export class EditRefresh {
   private readonly lifetime = new AbortController();
   private readonly lost = new Map<string, boolean>();
   private overflow = false;
+  private nativeUnknown = false;
   private readonly uncertain = new Set<string>();
   private retries = 0;
   private submitting = 0;
@@ -44,9 +45,9 @@ export class EditRefresh {
     };
   }
 
-  get recoveryRequired() { return this.overflow || [...this.lost.values()].includes(true); }
+  get recoveryRequired() { return this.nativeUnknown || this.overflow || [...this.lost.values()].includes(true); }
 
-  get unresolved() { return this.overflow || this.lost.size > 0; }
+  get unresolved() { return this.nativeUnknown || this.overflow || this.lost.size > 0; }
 
   close() {
     this.lifetime.abort();
@@ -81,15 +82,29 @@ export class EditRefresh {
     }, Math.max(0, this.due - Date.now()));
   }
 
+  async dispatchNative<T extends {ok: boolean; data?: unknown}>(server: string, send: () => Promise<T>): Promise<T> {
+    const end = this.begin();
+    try {
+      const result = await send();
+      if (result.ok) void this.native(server, result.data);
+      else this.nativeUnknown = true;
+      return result;
+    } catch (error) {
+      this.nativeUnknown = true;
+      throw error;
+    } finally { end(); }
+  }
+
   async native(server: string, receipt: unknown) {
     const row = receipt as { success?: boolean; output?: string[]; console_range?: { stream_id: string; end_cursor: number } };
-    if (!row?.success) return;
+    if (row?.success !== true) { this.nativeUnknown = true; return; }
     if (Array.isArray(row.output) && row.output.some(completed)) {
       if (row.output.some(changedBlocks)) this.changed();
       return;
     }
     const range = row.console_range;
-    if (!range || this.watching >= 4) return;
+    if (!range || this.watching >= 4) { this.nativeUnknown = true; return; }
+    let received = false;
     this.watching++;
     try {
       let cursor = range.end_cursor;
@@ -99,13 +114,14 @@ export class EditRefresh {
         const page = result.data as { stream_id: string; next_cursor: number; entries: { message: string }[] };
         if (!result.ok || page?.stream_id !== range.stream_id || !Array.isArray(page.entries)) return;
         if (page.entries.some(entry => completed(entry.message))) {
+          received = true;
           if (page.entries.some(entry => changedBlocks(entry.message))) this.changed();
           return;
         }
         cursor = page.next_cursor;
       }
     } catch { /* BlueMap still watches normal server saves. */ }
-    finally { this.watching--; }
+    finally { if (!received) this.nativeUnknown = true; this.watching--; }
   }
 
   receiveStatus(data: Record<string, unknown>) {
@@ -191,10 +207,6 @@ function changedBlocks(line: string) {
 
 export async function nativeCommand(server: string, command: string, player?: string): ReturnType<typeof sendCommand> {
   const refresh = nativeEdit(command) ? refreshFor(server) : undefined;
-  const end = refresh?.begin();
-  try {
-    const result = await (player === undefined ? sendCommand(server, command) : sendCommandAs(server, player, command));
-    if (result.ok) void refresh?.native(server, result.data);
-    return result;
-  } finally { end?.(); }
+  const send = () => player === undefined ? sendCommand(server, command) : sendCommandAs(server, player, command);
+  return refresh ? refresh.dispatchNative(server, send) : send();
 }
