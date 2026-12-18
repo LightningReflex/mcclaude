@@ -8,8 +8,6 @@ import {
   readConsole,
   tailConsole,
   waitForConsole,
-  sendCommand,
-  sendCommandAs,
   getServerInfo,
   getServerMetrics,
   listPlugins,
@@ -30,6 +28,7 @@ import {
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
 import { worldEditAnalysis, worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
 import { captureInput, privateViewVerified, renderView, resolvedView, withPrivateRenderer } from "./bluemap-renderer.js";
+import { nativeCommand, observeEdit } from "./bluemap-refresh.js";
 import { ViewError } from "./bluemap-provider.js";
 
 const viewLifetime = new AbortController();
@@ -82,6 +81,10 @@ async function handleWorldEditOperation(server: string, type: OperationRpc | Pla
                                         signal: AbortSignal) {
   try {
     const res = await worldEditOperation(server, type, input, signal);
+    if (res.ok && res.data && typeof res.data === "object" &&
+        ["worldedit_execute_plan", "worldedit_undo_operation", "worldedit_redo_operation"].includes(type)) {
+      observeEdit(server, res.data as Record<string, unknown>);
+    }
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
       return structuredResult(res.data as Record<string, unknown>);
     }
@@ -283,7 +286,7 @@ server.tool(
     command: z.string().describe("Command to execute (without leading /)"),
   },
   async ({ server: serverId, command }) =>
-    handleConsole(() => sendCommand(serverId, command))
+    handleConsole(() => nativeCommand(serverId, command))
 );
 
 server.tool(
@@ -296,7 +299,7 @@ server.tool(
     command: z.string().describe("Command to execute (without leading /)"),
   },
   async ({ server: serverId, player, command }) =>
-    handleConsole(() => sendCommandAs(serverId, player, command))
+    handleConsole(() => nativeCommand(serverId, command, player))
 );
 
 server.tool(

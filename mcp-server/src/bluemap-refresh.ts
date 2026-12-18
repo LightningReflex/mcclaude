@@ -1,0 +1,123 @@
+import { tailConsole, sendCommandAs, sendCommand, worldEditOperation } from "./api.js";
+import { setTimeout as sleep } from "node:timers/promises";
+
+// Explicit local-operator opt-in only. BlueMap watches saved regions and coalesces
+// the incremental updates. Never force-render a whole region after a small edit.
+export class EditRefresh {
+  private timer?: NodeJS.Timeout;
+  private running = false;
+  private failed = false;
+  private watching = 0;
+  private first = 0;
+  private due = 0;
+  private readonly settled = new Set<string>();
+  private readonly tracking = new Set<string>();
+  constructor(private readonly save: () => Promise<boolean>, private readonly delay = 4000) {}
+
+  get pending() { return this.watching > 0 || this.running || this.failed || !!this.timer || this.tracking.size > 0; }
+
+  changed() {
+    this.first ||= Date.now();
+    this.due = Math.min(this.first + 30000, Date.now() + this.delay);
+    this.schedule();
+  }
+
+  private schedule() {
+    if (this.running || this.timer) return;
+    this.timer = setTimeout(async () => {
+      this.timer = undefined;
+      if (Date.now() < this.due) return this.schedule();
+      this.running = true;
+      this.due = this.first = 0;
+      try { this.failed = !(await this.save()); }
+      catch { this.failed = true; }
+      finally {
+        this.running = false;
+        if (this.due) this.schedule();
+      }
+    }, Math.max(0, this.due - Date.now()));
+  }
+
+  async native(server: string, receipt: unknown) {
+    const row = receipt as { success?: boolean; output?: string[]; console_range?: { stream_id: string; end_cursor: number } };
+    if (!row?.success) return;
+    if (row.output?.some(completed)) return this.changed();
+    const range = row.console_range;
+    if (!range || this.watching >= 4) return;
+    this.watching++;
+    try {
+      let cursor = range.end_cursor;
+      for (let n = 0; n < 15; n++) {
+        await sleep(Math.min(3000, 400 * (n + 1)));
+        const result = await tailConsole(server, { cursor, stream_id: range.stream_id, limit: 64 }, AbortSignal.timeout(4000));
+        const page = result.data as { stream_id: string; next_cursor: number; entries: { message: string }[] };
+        if (!result.ok || page?.stream_id !== range.stream_id || !Array.isArray(page.entries)) return;
+        if (page.entries.some(entry => completed(entry.message))) return this.changed();
+        cursor = page.next_cursor;
+      }
+    } catch { /* BlueMap still watches normal server saves. */ }
+    finally { this.watching--; }
+  }
+
+  async observe(data: Record<string, unknown>, lookup: (id: string) => Promise<unknown>) {
+    const id = data.operation_id;
+    if (data.success !== true || typeof id !== "string" || this.settled.has(id)) return;
+    if (data.quiesced === true) {
+      this.settled.add(id);
+      if (this.settled.size > 256) this.settled.delete(this.settled.values().next().value!);
+      if (data.changed_blocks !== 0) this.changed();
+      return;
+    }
+    if (this.tracking.has(id) || this.tracking.size >= 4) return;
+    this.tracking.add(id);
+    try {
+      for (let i = 0; i < 60 && !this.settled.has(id); i++) {
+        await sleep(Math.min(5000, 500 * (i + 1)));
+        if (this.settled.has(id)) return;
+        const result = await lookup(id) as Record<string, unknown> | null;
+        if (result?.success === true && result.operation_id === id && result.quiesced === true) {
+          await this.observe(result, lookup);
+          return;
+        }
+      }
+    } catch { /* an explicit status result can still resolve this job */ }
+    finally {
+      this.tracking.delete(id);
+      if (!this.settled.has(id)) this.failed = true;
+    }
+  }
+}
+
+let active: EditRefresh | undefined;
+export function refreshFor(server: string) {
+  if (process.env.MCCLAUDE_BLUEMAP_AUTOSAVE !== "1" ||
+      !server || process.env.MCCLAUDE_BLUEMAP_SERVER?.toLowerCase() !== server.toLowerCase()) return;
+  return active ??= new EditRefresh(async () => {
+    const result = await sendCommand(server, "save-all");
+    const data = result.data as { success?: boolean; output?: string[] } | null;
+    return result.ok && data?.success === true && Array.isArray(data.output)
+      && data.output.some(line => /Saved the game/.test(line));
+  });
+}
+
+export function observeEdit(server: string, data: Record<string, unknown>) {
+  void refreshFor(server)?.observe(data, async id => {
+    const result = await worldEditOperation(server, "worldedit_operation_status", id, AbortSignal.timeout(8000));
+    return result.ok ? result.data : null;
+  });
+}
+
+export function nativeEdit(command: string) {
+  return /^\/{1,2}(set|replace|generate|gen|g|move|stack|paste|cut|undo|redo|smooth|overlay|naturalize|walls|faces|line|curve|sphere|cyl|pyramid|deform|forest|flora|regen|hollow|replacenear|removenear|fill)(?:\s|$)/i.test(command.trim());
+}
+
+
+export function completed(line: string) {
+  return /(?:^|: )(?:Operation completed \([0-9,]+\)|[0-9,]+ blocks? (?:moved|changed|replaced|(?:have|has) been created|affected))\.?$/i.test(line.trim());
+}
+
+export async function nativeCommand(server: string, command: string, player?: string): ReturnType<typeof sendCommand> {
+  const result = await (player === undefined ? sendCommand(server, command) : sendCommandAs(server, player, command));
+  if (result.ok && nativeEdit(command)) void refreshFor(server)?.native(server, result.data);
+  return result;
+}
