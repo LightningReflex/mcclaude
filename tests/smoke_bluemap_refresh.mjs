@@ -46,11 +46,28 @@ assert(completed("120 blocks changed. Undo with //undo"));
 replace.close();
 assert(nativeEdit("//stack 2 east"));
 for (const suffix of ["changed. Undo with //undo","have been created."]) {
-  const stack = new EditRefresh(async()=>true,25);
+  let hints=0;
+  const stack = new EditRefresh(async()=>{hints++;return true;},10);
   for (const n of [0,1926]) {
     await stack.dispatchNative("example",async()=>({ok:true,data:{success:true,output:[`[00:43:49] [AsyncNotifyKeyedQueue - 2/INFO]: ${n} blocks ${suffix}`]}}));
-    assert.equal(stack.pending,n>0);
-    assert(!stack.recoveryRequired);
+    await sleep(40);
+    assert.equal(hints,Number(n>0));
+    assert(stack.recoveryRequired && stack.pending);
   }
   stack.close();
+}
+
+// Slow command A never finishes. B contributes an unrelated global line.
+for (const n of [0,42]) {
+  const message=`${n} blocks changed. Undo with //undo`;
+  let reads=0;
+  const delayed=new EditRefresh(async()=>true,10,async()=>{
+    reads++;
+    return {ok:true,data:{stream_id:"s",next_cursor:2,entries:[{message}]}};
+  });
+  await delayed.dispatchNative("a",async()=>({ok:true,data:{success:true,output:[],console_range:{stream_id:"s",end_cursor:1}}}));
+  await sleep(550);
+  assert.equal(reads,1);
+  assert(delayed.recoveryRequired && delayed.pending);
+  delayed.close();
 }

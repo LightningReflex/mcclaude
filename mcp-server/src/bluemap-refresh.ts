@@ -20,7 +20,7 @@ export class EditRefresh {
   private due = 0;
   private readonly settled = new Set<string>();
   private readonly tracking = new Set<string>();
-  constructor(private readonly save: () => Promise<boolean>, private readonly delay = 4000) {}
+  constructor(private readonly save: () => Promise<boolean>, private readonly delay = 4000, private readonly tail = tailConsole) {}
 
   get revision() { return this.generation; }
 
@@ -83,45 +83,42 @@ export class EditRefresh {
   }
 
   async dispatchNative<T extends {ok: boolean; data?: unknown}>(server: string, send: () => Promise<T>): Promise<T> {
+    // The global console cannot prove attribution, even with one local sender.
+    // Use messages only as save hints. Never authorize a capture from them.
+    this.nativeUnknown = true;
     const end = this.begin();
     try {
       const result = await send();
       if (result.ok) void this.native(server, result.data);
-      else this.nativeUnknown = true;
       return result;
-    } catch (error) {
-      this.nativeUnknown = true;
-      throw error;
     } finally { end(); }
   }
 
   async native(server: string, receipt: unknown) {
     const row = receipt as { success?: boolean; output?: string[]; console_range?: { stream_id: string; end_cursor: number } };
-    if (row?.success !== true) { this.nativeUnknown = true; return; }
+    if (row?.success !== true) return;
     if (Array.isArray(row.output) && row.output.some(completed)) {
       if (row.output.some(changedBlocks)) this.changed();
       return;
     }
     const range = row.console_range;
-    if (!range || this.watching >= 4) { this.nativeUnknown = true; return; }
-    let received = false;
+    if (!range || this.watching >= 4) return;
     this.watching++;
     try {
       let cursor = range.end_cursor;
       for (let n = 0; n < 15; n++) {
         await sleep(Math.min(3000, 400 * (n + 1)), undefined, { signal: this.lifetime.signal });
-        const result = await tailConsole(server, { cursor, stream_id: range.stream_id, limit: 64 }, AbortSignal.timeout(4000));
+        const result = await this.tail(server, { cursor, stream_id: range.stream_id, limit: 64 }, AbortSignal.timeout(4000));
         const page = result.data as { stream_id: string; next_cursor: number; entries: { message: string }[] };
         if (!result.ok || page?.stream_id !== range.stream_id || !Array.isArray(page.entries)) return;
         if (page.entries.some(entry => completed(entry.message))) {
-          received = true;
           if (page.entries.some(entry => changedBlocks(entry.message))) this.changed();
           return;
         }
         cursor = page.next_cursor;
       }
     } catch { /* BlueMap still watches normal server saves. */ }
-    finally { if (!received) this.nativeUnknown = true; this.watching--; }
+    finally { this.watching--; }
   }
 
   receiveStatus(data: Record<string, unknown>) {
