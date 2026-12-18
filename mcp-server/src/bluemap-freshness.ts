@@ -66,6 +66,9 @@ export async function savedView(server: string, view: View, signal: AbortSignal,
   const end = Date.now()+wait;
   do {
     signal.throwIfAborted();
+    if (refreshFor(server)?.recoveryRequired) {
+      throw new ViewError("bluemap_reconciliation_required", "Rejected replay or tracking capacity exceeded. Resolve original requests if possible. Otherwise verify all writes stopped, save and wait for BlueMap, then reconnect this MCP process.");
+    }
     if (refreshFor(server)?.unresolved) {
       throw new ViewError("bluemap_edit_unconfirmed", "A write reply was lost. Reconcile it with the original arguments and idempotency key before capture.");
     }

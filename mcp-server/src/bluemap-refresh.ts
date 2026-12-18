@@ -8,7 +8,7 @@ export class EditRefresh {
   private running = false;
   private failed = false;
   private readonly lifetime = new AbortController();
-  private readonly lost = new Set<string>();
+  private readonly lost = new Map<string, boolean>();
   private overflow = false;
   private readonly uncertain = new Set<string>();
   private retries = 0;
@@ -35,13 +35,16 @@ export class EditRefresh {
     const end = this.begin();
     return (outcome: "lost" | "admitted" | "rejected") => {
       if (outcome === "admitted") this.lost.delete(key);
-      if (outcome === "lost") {
-        if (this.lost.size < 256) this.lost.add(key);
+      if (outcome === "lost" && !this.lost.has(key)) {
+        if (this.lost.size < 1024) this.lost.set(key, false);
         else this.overflow = true;
       }
+      if (outcome === "rejected" && this.lost.has(key)) this.lost.set(key, true);
       end();
     };
   }
+
+  get recoveryRequired() { return this.overflow || [...this.lost.values()].includes(true); }
 
   get unresolved() { return this.overflow || this.lost.size > 0; }
 
@@ -124,7 +127,7 @@ export class EditRefresh {
     }
     if (this.tracking.has(id)) return;
     if (this.tracking.size >= 4) {
-      if (this.uncertain.size < 256) this.uncertain.add(id);
+      if (this.uncertain.has(id) || this.uncertain.size < 1024) this.uncertain.add(id);
       else this.overflow = true;
       return;
     }
@@ -143,7 +146,7 @@ export class EditRefresh {
     finally {
       this.tracking.delete(id);
       if (!this.settled.has(id)) {
-        if (this.uncertain.size < 256) this.uncertain.add(id);
+        if (this.uncertain.has(id) || this.uncertain.size < 1024) this.uncertain.add(id);
         else this.overflow = true;
       }
     }
