@@ -44,3 +44,13 @@ await replace.native("example",{success:true,output:["[17:56:19 INFO] []: 15 blo
 assert(replace.pending);
 assert(completed("120 blocks changed. Undo with //undo"));
 replace.close();
+assert(nativeEdit("//stack 2 east"));
+for (const suffix of ["changed. Undo with //undo","have been created."]) {
+  const stack = new EditRefresh(async()=>true,25);
+  for (const n of [0,1926]) {
+    await stack.dispatchNative("example",async()=>({ok:true,data:{success:true,output:[`[00:43:49] [AsyncNotifyKeyedQueue - 2/INFO]: ${n} blocks ${suffix}`]}}));
+    assert.equal(stack.pending,n>0);
+    assert(!stack.recoveryRequired);
+  }
+  stack.close();
+}
