@@ -28,6 +28,7 @@ import {
 import type { OperationRpc, PlanRpc } from "./operation-identity.js";
 import { worldEditAnalysis, worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
 import { captureInput, privateViewVerified, renderView, resolvedView, withPrivateRenderer } from "./bluemap-renderer.js";
+import { savedView } from "./bluemap-freshness.js";
 import { nativeCommand, observeEdit } from "./bluemap-refresh.js";
 import { ViewError } from "./bluemap-provider.js";
 
@@ -559,11 +560,11 @@ server.tool(
 
 server.tool(
   "capture_world_view",
-  "Capture a PNG from the optional private BlueMap 5.31 webapp. Set a world and camera or frame retained changes you own. Map freshness is unknown.",
+  "Capture a PNG from the optional private BlueMap 5.31 webapp. Set a world and camera or frame retained changes you own. On paired local maps wait for saved focus or operation chunks to be processed. Other maps have unknown freshness.",
   { server: editServer, ...captureInput },
   async ({ server, ...input }, { signal }) => {
     try {
-      const deadline = AbortSignal.any([signal, viewLifetime.signal, AbortSignal.timeout(24_000)]);
+      const deadline = AbortSignal.any([signal, viewLifetime.signal, AbortSignal.timeout(39_000)]);
       const id = server.toLowerCase();
       const response = await worldEditOperation(id, "capture_world_view", input, deadline);
       const data = typeof response.data === "object" && response.data !== null
@@ -576,6 +577,7 @@ server.tool(
       if (!resolved.success || resolved.data.width !== input.width || resolved.data.height !== input.height) {
         return featureError("bluemap_view_unverified", "The server did not return a verified view.");
       }
+      const before = await savedView(id, resolved.data, deadline, 15000);
       const { image, coverage, capturedAt } = await renderView(id, resolved.data, deadline);
       // Recheck the authority after rendering. A reload, disabled API or consumed history can invalidate an in-flight view.
       const confirmation = await worldEditOperation(id, "capture_world_view", input, deadline);
@@ -584,12 +586,21 @@ server.tool(
         return featureError("bluemap_view_stale", "The server, map or retained view changed during capture.");
       }
       deadline.throwIfAborted();
+      const after = await savedView(id, resolved.data, deadline, 0);
+      if (before?.stamps !== after?.stamps) {
+        return featureError("bluemap_view_stale", "Saved chunks changed during capture. Retry after rendering.");
+      }
       privateViewVerified(id);
       const meta = {
         success: true, world_id: resolved.data.world_id, world_name: resolved.data.world_name,
         map_id: resolved.data.map_id, camera: resolved.data.camera, coverage, captured_at: capturedAt,
         width: resolved.data.width, height: resolved.data.height,
-        freshness: { status: "unknown", includes_referenced_edit: null,
+        freshness: after ? {
+          status: "saved_region_checked", includes_referenced_edit: null,
+          scope: resolved.data.framed_change_bounds ? "operation_bounds" : "focus_chunk",
+          chunks: after.count, latest_save_s: after.newest, earliest_region_completion_s: after.oldest,
+          detail: "BlueMap processed each checked region after its checked chunk saves. Unsaved blocks, specific edits, distant terrain and pixel visibility are unverified.",
+        } : { status: "unknown", includes_referenced_edit: null,
           detail: "BlueMap updates its tiles separately. This image does not verify the current world or a particular edit." },
       };
       return { content: [{ type: "image" as const, data: image, mimeType: "image/png" }, ...textResult(meta).content],
