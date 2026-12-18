@@ -39,3 +39,20 @@ try {
   assert.throws(()=>regionTime(gzipSync(Buffer.alloc(16413)),0,0));
   assert.throws(()=>regionTime(gzipSync(Buffer.alloc(16412)),0,0));
 } finally { rmSync(root,{recursive:true,force:true}); }
+import {refreshFor} from "../mcp-server/dist/bluemap-refresh.js";
+process.env.MCCLAUDE_BLUEMAP_AUTOSAVE="1";
+const guard=refreshFor("a");
+const lost=guard.submission("execute:a");
+lost("lost");
+guard.submission("execute:b")("admitted");
+guard.submission("execute:a")("rejected");
+await assert.rejects(savedView("a",{world_id:"world-id",map_id:"world"},new AbortController().signal,0),{code:"bluemap_edit_unconfirmed"});
+const replay=guard.submission("execute:a");
+const response={success:true,operation_id:"confirmed",quiesced:false};
+const pending=guard.observe(response,async()=>({...response,quiesced:true,changed_blocks:1}));
+replay("admitted");
+assert(!guard.unresolved);
+assert(guard.pending);
+await pending;
+assert(guard.pending);
+guard.close();

@@ -8,6 +8,8 @@ export class EditRefresh {
   private running = false;
   private failed = false;
   private readonly lifetime = new AbortController();
+  private readonly lost = new Set<string>();
+  private overflow = false;
   private readonly uncertain = new Set<string>();
   private retries = 0;
   private submitting = 0;
@@ -27,12 +29,28 @@ export class EditRefresh {
     return () => { this.submitting--; };
   }
 
+  // Only a signed replay of the same request can resolve a missing admission.
+  // Never replay it here: admission belongs to the caller.
+  submission(key: string) {
+    const end = this.begin();
+    return (outcome: "lost" | "admitted" | "rejected") => {
+      if (outcome === "admitted") this.lost.delete(key);
+      if (outcome === "lost") {
+        if (this.lost.size < 256) this.lost.add(key);
+        else this.overflow = true;
+      }
+      end();
+    };
+  }
+
+  get unresolved() { return this.overflow || this.lost.size > 0; }
+
   close() {
     this.lifetime.abort();
     clearTimeout(this.timer);
   }
 
-  get pending() { return this.submitting > 0 || this.uncertain.size > 0 || this.watching > 0 || this.running || this.failed || !!this.timer || this.tracking.size > 0; }
+  get pending() { return this.unresolved || this.submitting > 0 || this.uncertain.size > 0 || this.watching > 0 || this.running || this.failed || !!this.timer || this.tracking.size > 0; }
 
   changed() {
     if (this.lifetime.signal.aborted) return;
@@ -98,7 +116,12 @@ export class EditRefresh {
       if (data.changed_blocks !== 0) this.changed();
       return;
     }
-    if (this.tracking.has(id) || this.tracking.size >= 4) return;
+    if (this.tracking.has(id)) return;
+    if (this.tracking.size >= 4) {
+      if (this.uncertain.size < 256) this.uncertain.add(id);
+      else this.overflow = true;
+      return;
+    }
     this.tracking.add(id);
     try {
       for (let i = 0; i < 60 && !this.settled.has(id); i++) {
@@ -113,7 +136,10 @@ export class EditRefresh {
     } catch { /* an explicit status result can still resolve this job */ }
     finally {
       this.tracking.delete(id);
-      if (!this.settled.has(id) && this.uncertain.size < 256) this.uncertain.add(id);
+      if (!this.settled.has(id)) {
+        if (this.uncertain.size < 256) this.uncertain.add(id);
+        else this.overflow = true;
+      }
     }
   }
 }

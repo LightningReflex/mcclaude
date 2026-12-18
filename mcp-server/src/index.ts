@@ -81,11 +81,18 @@ async function handleWorldEditOperation(server: string, type: OperationRpc | Pla
                                         input: string | Record<string, unknown>,
                                         signal: AbortSignal) {
   const write = ["worldedit_execute_plan", "worldedit_undo_operation", "worldedit_redo_operation"].includes(type);
-  const end = write ? refreshFor(server)?.begin() : undefined;
+  const end = write ? refreshFor(server)?.submission(JSON.stringify([type,input])) : undefined;
+  let outcome: "lost" | "admitted" | "rejected" = "lost";
   try {
     const res = await worldEditOperation(server, type, input, signal);
     if (res.ok && res.data && typeof res.data === "object") {
-      if (write) observeEdit(server, res.data as Record<string, unknown>);
+      if (write) {
+        const response = res.data as Record<string, unknown>;
+        if (response.success === true && typeof response.operation_id === "string") {
+          observeEdit(server, response);
+          outcome = "admitted";
+        } else if (response.success === false) outcome = "rejected";
+      }
       else if (type === "worldedit_operation_status" || type === "worldedit_cancel_operation") {
         refreshFor(server)?.receiveStatus(res.data as Record<string, unknown>);
       }
@@ -99,7 +106,7 @@ async function handleWorldEditOperation(server: string, type: OperationRpc | Pla
     }
   } catch {
     // Transport loss does not tell us whether the server handled a cancellation request.
-  } finally { end?.(); }
+  } finally { end?.(outcome); }
   return featureError("worldedit_operation_request_unconfirmed",
     "The response could not be verified. Retry a start with identical parameters and the same idempotency key.");
 }
@@ -581,8 +588,8 @@ server.tool(
       if (!resolved.success || resolved.data.width !== input.width || resolved.data.height !== input.height) {
         return featureError("bluemap_view_unverified", "The server did not return a verified view.");
       }
-      const before = await savedView(id, resolved.data, deadline, 15000);
       const generation = refreshFor(id)?.revision;
+      const before = await savedView(id, resolved.data, deadline, 15000);
       const { image, coverage, capturedAt } = await renderView(id, resolved.data, deadline);
       // Recheck the authority after rendering. A reload, disabled API or consumed history can invalidate an in-flight view.
       const confirmation = await worldEditOperation(id, "capture_world_view", input, deadline);

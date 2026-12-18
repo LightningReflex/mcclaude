@@ -66,6 +66,9 @@ export async function savedView(server: string, view: View, signal: AbortSignal,
   const end = Date.now()+wait;
   do {
     signal.throwIfAborted();
+    if (refreshFor(server)?.unresolved) {
+      throw new ViewError("bluemap_edit_unconfirmed", "A write reply was lost. Reconcile it with the original arguments and idempotency key before capture.");
+    }
     try {
       if (!isAbsolute(root)) throw Error();
       const state = snapshot(root,view);
