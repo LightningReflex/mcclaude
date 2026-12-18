@@ -29,7 +29,7 @@ import type { OperationRpc, PlanRpc } from "./operation-identity.js";
 import { worldEditAnalysis, worldEditSeed, worldEditSteps } from "./worldedit-schemas.js";
 import { captureInput, privateViewVerified, renderView, resolvedView, withPrivateRenderer } from "./bluemap-renderer.js";
 import { savedView } from "./bluemap-freshness.js";
-import { nativeCommand, observeEdit } from "./bluemap-refresh.js";
+import { nativeCommand, observeEdit, closeRefresh, refreshFor } from "./bluemap-refresh.js";
 import { ViewError } from "./bluemap-provider.js";
 
 const viewLifetime = new AbortController();
@@ -80,11 +80,15 @@ function responseFrameError(data: unknown) {
 async function handleWorldEditOperation(server: string, type: OperationRpc | PlanRpc,
                                         input: string | Record<string, unknown>,
                                         signal: AbortSignal) {
+  const write = ["worldedit_execute_plan", "worldedit_undo_operation", "worldedit_redo_operation"].includes(type);
+  const end = write ? refreshFor(server)?.begin() : undefined;
   try {
     const res = await worldEditOperation(server, type, input, signal);
-    if (res.ok && res.data && typeof res.data === "object" &&
-        ["worldedit_execute_plan", "worldedit_undo_operation", "worldedit_redo_operation"].includes(type)) {
-      observeEdit(server, res.data as Record<string, unknown>);
+    if (res.ok && res.data && typeof res.data === "object") {
+      if (write) observeEdit(server, res.data as Record<string, unknown>);
+      else if (type === "worldedit_operation_status" || type === "worldedit_cancel_operation") {
+        refreshFor(server)?.receiveStatus(res.data as Record<string, unknown>);
+      }
     }
     if (res.ok && typeof res.data === "object" && res.data !== null && "success" in res.data) {
       return structuredResult(res.data as Record<string, unknown>);
@@ -95,7 +99,7 @@ async function handleWorldEditOperation(server: string, type: OperationRpc | Pla
     }
   } catch {
     // Transport loss does not tell us whether the server handled a cancellation request.
-  }
+  } finally { end?.(); }
   return featureError("worldedit_operation_request_unconfirmed",
     "The response could not be verified. Retry a start with identical parameters and the same idempotency key.");
 }
@@ -578,6 +582,7 @@ server.tool(
         return featureError("bluemap_view_unverified", "The server did not return a verified view.");
       }
       const before = await savedView(id, resolved.data, deadline, 15000);
+      const generation = refreshFor(id)?.revision;
       const { image, coverage, capturedAt } = await renderView(id, resolved.data, deadline);
       // Recheck the authority after rendering. A reload, disabled API or consumed history can invalidate an in-flight view.
       const confirmation = await worldEditOperation(id, "capture_world_view", input, deadline);
@@ -587,7 +592,7 @@ server.tool(
       }
       deadline.throwIfAborted();
       const after = await savedView(id, resolved.data, deadline, 0);
-      if (before?.stamps !== after?.stamps) {
+      if (before?.stamps !== after?.stamps || generation !== refreshFor(id)?.revision) {
         return featureError("bluemap_view_stale", "Saved chunks changed during capture. Retry after rendering.");
       }
       privateViewVerified(id);
@@ -710,6 +715,7 @@ async function main() {
     process.stdin.off("end", closeInput);
     process.stdin.off("close", closeInput);
     viewLifetime.abort();
+    closeRefresh();
     const cleanupGui = closeGuiObservers();
     void Promise.all([server.close(), cleanupGui]).catch(error => {
       console.error("[mcclaude-mcp] Failed to close MCP transport:", error);

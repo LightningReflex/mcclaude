@@ -169,9 +169,10 @@ export function waitForConsole(
 
 export async function sendCommand(
   server: string,
-  command: string
+  command: string,
+  signal?: AbortSignal
 ): Promise<ApiResponse> {
-  return rpc(server, { type: "command", data: { command } });
+  return rpc(server, { type: "command", data: { command } }, signal);
 }
 
 export async function sendCommandAs(
