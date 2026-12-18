@@ -81,7 +81,10 @@ export class EditRefresh {
   async native(server: string, receipt: unknown) {
     const row = receipt as { success?: boolean; output?: string[]; console_range?: { stream_id: string; end_cursor: number } };
     if (!row?.success) return;
-    if (row.output?.some(completed)) return this.changed();
+    if (Array.isArray(row.output) && row.output.some(completed)) {
+      if (row.output.some(changedBlocks)) this.changed();
+      return;
+    }
     const range = row.console_range;
     if (!range || this.watching >= 4) return;
     this.watching++;
@@ -92,7 +95,10 @@ export class EditRefresh {
         const result = await tailConsole(server, { cursor, stream_id: range.stream_id, limit: 64 }, AbortSignal.timeout(4000));
         const page = result.data as { stream_id: string; next_cursor: number; entries: { message: string }[] };
         if (!result.ok || page?.stream_id !== range.stream_id || !Array.isArray(page.entries)) return;
-        if (page.entries.some(entry => completed(entry.message))) return this.changed();
+        if (page.entries.some(entry => completed(entry.message))) {
+          if (page.entries.some(entry => changedBlocks(entry.message))) this.changed();
+          return;
+        }
         cursor = page.next_cursor;
       }
     } catch { /* BlueMap still watches normal server saves. */ }
@@ -169,8 +175,15 @@ export function nativeEdit(command: string) {
 }
 
 
+const receipt = /(?:^|: )(?:Operation completed \(([0-9,]+)\)|([0-9,]+) blocks? (?:moved|changed|replaced|(?:have|has) been (?:created|replaced)|affected))\.?(?: Undo with \/\/undo)?$/i;
+
 export function completed(line: string) {
-  return /(?:^|: )(?:Operation completed \([0-9,]+\)|[0-9,]+ blocks? (?:moved|changed|replaced|(?:have|has) been created|affected))\.?$/i.test(line.trim());
+  return typeof line === "string" && receipt.test(line.trim());
+}
+
+function changedBlocks(line: string) {
+  const match = typeof line === "string" ? receipt.exec(line.trim()) : null;
+  return !!match && /[1-9]/.test(match[1] ?? match[2]);
 }
 
 export async function nativeCommand(server: string, command: string, player?: string): ReturnType<typeof sendCommand> {
