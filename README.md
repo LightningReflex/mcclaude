@@ -433,47 +433,35 @@ For isolated tests or disposable profiles, set `MCCLAUDE_CONFIG_DIR` to a separa
 
 ## Architecture
 
-```
-                              +--------------------------+
-Claude Code / Codex --stdio-> |     MCP Server (TS)      |
-                              |  read_console,           |
-                              |  send_command,           |
-                              |  skript_eval, etc.       |
-                              +------------+-------------+
-                                           | HTTPS (encrypted RPC)
-                                           v
-                              +--------------------------+
-User Client (Python)          |   Intermediate Server    |
-mounts files as a   --HTTPS-> |        (Node.js)         |
-Windows drive (M:\)           |  Blind encrypted relay   |
-                              +------------+-------------+
-                                           | WebSocket
-                                           v
-                              +--------------------------+
-                              |    Minecraft Plugin      |
-                              |  (Paper 1.21+, Java 21)  |
-                              +--------------------------+
+```text
+MCP server      --- HTTPS ---> Relay <--- WSS --- Paper plugin
+                                 ^
+Windows client  --- HTTPS -------+
 ```
 
-Everything between the user client / MCP server and the Minecraft plugin is end-to-end encrypted with AES-256-GCM. The intermediate server only sees opaque encrypted blobs and a SHA-256 token hash, so it cannot decrypt any traffic.
+Claude Code or Codex starts the MCP server on your computer. The Windows client handles file requests for the mounted drive. The Paper plugin opens the connection to the relay, so you can keep the Minecraft console off the public internet.
 
 ## Components
 
 | Folder | Language | Role |
 |--------|----------|------|
 | `minecraft-plugin/` | Java 21 (Paper 1.21+) | Plugin that runs on the MC server. Captures console, executes commands, serves files, evaluates Skript |
-| `intermediate-server/` | TypeScript / Node.js | Stateless blind relay. Routes encrypted RPC requests between clients and plugins |
+| `intermediate-server/` | TypeScript / Node.js | Routes encrypted requests and replies between clients and plugins |
 | `mcp-server/` | TypeScript / Node.js | MCP server that exposes tools to Claude Code and Codex over stdio |
 | `user-client/` | Python (Textual TUI) | Setup dashboard, headless CLI and daemon, and WebDAV provider for the Windows drive |
 | `build.py` | Python | Bundles everything into a single portable `dist/mcclaude.py` |
 
 ## Security model
 
-- The user types a token once; the client stores it in `%APPDATA%/mcclaude/config.json`
-- Clients send `SHA-256(token)` as `X-Token-Hash` to authenticate with the relay, so the raw token never leaves the user's machine
-- The daemon binds its control socket to loopback and authenticates each request using a separate per-instance credential in private local state. WebDAV also binds to loopback and uses a private, randomly named share for the Windows drive.
-- The encryption key is derived from `SHA-256(token)`. The Minecraft plugin holds the same token in its config, so both sides can encrypt/decrypt
-- The intermediate server stores nothing. It routes opaque encrypted blobs by token hash
+McClaude uses one server token. The relay uses its SHA-256 hash to match clients with servers. The clients and plugin derive a separate key from the original token with HKDF-SHA-256 and use AES-256-GCM to encrypt commands, file contents and replies.
+
+The relay can see the identifier, server names, connection status and traffic sizes. The identifier alone can’t decrypt the new messages. Use a randomly generated token, keep it and its hash private, and use HTTPS and WSS for remote connections.
+
+**Upgrading an existing server?** Update the plugin, MCP server and Windows client together. Restart the Minecraft server and any connected agents, then remount the drive. The server ID stays the same if you keep the same name and token. Older clients can still list servers but can’t read or send commands with the new plugin. There’s no fallback to the old key.
+
+The RPC key uses the UTF-8 token as input, no salt, the context `mcclaude/rpc/aes-256-gcm/v2` and 32 output bytes. The encrypted frame still contains a 12-byte IV, ciphertext and a 16-byte authentication tag. This change only protects new traffic.
+
+On Windows the client stores settings in `%APPDATA%\mcclaude\config.json`. The daemon control socket and WebDAV share bind to loopback. The daemon authenticates local control requests with a separate per-instance credential.
 
 ## Development
 
