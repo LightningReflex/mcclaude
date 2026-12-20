@@ -1150,6 +1150,12 @@ class WindowsInstallTests(unittest.TestCase):
                  "env": {"MCCLAUDE_URL": config["api_url"], "MCCLAUDE_TOKEN": config["token"]}}
         def write_entry(value):
             codex.write_text(tomlkit.dumps({"mcp_servers": {"mcclaude": value}}), encoding="utf-8")
+        # setUp simulates win32 on other hosts. Use a real local temp file there
+        # without asking the simulated platform for Windows-only ACL modules.
+        if os.name != "nt":
+            temp = patch.object(installer, "_private_json_temp", side_effect=lambda parent: tempfile.mkstemp(dir=parent))
+            temp.start()
+            self.addCleanup(temp.stop)
         with patch.object(installer, "CONFIG_DIR", wi.CONFIG_DIR), \
              patch.object(installer, "private_directory", side_effect=lambda path: path.mkdir(parents=True, exist_ok=True)), \
              patch.object(installer, "write_private_json", side_effect=lambda path, data: wi._atomic_text(path, json.dumps(data))), \
