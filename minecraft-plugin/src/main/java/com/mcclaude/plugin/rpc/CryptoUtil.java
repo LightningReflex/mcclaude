@@ -1,17 +1,18 @@
 package com.mcclaude.plugin.rpc;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Base64;
 
 /**
  * AES-256-GCM encryption/decryption for McClaude E2E encryption.
  * <p>
- * Key is derived from SHA-256(token).
+ * RPC keys use HKDF-SHA-256 on the original UTF-8 token, separate from the relay identifier.
  * Format: Base64(IV[12] + ciphertext + tag[16])
  * <p>
  * Compatible with the Python implementation in the user client.
@@ -30,10 +31,16 @@ public class CryptoUtil {
 
     private static byte[] deriveKey(String token) {
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return digest.digest(token.getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            throw new RuntimeException("SHA-256 not available", e);
+            // RFC 5869 with no salt and exactly one 32-byte output block (Java 21).
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(new byte[mac.getMacLength()], "HmacSHA256"));
+            byte[] prk = mac.doFinal(token.getBytes(StandardCharsets.UTF_8));
+            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            mac.update("mcclaude/rpc/aes-256-gcm/v2".getBytes(StandardCharsets.US_ASCII));
+            mac.update((byte) 1);
+            return mac.doFinal();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Cannot derive the McClaude RPC key", e);
         }
     }
 

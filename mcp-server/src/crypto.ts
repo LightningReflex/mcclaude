@@ -1,10 +1,12 @@
-import { createHash, createCipheriv, createDecipheriv, randomBytes } from "crypto";
+import { hkdfSync, createCipheriv, createDecipheriv, randomBytes } from "crypto";
 
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 
 function deriveKey(token: string): Buffer {
-  return createHash("sha256").update(token).digest();
+  // The relay sees SHA-256(token). Derive the RPC key from the original token instead.
+  return Buffer.from(hkdfSync("sha256", Buffer.from(token, "utf8"), Buffer.alloc(0),
+    "mcclaude/rpc/aes-256-gcm/v2", 32));
 }
 
 export function encryptRaw(token: string, plaintext: Buffer): Buffer {
