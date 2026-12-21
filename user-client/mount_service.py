@@ -1,8 +1,9 @@
-"""Own the WebDAV listener and the Windows mapping for one daemon."""
+"""Own the WebDAV listener and the native mapping for one daemon."""
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from requests.adapters import HTTPAdapter
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from api import McclaudeAPI
-from config import ConfigError, load_config, write_private_json
+from config import CONFIG_DIR, ConfigError, load_config, write_private_json
 from drive import DAV_PORT, McclaudeDAVProvider
 
 
@@ -37,6 +38,29 @@ EXPLORER_LABEL_WAIT = 0.15
 LEGACY_MAPPING_VERSION = 1
 FRIENDLY_MAPPING_VERSION = 2
 FRIENDLY_DAV_LEAF = "McClaude"
+POSIX_MAPPING_VERSION = 3
+MOUNT_PLATFORMS = ("win32", "linux", "darwin")
+
+
+def _drive_label(drive: str) -> str:
+    return drive if drive.startswith("/") else f"{drive}:"
+
+
+def _valid_folder(folder: str) -> bool:
+    return (isinstance(folder, str) and folder.startswith("/") and not folder.startswith("//")
+            and folder != "/" and ".." not in Path(folder).parts and str(Path(folder)) == folder
+            and not any(ord(ch) < 32 for ch in folder) and len(os.fsencode(folder)) <= 1024)
+
+
+def mount_folder(raw: str) -> str:
+    if isinstance(raw, str) and raw.startswith("~/"):
+        raw = str(Path(raw).expanduser())
+    if not _valid_folder(raw):
+        raise DaemonError("invalid_config", "Set mount_path to an absolute folder or a path under ~/.")
+    path = Path(raw)
+    if path == Path.home() or path in CONFIG_DIR.parents or path == CONFIG_DIR or CONFIG_DIR in path.parents:
+        raise DaemonError("invalid_config", "Choose a separate folder outside McClaude's configuration directory.")
+    return raw
 
 
 def explorer_mount_point_key(target: str) -> str:
@@ -79,11 +103,15 @@ def saved_mount_settings() -> MountConfig:
         raise DaemonError("config_required", "Run McClaude setup and save a valid relay URL and token.") from None
     drive = cfg.get("drive_letter", "M")
     port = cfg.get("dav_port", DAV_PORT)
-    if not isinstance(drive, str) or not re.fullmatch(r"[A-Za-z]:?", drive):
+    if sys.platform in ("darwin", "linux"):
+        drive = mount_folder(cfg.get("mount_path", "~/McClaude"))
+    elif not isinstance(drive, str) or not re.fullmatch(r"[A-Za-z]:?", drive):
         raise DaemonError("invalid_config", "Set drive_letter to a Windows drive letter in McClaude config.")
+    else:
+        drive = drive[0].upper()
     if type(port) is not int or not 1 <= port <= 65535:
         raise DaemonError("invalid_config", "Set dav_port to an integer from 1 to 65535 in McClaude config.")
-    return MountConfig(drive[0].upper(), port, url.rstrip("/"), token)
+    return MountConfig(drive, port, url.rstrip("/"), token)
 
 
 def windows_logon() -> str:
@@ -109,7 +137,7 @@ class Mapping:
     @property
     def dav_path(self) -> str:
         root = f"/{self.share}"
-        if self.version == FRIENDLY_MAPPING_VERSION:
+        if self.version in (FRIENDLY_MAPPING_VERSION, POSIX_MAPPING_VERSION):
             return f"{root}/{FRIENDLY_DAV_LEAF}"
         return root
 
@@ -126,14 +154,44 @@ class Mapping:
         return target.rstrip("\\").casefold() in {self.remote.casefold(), self.explorer_remote.casefold()}
 
 
+def _cache_profile(settings: MountConfig) -> str:
+    # Separate pending writes belonging to different remote accounts.
+    return hashlib.sha256(json.dumps(["mcclaude/vfs", settings.url, settings.token]).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class PosixMapping(Mapping):
+    profile: str = field(default="", repr=False)
+
+    @property
+    def device(self) -> str:
+        # The mount table is public. Do not put the WebDAV share name there.
+        return "mcclaude-" + hashlib.sha256(self.share.encode()).hexdigest()[:32]
+
+    def matches(self, target: str) -> bool:
+        return target == self.device
+
+    def same_settings(self, settings: MountConfig) -> bool:
+        return (self.drive, self.port, self.profile) == (settings.drive, settings.port, _cache_profile(settings))
+
+
 def read_mapping(journal: Path) -> Mapping | None:
     try:
         data = json.loads(journal.read_text(encoding="utf-8"))
-        mapping = Mapping(**data)
-        if (re.fullmatch(r"[A-Z]", mapping.drive) and type(mapping.port) is int
-                and 1 <= mapping.port <= 65535 and re.fullmatch(r"mc-[0-9a-f]{32}", mapping.share)
-                and type(mapping.version) is int
-                and ("version" not in data or mapping.version == FRIENDLY_MAPPING_VERSION)):
+        if not isinstance(data, dict):
+            raise ValueError
+        posix = data.get("version") == POSIX_MAPPING_VERSION
+        mapping = PosixMapping(**data) if posix else Mapping(**data)
+        if (type(mapping.port) is not int or not 1 <= mapping.port <= 65535
+                or not re.fullmatch(r"mc-[0-9a-f]{32}", mapping.share)
+                or type(mapping.version) is not int):
+            raise ValueError
+        if posix:
+            if (sys.platform in ("linux", "darwin") and _valid_folder(mapping.drive)
+                    and re.fullmatch(r"[0-9a-f]{64}", mapping.profile)):
+                return mapping
+        elif (re.fullmatch(r"[A-Z]", mapping.drive)
+              and ("version" not in data or mapping.version == FRIENDLY_MAPPING_VERSION)):
             return mapping
     except FileNotFoundError:
         return None
@@ -339,6 +397,9 @@ class MountService:
         self.pending = runtime / f"pending-mapping-{logon}.json"
         self.probe_entry = probe_entry or Path(__file__).with_name("cli.py")
         self.native = WindowsDrive() if sys.platform == "win32" else None
+        if sys.platform in ("linux", "darwin"):
+            from posix_mount import PosixDrive
+            self.native = PosixDrive(runtime)
         self._label_lock = threading.Lock()
         self._label_done = threading.Event()
         self._label_done.set()
@@ -363,7 +424,7 @@ class MountService:
 
     def label_status(self, result: dict, *, committed: Mapping | None = None) -> dict:
         """Join or start the current Windows label probe outside the drive-operation lock."""
-        if self.native is None or result["mount"] not in {"mounted", "config_changed", "orphaned"}:
+        if not hasattr(self.native, "set_label") or result["mount"] not in {"mounted", "config_changed", "orphaned"}:
             return result
         with self._label_lock:
             if self._label_done.is_set():
@@ -436,16 +497,18 @@ class MountService:
         return current if pending in (None, current) else None
 
     def status(self, same_logon: bool) -> dict:
-        result = {"configured": False, "drive": "M:", "dav_port": None, "mount": "unmounted", "relay": "unchecked"}
+        default = str(Path.home() / "McClaude") if sys.platform in ("darwin", "linux") else "M:"
+        result = {"configured": False, "drive": default, "dav_port": None, "mount": "unmounted", "relay": "unchecked"}
         saved = None
         try:
             saved = saved_mount_settings()
         except ConfigError as exc:
             result["config_error"] = {"code": exc.code, "message": str(exc)}
-        except DaemonError:
-            pass
+        except DaemonError as exc:
+            if exc.code == "invalid_config" and sys.platform in ("linux", "darwin"):
+                result["config_error"] = {"code": exc.code, "message": str(exc)}
         if saved:
-            result.update(configured=True, drive=f"{saved.drive}:")
+            result.update(configured=True, drive=_drive_label(saved.drive))
         if self.native is None:
             return {**result, "mount": "unsupported"}
         if not same_logon:
@@ -461,7 +524,9 @@ class MountService:
             return {**result, "mount": "recovery_required", "pending_mapping_version": pending.version}
         if mapping is None:
             return {**result, "mount": "draining" if self.draining() else "unmounted"}
-        result.update(drive=f"{mapping.drive}:", dav_port=mapping.port)
+        result.update(drive=_drive_label(mapping.drive), dav_port=mapping.port)
+        if isinstance(mapping, PosixMapping) and (saved is None or not mapping.same_settings(saved)):
+            result["unmount_first"] = True
         try:
             target = self.native.target(mapping.drive)
         except Exception:
@@ -470,7 +535,8 @@ class MountService:
             return {**result, "mount": "mapping_lost"}
         if not mapping.matches(target):
             return {**result, "mount": "drive_conflict"}
-        if not self.server or not self.thread.is_alive():
+        if (not self.server or not self.thread.is_alive()
+                or (isinstance(mapping, PosixMapping) and not self.native.running())):
             return {**result, "mount": "orphaned"}
         check = self.active_relay
         if check:
@@ -514,7 +580,7 @@ class MountService:
 
     def mount(self) -> Mapping:
         if self.native is None:
-            raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
+            raise DaemonError("unsupported_platform", "Mounting is available on Windows, Linux and macOS.")
         if self.draining():
             raise DaemonError("webdav_draining", "WebDAV is finishing previous requests. Retry once it has drained.", state=self.status(True))
         settings = saved_mount_settings()
@@ -524,6 +590,9 @@ class MountService:
             if pending != previous:
                 raise DaemonError("mount_recovery_required", "Resolve the previous mapping transaction with unmount or stop.")
             self.pending.unlink(missing_ok=True)
+
+        if isinstance(previous, PosixMapping) and not previous.same_settings(settings):
+            raise DaemonError("mount_recovery_required", "Unmount the previous folder before changing mount settings.")
 
         if (previous and previous.version == LEGACY_MAPPING_VERSION
                 and not (self.server and self.thread.is_alive())
@@ -535,9 +604,14 @@ class MountService:
         target = self.native.target(settings.drive)
         owned = bool(previous and previous.drive == settings.drive and previous.matches(target))
         if target and not owned:
-            raise DaemonError("drive_conflict", f"{settings.drive}: is already in use. Choose another drive letter.")
+            raise DaemonError("drive_conflict", f"{_drive_label(settings.drive)} is already in use. Choose another mount location.")
         readiness = self._require_relay(settings)
-        if (previous and previous.version == FRIENDLY_MAPPING_VERSION
+        if isinstance(previous, PosixMapping) and (not owned or not self.native.running()):
+            # A matching mount table entry alone may be a dead FUSE connection.
+            # Retire an orphan, wait for its lease, then create a fresh child.
+            self._remove_mapping(previous)
+            owned = False
+        if (previous and previous.version in (FRIENDLY_MAPPING_VERSION, POSIX_MAPPING_VERSION)
                 and (previous.drive, previous.port) == (settings.drive, settings.port)):
             self._resume_mapping(previous, settings, readiness, owned)
             return previous
@@ -563,7 +637,11 @@ class MountService:
         self.active_relay = readiness
 
     def _replace_mapping(self, previous: Mapping | None, settings: MountConfig, readiness: RelayCheck) -> Mapping:
-        mapping = Mapping(settings.drive, settings.port, "mc-" + secrets.token_hex(16), FRIENDLY_MAPPING_VERSION)
+        share = "mc-" + secrets.token_hex(16)
+        if settings.drive.startswith("/"):
+            mapping = PosixMapping(settings.drive, settings.port, share, POSIX_MAPPING_VERSION, _cache_profile(settings))
+        else:
+            mapping = Mapping(settings.drive, settings.port, share, FRIENDLY_MAPPING_VERSION)
         app = self._dav_app(mapping, settings)
         old_server = self.server
         old_app = old_server.wsgi_app if old_server else None
@@ -629,13 +707,15 @@ class MountService:
     def _map_drive(self, mapping: Mapping) -> None:
         self.native.mount(mapping)
         if not mapping.matches(self.native.target(mapping.drive)):
-            raise DaemonError("mapping_unknown", f"Windows could not verify the new {mapping.drive}: mapping.")
+            raise DaemonError("mapping_unknown", f"Could not verify the mapping at {_drive_label(mapping.drive)}.")
 
     def _remove_mapping(self, mapping: Mapping) -> None:
         if mapping.matches(self.native.target(mapping.drive)):
             self.native.unmount(mapping)
             if mapping.matches(self.native.target(mapping.drive)):
-                raise DaemonError("unmount_failed", f"Windows still reports {mapping.drive}: as mapped.")
+                raise DaemonError("unmount_failed", f"{_drive_label(mapping.drive)} is still mounted.")
+        if isinstance(mapping, PosixMapping):
+            self.native.wait_detached()
 
     def _dav_app(self, mapping: Mapping, settings: MountConfig):
         return MappingDAVApp({

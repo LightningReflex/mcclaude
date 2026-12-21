@@ -1243,7 +1243,7 @@ class SettingsAutostartTests(unittest.IsolatedAsyncioTestCase):
             state["enabled"] = action == "enable"
             return {"ok": True, "enabled": state["enabled"]}
 
-        with patch.object(tui, "autostart", side_effect=fake_autostart):
+        with patch.object(tui, "_WINDOWS_LOGIN", True), patch.object(tui, "autostart", side_effect=fake_autostart):
             app = App()
             async with app.run_test(size=(100, 40)) as pilot:
                 await app.push_screen(tui.SettingsScreen())

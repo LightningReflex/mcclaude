@@ -12,7 +12,7 @@ from windows_install import InstallFailure, autostart, install, uninstall, login
 
 _EXIT_CODES = {
     "config_required": 3, "invalid_config": 3,
-    "unsupported_platform": 4,
+    "unsupported_platform": 4, "mount_dependency": 4,
     "drive_conflict": 5, "port_unavailable": 5,
     "busy": 6, "session_mismatch": 6, "webdav_draining": 6,
     "startup_timeout": 7, "shutdown_timeout": 7, "unresponsive": 7, "request_expired": 7,
@@ -36,7 +36,7 @@ def cli_main(argv: list[str] | None = None) -> int:
             return 1
     if argv == ["_login"]:
         return 0 if login_bootstrap()["ok"] else 1
-    parser = argparse.ArgumentParser(prog="mcclaude", description="Manage the McClaude background daemon and Windows drive.")
+    parser = argparse.ArgumentParser(prog="mcclaude", description="Manage the McClaude background daemon and mounted server files.")
     commands = parser.add_subparsers(dest="command", required=True)
     control = commands.add_parser("daemon", help="Manage the background daemon")
     control.add_argument("action", choices=("start", "status", "stop"))

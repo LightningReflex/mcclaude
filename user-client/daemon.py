@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from config import CONFIG_DIR, ConfigError, load_config, private_directory, protect_config, write_private_json
-from mount_service import DAV_SHUTDOWN_GRACE, DaemonError, MountService, wait_dav_drains, windows_logon
+from mount_service import DAV_SHUTDOWN_GRACE, MOUNT_PLATFORMS, DaemonError, MountService, wait_dav_drains, windows_logon
 
 
 def _runtime_directory() -> Path:
@@ -47,10 +47,10 @@ def _release_digest() -> str | None:
 _MOUNT_LABELS = {
     "unmounted": "Drive unmounted",
     "mounted": "Drive {drive} mounted (WebDAV port {dav_port})",
-    "unsupported": "Native drive mounting is supported only on Windows",
+    "unsupported": "Mounting is available on Windows, Linux and macOS",
     "other_session": "Drive state is visible from the Windows logon session that started McClaude",
     "mapping_lost": "Drive {drive} mapping is missing. Run mount to reconnect",
-    "orphaned": "Drive {drive} is mapped but WebDAV is offline. Run mount to recover it",
+    "orphaned": "The mount at {drive} lost its backing service. Run mount to recover it",
     "config_changed": "Drive {drive} is mounted with previous settings. Run mount to apply saved settings",
     "drive_conflict": "Drive {drive} is now in use by another mapping",
     "unknown": "Could not verify the {drive} mapping",
@@ -64,6 +64,8 @@ def describe_mount(status: dict) -> str:
     label = _MOUNT_LABELS[status["mount"]].format(
         drive=status.get("drive", "M:"), dav_port=status.get("dav_port"),
     )
+    if status.get("unmount_first"):
+        label = f"{status['drive']} uses previous settings. Unmount it before mounting again"
     if status.get("relay") == "unavailable":
         label += ". Relay unavailable"
     if status.get("webdav") == "interrupted":
@@ -290,15 +292,15 @@ def daemon_stop() -> dict:
 
 
 def daemon_mount() -> dict:
-    if sys.platform != "win32":
-        raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
+    if sys.platform not in MOUNT_PLATFORMS:
+        raise DaemonError("unsupported_platform", "Mounting is available on Windows, Linux and macOS.")
     daemon_start()
     return _exchange("mount", time.monotonic() + MOUNT_TIMEOUT)
 
 
 def daemon_unmount() -> dict:
-    if sys.platform != "win32":
-        raise DaemonError("unsupported_platform", "Native drive mounting is supported only on Windows.")
+    if sys.platform not in MOUNT_PLATFORMS:
+        raise DaemonError("unsupported_platform", "Mounting is available on Windows, Linux and macOS.")
     private_directory(DAEMON_RUNTIME)
     deadline = time.monotonic() + STOP_TIMEOUT
     with DaemonLock(DAEMON_RUNTIME / "lifecycle.lock") as lock:

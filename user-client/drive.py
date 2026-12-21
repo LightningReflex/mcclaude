@@ -1,16 +1,6 @@
-r"""
-WebDAV-based virtual drive for McClaude.
+"""Expose one directory per Minecraft server through the local WebDAV provider.
 
-Mounts accessible Minecraft servers as folders under a Windows drive letter
-using a local WebDAV server + native Windows ``net use``.
-
-No drivers required — uses the built-in Windows WebDAV redirector (WebClient service).
-
-Layout:
-    M:\                              -> root (one folder per server)
-    M:\my-server\                    -> server root directory listing
-    M:\my-server\plugins\            -> /plugins on that server
-    M:\my-server\server.properties   -> file content from the server
+Windows maps a drive letter. Linux and macOS mount a folder through rclone.
 """
 
 from __future__ import annotations
@@ -179,18 +169,32 @@ class McclaudeRoot(DAVCollection):
         )
 
 
+def _mounted_path(root: str, *parts: str) -> str:
+    if root.startswith("/"):
+        return "/".join((root, *parts))
+    return "\\".join((root + ":", *parts))
+
+
+def _copy_advice(root: str) -> str:
+    if root.startswith("/"):
+        return ("Use the mounted folder for file edits. Close each file and confirm the server received the change "
+                "before reloading a plugin. Do not rely on local ownership or permission changes.")
+    return ("Use PowerShell `Copy-Item` or `Move-Item` to copy files to this drive. "
+            "The Windows WebDAV redirector can reject metadata changes made by MSYS `cp`.")
+
+
 def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive_letter: str = "M") -> str:
     lines = [
         "# McClaude — Minecraft Server Network",
         "",
-        f"You are reading `{drive_letter}:\\{filename}` (the root of the McClaude virtual drive). This drive contains multiple Minecraft servers, one per subdirectory.",
+        f"You are reading `{_mounted_path(drive_letter, filename)}`. Each directory on this mount represents one Minecraft server.",
         "",
         "## File operations",
         "",
         "Use your agent's local file, search, patch, or shell tools for ALL file operations.",
         "Do NOT use MCP tools for file operations — the files are mounted locally.",
         "",
-        "**Copying files to this drive**: Use PowerShell `Copy-Item` (or `Move-Item`), not bash `cp`. This drive is mounted via the Windows WebDAV redirector, which rejects the POSIX metadata syscalls MSYS `cp` makes after writing — the copy fails with `Permission denied` even though the upload would otherwise succeed. PowerShell, `xcopy`, and File Explorer use native shell-copy semantics and work fine.",
+        _copy_advice(drive_letter),
         "",
         "## Server interaction (MCP tools)",
         "",
@@ -230,7 +234,7 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "",
         "## Servers",
         "",
-        f"Each server directory contains its own {filename} at `{drive_letter}:\\<server-name>\\{filename}`",
+        f"Each server directory contains its own {filename} at `{_mounted_path(drive_letter, '<server-name>', filename)}`",
         "with server-specific info: server ID, installed plugins, plugin-specific tools, and",
         "workflow notes. Always read that file when working in a server directory.",
         "",
@@ -376,13 +380,13 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
 
     return f"""# Minecraft Server: {server_name}
 
-You are reading `{drive_letter}:\\{server_name}\\{filename}`. The files in this directory (`{drive_letter}:\\{server_name}\\`) are the actual files of a live Minecraft server, mounted via McClaude.
+You are reading `{_mounted_path(drive_letter, server_name, filename)}`. The files under `{_mounted_path(drive_letter, server_name)}` belong to a live Minecraft server mounted via McClaude.
 
 ## File operations
 
 Use your agent's local file, search, patch, or shell tools for ALL file operations. The files here are real and writable. Do NOT use MCP tools for file operations.
 
-**Copying files to this drive**: Use PowerShell `Copy-Item` (or `Move-Item`), not bash `cp`. This drive is mounted via the Windows WebDAV redirector, which rejects the POSIX metadata syscalls MSYS `cp` makes after writing — the copy fails with `Permission denied` even though the upload would otherwise succeed. PowerShell, `xcopy`, and File Explorer use native shell-copy semantics and work fine.
+{_copy_advice(drive_letter)}
 
 ## Server interaction (MCP tools)
 

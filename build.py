@@ -30,7 +30,7 @@ PORTABLE_JS_LICENSES = {
     "zod-to-json-schema": ("3.25.2", "zod-to-json-schema-3.25.2.txt"),
 }
 
-MODULES = ["crypto", "config", "installer", "api", "drive", "mount_service", "daemon", "windows_install", "tui", "cli"]
+MODULES = ["crypto", "config", "installer", "api", "drive", "mount_service", "posix_mount", "daemon", "windows_install", "tui", "cli"]
 
 HEADER = '''
 """

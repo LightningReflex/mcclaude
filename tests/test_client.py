@@ -100,6 +100,16 @@ class InstructionTests(unittest.TestCase):
         self.assertNotIn("sk reload <script>", codex)
         self.assertIsNone(self.resource("/test/.git"))
 
+    def test_posix_instructions_use_the_real_mount_folder(self):
+        self.provider = drive.McclaudeDAVProvider(self.api, "/home/lee/My Servers")
+        self.environ = {"wsgidav.provider": self.provider}
+        for folder in ("/", "/test/"):
+            for name in ("AGENTS.md", "CLAUDE.md"):
+                text = self.resource(folder + name).get_content().read().decode()
+                self.assertIn("/home/lee/My Servers" + folder + name, text)
+                self.assertNotIn("PowerShell", text)
+                self.assertIn("capture_world_view", text)
+
     def test_nested_remote_instructions_are_not_replaced(self):
         self.api.read_file_bytes.return_value = b"remote instructions"
         resource = self.resource("/test/plugins/AGENTS.md")

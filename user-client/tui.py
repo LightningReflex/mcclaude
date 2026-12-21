@@ -7,6 +7,7 @@ Launch the portable client without arguments to open the TUI.
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 from collections.abc import Callable
 
@@ -21,7 +22,7 @@ from api import McclaudeAPI
 from config import ClientConfig, ConfigError, load_config, save_config, CONFIG_FILE
 from installer import AGENT_NAMES, selected_agents, install_mcp_server, _get_mcp_js_path, _find_mcp_source, codex_config_path
 from daemon import daemon_mount, daemon_status, daemon_stop, daemon_unmount, describe_mount
-from mount_service import DaemonError
+from mount_service import DaemonError, mount_folder
 from windows_install import InstallFailure, autostart
 
 
@@ -55,7 +56,11 @@ def _install_from_config(cfg: dict) -> dict:
         return {agent: {"ok": False, "message": "Could not install the MCP integration."} for agent in agents}
 
 
-def _save_client_choices(url: str, token: str, agents: list[str], codex_home: str) -> dict:
+_WINDOWS_LOGIN = sys.platform == "win32"
+
+
+def _save_client_choices(url: str, token: str, agents: list[str], codex_home: str,
+                         mount_path: str | None = None) -> dict:
     try:
         cfg = ClientConfig(load_config())
     except ConfigError as exc:
@@ -63,6 +68,8 @@ def _save_client_choices(url: str, token: str, agents: list[str], codex_home: st
             raise
         cfg = ClientConfig()
     cfg.update(api_url=url, token=token, agents=agents, codex_home=codex_home)
+    if mount_path is not None:
+        cfg["mount_path"] = mount_path
     save_config(cfg)
     return cfg
 
@@ -202,6 +209,7 @@ class MainScreen(Screen):
     """
 
     _mount_state = "unmounted"
+    _unmount_first = False
     _action_pending = False
     _quit_in_progress = False
 
@@ -209,7 +217,7 @@ class MainScreen(Screen):
         yield Header(show_clock=True)
         yield DataTable(id="server-table")
         with Horizontal(classes="btn-row"):
-            yield Button("Mount (M:)", id="mount-btn", classes="btn-blue")
+            yield Button("Mount (M:)" if _WINDOWS_LOGIN else "Mount", id="mount-btn", classes="btn-blue")
             yield Button("Refresh", id="refresh-btn")
             yield Button("Settings", id="settings-btn")
         with Horizontal(classes="btn-row"):
@@ -265,7 +273,7 @@ class MainScreen(Screen):
         elif bid == "quit-unmount-btn":
             self.app.push_screen(QuitConfirmModal(on_confirm=lambda: self._start_daemon_action("quit")))
         elif bid == "mount-btn":
-            self._start_daemon_action("unmount" if self._mount_state in {"mounted", "recovery_required"} else "mount")
+            self._start_daemon_action("unmount" if self._unmount_first or self._mount_state in {"mounted", "recovery_required"} else "mount")
         elif bid == "refresh-btn":
             self.refresh_servers()
             self.refresh_daemon()
@@ -280,7 +288,11 @@ class MainScreen(Screen):
     def refresh_daemon(self) -> None:
         try:
             status = daemon_status()
-        except (ConfigError, DaemonError, OSError):
+        except DaemonError as exc:
+            if "mount" in exc.state and "daemon" in exc.state:
+                self.app.call_from_thread(self._show_daemon_status, exc.state)
+            self.app.call_from_thread(self._show_daemon_error, str(exc))
+        except (ConfigError, OSError):
             self.app.call_from_thread(self._show_daemon_error, "Could not read daemon status.")
         else:
             self.app.call_from_thread(self._show_daemon_status, status)
@@ -299,12 +311,15 @@ class MainScreen(Screen):
             "mapping_lost": "Reconnect", "orphaned": "Recover",
             "recovery_required": "Unmount",
         }.get(self._mount_state, "Mount")
-        button.label = f"{verb} ({status.get('drive', 'M:')})"
+        self._unmount_first = status.get("unmount_first", False)
+        if self._unmount_first:
+            verb = "Unmount"
+        button.label = f"{verb} ({status.get('drive', 'M:')})" if _WINDOWS_LOGIN else verb
         button.set_class(self._mount_state == "mounted", "btn-yellow")
         button.set_class(self._mount_state != "mounted", "btn-blue")
         button.disabled = self._mount_state in {"unsupported", "other_session", "busy", "draining"}
         self.query_one("#mount-status", Static).update(
-            f"Daemon {status['daemon']} | {describe_mount(status)}"
+            escape(f"Daemon {status['daemon']} | {describe_mount(status)}")
         )
 
     def _start_daemon_action(self, action: str) -> None:
@@ -453,16 +468,23 @@ class SettingsScreen(Screen):
             yield Label("Codex configuration folder", classes="settings-label")
             yield Input(value=str(codex_config_path(_setting_text(cfg, "codex_home")).parent), id="codex-home-input", classes="settings-input")
             yield Static("[dim]Unchecking stops config updates; existing integrations stay installed.[/dim]")
-            yield Checkbox("Start daemon and mount at login", id="autostart-check")
-            yield Button("Apply login startup", id="autostart-apply")
-            yield Static("Checking login startup...", id="autostart-status")
+            if _WINDOWS_LOGIN:
+                yield Checkbox("Start daemon and mount at login", id="autostart-check")
+                yield Button("Apply login startup", id="autostart-apply")
+                yield Static("Checking login startup...", id="autostart-status")
+            elif sys.platform in ("linux", "darwin"):
+                yield Label("Mount folder (untested)", classes="settings-label")
+                yield Input(value=_setting_text(cfg, "mount_path", "~/McClaude"),
+                            id="mount-path-input", classes="settings-input")
+                yield Static("[dim]Requires rclone and FUSE. Unmount before changing the folder.[/dim]")
             with Horizontal(id="settings-buttons"):
                 yield Button("Save & Install", classes="btn-primary",id="save-btn")
                 yield Button("Back", id="back-btn")
             yield Static("", id="settings-status")
 
     def on_mount(self) -> None:
-        self._refresh_autostart()
+        if _WINDOWS_LOGIN:
+            self._refresh_autostart()
 
     def _refresh_autostart(self) -> None:
         label = self.query_one("#autostart-status", Static)
@@ -512,7 +534,14 @@ class SettingsScreen(Screen):
                 status.update("[red]Enter URL and token and select at least one agent[/red]")
                 return
             try:
-                cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip())
+                folder = None
+                if not _WINDOWS_LOGIN and sys.platform in ("linux", "darwin"):
+                    folder = self.query_one("#mount-path-input", Input).value.strip() or "~/McClaude"
+                    mount_folder(folder)
+                cfg = _save_client_choices(url, token, agents, self.query_one("#codex-home-input", Input).value.strip(), folder)
+            except DaemonError as exc:
+                status.update(escape(str(exc)))
+                return
             except Exception:
                 status.update(_SAVE_ERROR)
                 return

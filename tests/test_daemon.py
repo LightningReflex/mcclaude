@@ -307,7 +307,14 @@ class DaemonLifecycleTests(unittest.TestCase):
                                                 win32security.OWNER_SECURITY_INFORMATION)
         self.assertEqual(real.GetSecurityDescriptorOwner(), user[0])
 
-    @unittest.skipIf(sys.platform == "win32", "Native Windows drives are supported")
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "POSIX mount backend")
+    def test_posix_status_and_idle_unmount_do_not_start_rclone(self):
+        state = self.cli("daemon", "start")
+        self.assertEqual(state["drive"], str(Path.home() / "McClaude"))
+        self.assertEqual(state["mount"], "unmounted")
+        self.assertEqual(self.cli("unmount")["mount"], "unmounted")
+
+    @unittest.skipIf(sys.platform in daemon.MOUNT_PLATFORMS, "Supported mount backend")
     def test_platform_can_start_and_stop_but_cannot_mount(self):
         self.assertEqual(self.cli("daemon", "start")["mount"], "unsupported")
         self.assertEqual(self.cli("mount", exit_code=4)["code"], "unsupported_platform")
@@ -805,7 +812,7 @@ class MountLifecycleTests(unittest.TestCase):
         with patch.object(daemon, "DAEMON_RUNTIME", self.root), patch.object(daemon, "_daemon_running", return_value=False), \
                 patch.object(daemon, "_start_locked") as start:
             reply = daemon.daemon_stop()
-        self.assertEqual(reply["mount"], "unmounted" if sys.platform == "win32" else "unsupported")
+        self.assertEqual(reply["mount"], "unmounted" if sys.platform in daemon.MOUNT_PLATFORMS else "unsupported")
         self.assertNotIn("warnings", reply)
         start.assert_not_called()
         self.assertEqual([path.read_bytes() for path in obsolete], [b"obsolete"] * 2)
@@ -857,7 +864,7 @@ class MountLifecycleTests(unittest.TestCase):
         with self.assertRaises(DaemonError) as error:
             self.service.mount()
         self.assertEqual(error.exception.code, "unsupported_platform")
-        self.assertIn("only on Windows", str(error.exception))
+        self.assertIn("Windows, Linux and macOS", str(error.exception))
 
     def test_daemon_exit_has_a_bounded_webdav_drain(self):
         with daemon.ControlServer(self.root, "test") as control:
