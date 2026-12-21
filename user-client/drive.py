@@ -69,11 +69,14 @@ _WORLDEDIT_WORKFLOW = (
     "are unavailable. Do not dispatch raw WorldEdit/FAWE commands as a fallback."
 )
 _BLUEMAP_GUIDANCE = (
-    "BlueMap is optional. For a visual before/after check, consult `get_server_capabilities` for plugin presence, "
-    "API readiness and the status of the private renderer. `capture_world_view` can reuse the same explicit world "
-    "and camera for both views, or frame retained changes you own by operation ID. The image's freshness is unknown. "
-    "BlueMap updates its map separately, so a rendered view does not prove that it includes a completed edit. "
-    "Use `worldedit_analyze_region` for bounded inspection when capture is unavailable or current state matters. "
+    "When BlueMap is available, use `capture_world_view` before building, after each major step and after fixes. "
+    "Compare overhead and eye-level views. Check alignment, headroom, walkable stairs and how foundations meet the terrain. "
+    "Verify block facing, stair halves and door hinges. After placing neighbors, use a supported final `connect` step "
+    "for fences, walls, panes, gates and stairs. Inspect corners and joins on both sides, including existing blocks at the edges."
+)
+_BLUEMAP_FRESHNESS = (
+    "BlueMap can lag behind edits. If the image's freshness is unknown or details are hidden, check the live blocks "
+    "before editing again. Use `worldedit_analyze_region` for surface heights and materials. "
     "Do not install BlueMap or browser dependencies automatically, expose a renderer publicly, or force map updates."
 )
 _WORLDEDIT_TERRAIN = (
@@ -207,12 +210,13 @@ def _make_root_instructions(server_map: dict, filename: str = "CLAUDE.md", drive
         "## World building capability",
         "",
         _WORLDEDIT_WORKFLOW,
+        _BLUEMAP_GUIDANCE,
+        _BLUEMAP_FRESHNESS,
         _WORLDEDIT_BUILD,
         _WORLDEDIT_TERRAIN,
         _WORLDEDIT_EXAMPLE,
         _WORLDEDIT_NODES,
         _WORLDEDIT_SCHEMATICS,
-        _BLUEMAP_GUIDANCE,
         "",
         "## Player safety",
         "",
@@ -342,12 +346,12 @@ def _make_server_instructions(server_name: str, server_id: str, api: "McclaudeAP
 
     # General notes (always included)
     note_lines.append("**World building:** " + _WORLDEDIT_WORKFLOW)
+    note_lines.extend((_BLUEMAP_GUIDANCE, _BLUEMAP_FRESHNESS))
     note_lines.append(_WORLDEDIT_BUILD)
     note_lines.append(_WORLDEDIT_TERRAIN)
     note_lines.append(_WORLDEDIT_EXAMPLE)
     note_lines.append(_WORLDEDIT_NODES)
     note_lines.append(_WORLDEDIT_SCHEMATICS)
-    note_lines.append(_BLUEMAP_GUIDANCE)
     if "BlueMap" not in plugin_names:
         rec_lines.append("- **BlueMap** is optional for private view capture. Mention it when the user asks for rendering. Do not install automatically. https://bluemap.bluecolored.de/")
     note_lines.append("")
