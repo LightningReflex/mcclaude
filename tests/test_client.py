@@ -180,6 +180,23 @@ class ShutdownUITests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(tui, "_ui_config", return_value={"token": "fixture"}))
         self.enterContext(patch.object(tui.MainScreen, "on_mount"))
 
+    async def test_invalid_folder_still_allows_unmount_of_previous_mapping(self):
+        state = {"daemon": "running", "mount": "config_changed", "unmount_first": True,
+                 "drive": "/home/lee/Servers", "dav_port": 8766}
+        error = tui.DaemonError("invalid_config", "Invalid mount folder", state=state)
+        app = tui.McclaudeApp()
+        with patch.object(tui, "_WINDOWS_LOGIN", False), patch.object(tui, "daemon_status", side_effect=error):
+            async with app.run_test(size=(100, 40)) as pilot:
+                screen = app.screen
+                screen.refresh_daemon()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                self.assertIn("Invalid mount folder", str(screen.query_one("#mount-status", Static).render()))
+                self.assertEqual(str(screen.query_one("#mount-btn", Button).label), "Unmount")
+                with patch.object(screen, "_start_daemon_action") as action:
+                    self.assertTrue(await pilot.click("#mount-btn"))
+                    action.assert_called_once_with("unmount")
+
     async def _confirm_stop(self, pilot):
         self.assertTrue(await pilot.click("#quit-unmount-btn"))
         deadline = asyncio.get_running_loop().time() + 5
