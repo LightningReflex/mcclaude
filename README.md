@@ -453,15 +453,7 @@ Claude Code or Codex starts the MCP server on your computer. The Windows client 
 
 ## Security model
 
-McClaude uses one server token. The relay uses its SHA-256 hash to match clients with servers. The clients and plugin derive a separate key from the original token with HKDF-SHA-256 and use AES-256-GCM to encrypt commands, file contents and replies.
-
-The relay can see the identifier, server names, connection status and traffic sizes. The identifier alone can’t decrypt the new messages. Use a randomly generated token, keep it and its hash private, and use HTTPS and WSS for remote connections.
-
-**Upgrading an existing server?** Update the plugin, MCP server and Windows client together. Restart the Minecraft server and any connected agents, then remount the drive. The server ID stays the same if you keep the same name and token. Older clients can still list servers but can’t read or send commands with the new plugin. There’s no fallback to the old key.
-
-The RPC key uses the UTF-8 token as input, no salt, the context `mcclaude/rpc/aes-256-gcm/v2` and 32 output bytes. The encrypted frame still contains a 12-byte IV, ciphertext and a 16-byte authentication tag. This change only protects new traffic.
-
-On Windows the client stores settings in `%APPDATA%\mcclaude\config.json`. The daemon control socket and WebDAV share bind to loopback. The daemon authenticates local control requests with a separate per-instance credential.
+McClaude encrypts commands, file contents and replies end to end with AES-256-GCM. The relay uses a SHA-256 hash to route traffic and never receives the encryption key.
 
 ## Development
 
