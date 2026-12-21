@@ -70,7 +70,7 @@ _WORLDEDIT_WORKFLOW = (
 )
 _BLUEMAP_GUIDANCE = (
     "When BlueMap is available, use `capture_world_view` before building, after each major step and after fixes. "
-    "Compare overhead and eye-level views. Check alignment, headroom, walkable stairs and how foundations meet the terrain. "
+    "Repeat the same near-overhead and angled views so you can spot changes. Check alignment, headroom, walkable stairs and how foundations meet the terrain. "
     "Verify block facing, stair halves and door hinges. After placing neighbors, use a supported final `connect` step "
     "for fences, walls, panes, gates and stairs. Inspect corners and joins on both sides, including existing blocks at the edges."
 )
